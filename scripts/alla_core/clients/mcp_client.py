@@ -123,6 +123,7 @@ class TestOpsMcpClient:
         self._full_locks: dict[int, asyncio.Lock] = {}
         self._owner: dict[int, int] = {}  # id вложения → id результата
         self._contents: OrderedDict[int, bytes] = OrderedDict()
+        self._missing_content: set[int] = set()
         self._contents_size = 0
         self.content_budget = CONTENT_BUDGET_BYTES
 
@@ -328,19 +329,32 @@ class TestOpsMcpClient:
         """
         cap = self._max_attachment_bytes if max_bytes is None else max_bytes
         data = self._contents.get(attachment_id)
-        if data is None:
+        if data is not None:
+            self._contents.move_to_end(attachment_id)
+        else:
+            if attachment_id in self._missing_content:
+                raise AllureApiError(404, f"вложение {attachment_id} пришло без содержимого", _ENDPOINT)
             owner = self._owner.get(attachment_id)
             if owner is None:
                 raise AllureApiError(404, f"вложение {attachment_id} не из запрошенных результатов",
                                      _ENDPOINT)
-            # Из ответа, а не из памяти: вложения результата больше бюджета вытеснили бы
-            # нужное ещё до чтения.
-            _, fetched = await self._fetch_full(owner)
-            data = fetched.get(attachment_id)
-            if data is None:
-                raise AllureApiError(404, f"вложение {attachment_id} не пришло в ответе", _ENDPOINT)
-        else:
-            self._contents.move_to_end(attachment_id)
+            lock = self._full_locks.setdefault(owner, asyncio.Lock())
+            async with lock:
+                data = self._contents.get(attachment_id)
+                if data is not None:
+                    self._contents.move_to_end(attachment_id)
+                elif attachment_id in self._missing_content:
+                    raise AllureApiError(404, f"вложение {attachment_id} пришло без содержимого",
+                                         _ENDPOINT)
+                else:
+                    # Вложения результата больше бюджета могут вытеснить нужное из кеша
+                    # до чтения. В ответе содержимое доступно целиком, в пределах _stored_bytes.
+                    _, fetched = await self._fetch_full(owner)
+                    data = fetched.get(attachment_id)
+                    if data is None:
+                        self._missing_content.add(attachment_id)
+                        raise AllureApiError(404, f"вложение {attachment_id} не пришло в ответе",
+                                             _ENDPOINT)
         if len(data) > cap:
             logger.warning("Вложение %d обрезано: %d байт, лимит %d", attachment_id, len(data), cap)
         return data[:cap]
@@ -359,10 +373,7 @@ class TestOpsMcpClient:
     async def _fetch_full(self, test_result_id: int) -> tuple[_FullResult, dict[int, bytes]]:
         """Запросить результат с полным expand; кроме разбора — содержимое вложений этого ответа."""
         raw = await self._find_one(test_result_id, expand=True)
-        contents: dict[int, bytes] = {}
-        full = self._parse_full(test_result_id, raw, contents)
-        self._full[test_result_id] = full
-        return full, contents
+        return self._parse_full(test_result_id, raw)
 
     async def _find_one(self, test_result_id: int, *, expand: bool) -> dict[str, Any]:
         params = await self._ensure_ready()
@@ -376,9 +387,12 @@ class TestOpsMcpClient:
         return item
 
     def _parse_full(
-        self, test_result_id: int, raw: dict[str, Any], contents: dict[int, bytes],
-    ) -> _FullResult:
+        self, test_result_id: int, raw: dict[str, Any],
+    ) -> tuple[_FullResult, dict[int, bytes]]:
         metas: dict[int, AttachmentMeta] = {}
+        contents: dict[int, bytes] = {}
+        missing: set[int] = set()
+        cache_updates: list[tuple[int, bytes | None]] = []
         attachments = raw.get("attachments")
         entries = (
             [(key, value) for key, value in attachments.items()] if isinstance(attachments, dict)
@@ -386,20 +400,43 @@ class TestOpsMcpClient:
             else []
         )
         for key, value in entries:
-            meta = self._store_attachment(test_result_id, key, value, contents)
-            if meta is not None and meta.id is not None:
-                metas[meta.id] = meta
+            parsed = self._parse_attachment(key, value)
+            if parsed is None:
+                continue
+            attachment_id, meta, data = parsed
+            metas[attachment_id] = meta
+            cache_updates.append((attachment_id, data))
+            if data is None:
+                contents.pop(attachment_id, None)
+                missing.add(attachment_id)
+            else:
+                missing.discard(attachment_id)
+                contents[attachment_id] = data
         steps = [_step(item, metas) for item in _scenario_steps(raw.get("scenario"))]
         before, after = _fixtures(raw.get("fixtures"))
         steps = ([_step(item, metas) for item in before] + steps
                  + [_step(item, metas) for item in after])
         body = {key: value for key, value in raw.items()
                 if key not in ("scenario", "fixtures", "attachments")}
-        return _FullResult(_result(body), steps, list(metas.values()))
+        full = _FullResult(_result(body), steps, list(metas.values()))
 
-    def _store_attachment(
-        self, test_result_id: int, key: object, value: object, contents: dict[int, bytes],
-    ) -> AttachmentMeta | None:
+        self._owner.update(dict.fromkeys(metas, test_result_id))
+        self._missing_content.difference_update(metas)
+        self._missing_content.update(missing)
+        # Порядок записей и удалений влияет на LRU, в том числе при повторе id.
+        for attachment_id, data in cache_updates:
+            if data is None:
+                old = self._contents.pop(attachment_id, None)
+                if old is not None:
+                    self._contents_size -= len(old)
+            else:
+                self._remember_content(attachment_id, data)
+        self._full[test_result_id] = full
+        return full, contents
+
+    def _parse_attachment(
+        self, key: object, value: object,
+    ) -> tuple[int, AttachmentMeta, bytes | None] | None:
         if not isinstance(value, dict):
             return None
         attachment_id = _int(value.get("id"))
@@ -412,13 +449,10 @@ class TestOpsMcpClient:
         if fields.get("size") is None and _int(value.get("contentLength")) is not None:
             fields["size"] = _int(value.get("contentLength"))
         meta = AttachmentMeta.model_validate(fields)
-        self._owner[attachment_id] = test_result_id
         content = value.get("content")
-        if isinstance(content, str):
-            data = _decode(content, meta.content_type or meta.type)[:self._stored_bytes]
-            contents[attachment_id] = data
-            self._remember_content(attachment_id, data)
-        return meta
+        data = (_decode(content, meta.content_type or meta.type)[:self._stored_bytes]
+                if isinstance(content, str) else None)
+        return attachment_id, meta, data
 
     def _remember_content(self, attachment_id: int, data: bytes) -> None:
         old = self._contents.pop(attachment_id, None)

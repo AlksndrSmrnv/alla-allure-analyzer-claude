@@ -14,11 +14,13 @@ from skill_fixtures import project_fixture  # noqa: F401
 from skill_fake_testops import FakeTestOps, default_launch
 from alla_core.clients.mcp_client import TestOpsMcpClient
 from alla_core.config import Settings
-from alla_core.exceptions import PaginationLimitError
-from alla_core.models.testops import FetchInfo
+from alla_core.exceptions import AllureApiError, PaginationLimitError
+from alla_core.models.testops import FailedTestSummary, FetchInfo
 from alla_core.models.testops import TestResultResponse as Result
+from alla_core.services.log_extraction_service import LogExtractionService
 from alla_core.services.triage_service import _unique_results, fetch_warnings
 from alla_skill_lib.errors import fetch_error_hint
+from alla_skill_lib.pipeline import collect_launch
 from test_skill_flow import _prepare
 
 LAUNCH = 777
@@ -74,6 +76,27 @@ def test_page_limit_fails_after_the_first_page(monkeypatch) -> None:
     assert [call["aql"] for call in fake.calls] == [f"launch = {LAUNCH}"]
     hint = fetch_error_hint(exc_info.value, settings, Path(".env"))
     assert "ALLURE_MAX_PAGES хотя бы до 3 (сейчас 2)" in hint
+
+
+def test_collect_launch_propagates_access_error_from_log_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeTestOps(default_launch(LAUNCH)).install(monkeypatch)
+    settings = Settings(endpoint="https://testops.example", token="t",
+                        allowed_origins=("https://testops.example",))
+    denied = AllureApiError(403, "denied", "mcp")
+
+    async def deny_log_extraction(
+        self: LogExtractionService, summaries: list[FailedTestSummary],
+    ) -> None:
+        raise denied
+
+    monkeypatch.setattr(LogExtractionService, "enrich_with_logs", deny_log_extraction)
+
+    with pytest.raises(AllureApiError) as error:
+        asyncio.run(collect_launch(LAUNCH, settings, project_id=5))
+
+    assert error.value is denied
 
 
 class _UnstableTestOps(FakeTestOps):

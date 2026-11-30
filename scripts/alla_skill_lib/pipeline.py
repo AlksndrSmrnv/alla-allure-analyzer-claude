@@ -14,6 +14,7 @@ from pathlib import Path
 
 from alla_core.clients.mcp_client import TestOpsMcpClient
 from alla_core.config import Settings
+from alla_core.exceptions import is_fatal_testops_error
 from alla_core.models.clustering import ClusteringReport
 from alla_core.models.testops import TriageReport
 from alla_core.services.clustering_service import ClusteringConfig, ClusteringService
@@ -83,6 +84,8 @@ async def collect_launch(
             try:
                 await log_service.enrich_with_logs(triage.failed_tests)
             except Exception as exc:
+                if is_fatal_testops_error(exc):
+                    raise
                 logger.warning("Логи из вложений не получены: %s", exc)
                 warnings.append(f"Логи из вложений не получены: {exc}")
 

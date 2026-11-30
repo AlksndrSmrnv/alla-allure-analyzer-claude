@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from alla_core.clients.base import TestResultsProvider
 from alla_core.config import Settings
+from alla_core.exceptions import is_fatal_testops_error
 from alla_core.models.common import TestStatus
 from alla_core.models.testops import (
     AttemptSummary,
@@ -353,13 +354,27 @@ class TriageService:
         )
 
         semaphore = asyncio.Semaphore(self._detail_concurrency)
+        abort: BaseException | None = None
 
         async def fetch_one(test_result_id: int) -> list[ExecutionStep]:
+            nonlocal abort
             async with semaphore:
-                return await self._client.get_test_result_execution(test_result_id)
+                if abort is not None:
+                    return []
+                try:
+                    return await self._client.get_test_result_execution(test_result_id)
+                except Exception as exc:
+                    if abort is None and is_fatal_testops_error(exc):
+                        abort = exc
+                    raise
 
         tasks = [fetch_one(r.id) for r in failed_results]
         gathered_results = await asyncio.gather(*tasks, return_exceptions=True)
+        if abort is not None:
+            raise abort
+        for item in gathered_results:
+            if isinstance(item, BaseException) and is_fatal_testops_error(item):
+                raise item
         execution_results: list[list[ExecutionStep] | BaseException] = [
             item if isinstance(item, BaseException) else list(item)
             for item in gathered_results
@@ -415,12 +430,20 @@ class TriageService:
         )
 
         semaphore = asyncio.Semaphore(self._detail_concurrency)
+        abort: BaseException | None = None
 
         async def fetch_one(test_result_id: int) -> TestResultResponse | None:
+            nonlocal abort
             async with semaphore:
+                if abort is not None:
+                    return None
                 try:
                     return await self._client.get_test_result_detail(test_result_id)
                 except Exception as exc:
+                    if is_fatal_testops_error(exc):
+                        if abort is None:
+                            abort = exc
+                        return None
                     logger.warning(
                         "Не удалось получить детали результата теста %d: %s",
                         test_result_id,
@@ -430,6 +453,8 @@ class TriageService:
 
         tasks = [fetch_one(s.test_result_id) for s in missing]
         results = await asyncio.gather(*tasks)
+        if abort is not None:
+            raise abort
         if fetch is not None:
             fetch.detail_failed = sum(1 for detail in results if detail is None)
 
@@ -466,7 +491,7 @@ class TriageService:
         Ошибка попытки — из ``statusDetails`` списка результатов; нет её там — из
         результат по id (MCP), не больше ``retry_max_detail_requests`` запросов на
         прогон (по порядку падений). Берутся последние :data:`MAX_ATTEMPTS_PER_TEST`
-        попыток теста. Сбой запроса — ошибка попытки неизвестна, разбор продолжается.
+        попыток теста. При сбое запроса отдельной попытки её ошибка остаётся неизвестной.
         """
         info = links.info()
         failure_statuses = TestStatus.failure_statuses()
@@ -501,12 +526,20 @@ class TriageService:
                 "Ошибки повторов: запрос результат по id (MCP) для %d попыток", len(allowed),
             )
         semaphore = asyncio.Semaphore(self._detail_concurrency)
+        abort: BaseException | None = None
 
         async def fetch_one(item: AttemptSummary) -> None:
+            nonlocal abort
             async with semaphore:
+                if abort is not None:
+                    return
                 try:
                     detail = await self._client.get_test_result_detail(item.test_result_id)
-                except Exception as exc:  # noqa: BLE001 — любой сбой: ошибка попытки неизвестна
+                except Exception as exc:
+                    if is_fatal_testops_error(exc):
+                        if abort is None:
+                            abort = exc
+                        return
                     logger.warning(
                         "Не удалось получить ошибку попытки %d: %s", item.test_result_id, exc,
                     )
@@ -517,6 +550,8 @@ class TriageService:
                 keys[item.test_result_id] = found
 
         await asyncio.gather(*(fetch_one(item) for item in allowed))
+        if abort is not None:
+            raise abort
 
         by_id = {result.id: result for result in results}
         for summary in summaries:

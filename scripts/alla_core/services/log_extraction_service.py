@@ -19,6 +19,7 @@ import ijson
 from charset_normalizer import from_bytes as _cn_from_bytes
 
 from alla_core.clients.base import AttachmentProvider
+from alla_core.exceptions import is_fatal_testops_error
 from alla_core.models.testops import AttachmentMeta, FailedTestSummary, LogAttachmentRef
 from alla_core.services.attachment_handlers import (
     AttachmentContext,
@@ -539,14 +540,22 @@ class LogExtractionService:
         )
 
         semaphore = asyncio.Semaphore(self._config.concurrency)
+        abort: BaseException | None = None
 
         async def fetch_and_extract(summary: FailedTestSummary) -> None:
+            nonlocal abort
             async with semaphore:
+                if abort is not None:
+                    return
                 try:
                     all_attachments = await self._provider.get_attachments_for_test_result(
                         summary.test_result_id,
                     )
                 except Exception as exc:
+                    if is_fatal_testops_error(exc):
+                        if abort is None:
+                            abort = exc
+                        return
                     logger.warning(
                         "Логи: не удалось получить список аттачментов для теста %d: %s",
                         summary.test_result_id,
@@ -581,11 +590,17 @@ class LogExtractionService:
                         )
                 else:
                     async with semaphore:
+                        if abort is not None:
+                            return
                         try:
                             details_bytes = await self._provider.get_attachment_content(
                                 details_att.id,
                             )
                         except Exception as exc:
+                            if is_fatal_testops_error(exc):
+                                if abort is None:
+                                    abort = exc
+                                return
                             logger.warning(
                                 "Details: не удалось скачать аттачмент %d (%s) "
                                 "для теста %d: %s",
@@ -674,12 +689,18 @@ class LogExtractionService:
             operation_logs: list[AttachmentMeta] = []
 
             async def process(att: AttachmentMeta, ids: frozenset[str] | None) -> None:
-                nonlocal section_count, correlation_hint
+                nonlocal abort, section_count, correlation_hint
                 assert att.id is not None
                 async with semaphore:
+                    if abort is not None:
+                        return
                     try:
                         content_bytes = await self._provider.get_attachment_content(att.id)
                     except Exception as exc:
+                        if is_fatal_testops_error(exc):
+                            if abort is None:
+                                abort = exc
+                            return
                         logger.warning(
                             "Логи: не удалось скачать аттачмент %d (%s) для теста %d: %s",
                             att.id,
@@ -758,12 +779,16 @@ class LogExtractionService:
                     result = None  # HandlerResult.section тоже может держать полный лог.
 
             for att in processable:
+                if abort is not None:
+                    return
                 if att.id is not None:
                     await process(att, None)
             # Второй проход: общий лог скачивается заново (байты первого прохода не
             # держим) и отбирается по своим id; своих id нет — из него ничего.
             own_values = operation_values(own_ids)
             for att in operation_logs:
+                if abort is not None:
+                    return
                 await process(att, own_values)
             summary.operation_ids = sorted(f"{key}={value}" for key, value in own_ids)
             summary.operation_logs = [labels.get(att.id or -1, _attachment_label(att))
@@ -805,6 +830,8 @@ class LogExtractionService:
 
         tasks = [fetch_and_extract(s) for s in summaries]
         await asyncio.gather(*tasks)
+        if abort is not None:
+            raise abort
 
         enriched = sum(1 for s in summaries if s.log_snippet or s.correlation_hint)
         logger.info("Логи: обогащено %d/%d тестов", enriched, len(summaries))

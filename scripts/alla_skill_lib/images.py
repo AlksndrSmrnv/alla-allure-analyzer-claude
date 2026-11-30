@@ -16,6 +16,7 @@ from typing import Protocol
 
 from alla_skill_lib import workspace as ws
 
+from alla_core.exceptions import is_fatal_testops_error
 from alla_core.models.clustering import FailureCluster
 from alla_core.models.testops import FailedTestSummary, ImageAttachmentRef
 
@@ -101,21 +102,29 @@ async def fetch_images(
 ) -> dict[int, StagedImage]:
     """Скачать скриншоты во временную папку; id результата теста → файл.
 
-    Больше ``max_bytes`` (по метаданным или по факту), не картинка, сбой скачивания или
-    записи — изображение пропускается: без скриншота разбор прежний.
+    Пропускает слишком большие файлы, файлы другого формата и единичные сбои
+    скачивания или записи. Системная ошибка TestOps прерывает выгрузку.
     """
     semaphore = asyncio.Semaphore(max(1, concurrency))
     staged: dict[int, StagedImage] = {}
+    abort: BaseException | None = None
 
     async def fetch(test: FailedTestSummary, ref: ImageAttachmentRef) -> None:
+        nonlocal abort
         if ref.size is not None and ref.size > max_bytes:
             logger.info("Скриншот %d (%s) больше %d байт — пропущен", ref.id, ref.name, max_bytes)
             return
         async with semaphore:
+            if abort is not None:
+                return
             try:
                 # На байт больше потолка: так видно, что файл обрезан бы был.
                 data = await client.get_attachment_content(ref.id, max_bytes=max_bytes + 1)
             except Exception as exc:
+                if is_fatal_testops_error(exc):
+                    if abort is None:
+                        abort = exc
+                    return
                 logger.warning("Скриншот %d (%s) теста %d не скачан: %s",
                                ref.id, ref.name, test.test_result_id, exc)
                 return
@@ -140,6 +149,8 @@ async def fetch_images(
                                                   extension, ref.step, ref.id)
 
     await asyncio.gather(*(fetch(test, ref) for test, ref in plan))
+    if abort is not None:
+        raise abort
     return staged
 
 

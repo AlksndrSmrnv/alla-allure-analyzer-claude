@@ -36,6 +36,20 @@ class McpError(AllaError):
         super().__init__(f"MCP TestOps: {message}")
 
 
+FATAL_MCP_REASONS = frozenset({"not_found", "transport", "no_tool", "no_project", "protocol"})
+
+
+def is_fatal_testops_error(exc: BaseException) -> bool:
+    """Системная ошибка доступа или протокола/сеанса TestOps: продолжать цикл запросов бессмысленно."""
+    if isinstance(exc, AuthenticationError):
+        return True
+    if isinstance(exc, AllureApiError) and exc.status_code in (401, 403):
+        return True
+    if isinstance(exc, McpError) and exc.reason in FATAL_MCP_REASONS:
+        return True
+    return False
+
+
 class PaginationLimitError(AllaError):
     """Превышен максимальный лимит страниц (защитный механизм).
 
