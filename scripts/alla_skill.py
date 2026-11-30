@@ -5,8 +5,8 @@
     python3 <extension>/scripts/alla_skill.py check
     python3 <extension>/scripts/alla_skill.py prepare <launch_id>
 
-Python 3.8+ bootstrap. setup только проверяет готовое окружение и печатает
-инструкцию инженеру.
+Python 3.8+ bootstrap. setup проверяет окружение и печатает инструкцию
+для самостоятельной настройки.
 """
 
 # Аннотации — строками (PEP 563): Python 3.8 их не вычисляет, а mypy проверяет.
@@ -398,49 +398,55 @@ def environment_status() -> tuple[str, str]:
     return "ready", "Версии Python и зависимостей проверены: {}".format(VENV_DIR)
 
 
-def engineer_instructions() -> None:
-    """Готовые команды для инженера — только печать, без запуска и запроса согласия."""
+def engineer_instructions(ready: bool = False) -> None:
+    """Печатает команды для самостоятельной настройки."""
     def command(*parts: str) -> str:
         return subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts)
 
     project_env = PROJECT_DIR / ".qwen" / "alla.env"
     qwen_home = os.environ.get("QWEN_HOME")
     user_env = (Path(qwen_home).expanduser() if qwen_home else Path.home() / ".qwen") / "alla.env"
-    print("Дальнейшие действия выполняет инженер вручную; расширение их не запускает:")
-    print("1. Если .venv отсутствует, создай её на Python {}.{}+:".format(*MIN_VERSION))
-    print(command("python3.11", "-m", "venv", str(VENV_DIR)))
-    print("   Существующее окружение проверь и при необходимости исправь вручную.")
-    print("2. Установи зависимости из lock-файла разрешённым в вашей среде способом:")
-    print(command(str(venv_python()), "-m", "pip", "install", "--require-hashes", "-r", str(REQUIREMENTS)))
-    print("3. Если файла настроек нет, скопируй {} в {} (или в {} — общие значения для всех "
-          "проектов) и заполни адрес; токен в .env и в чат не пиши. Папку расширения для "
-          "настроек не используй: её .env перезаписывает qwen extensions update.".format(
-              SKILL_DIR / ".env.example", project_env, user_env))
+    if ready:
+        print("Окружение .venv готово. Алла сама настройки не меняет — если доступ к TestOps "
+              "ещё не настроен, выполните самостоятельно:")
+        access_step = 1
+    else:
+        print("Алла сама ничего не устанавливает и не меняет настройки. Выполните настройку самостоятельно:")
+        print("1. Если .venv ещё нет, создайте её на Python {}.{}+.".format(*MIN_VERSION))
+        print(command("python3.11", "-m", "venv", str(VENV_DIR)))
+        print("   Если Python в существующей .venv не работает или устарел, сначала исправьте окружение.")
+        print("2. Установите зависимости из lock-файла.")
+        print(command(str(venv_python()), "-m", "pip", "install", "--require-hashes", "-r", str(REQUIREMENTS)))
+        access_step = 3
+    print("{}. Настройте доступ к TestOps.".format(access_step))
+    print("   Если файла настроек ещё нет, скопируйте {} в {} или в {} для всех проектов.".format(
+        SKILL_DIR / ".env.example", project_env, user_env))
     if os.name != "nt":
         print(command("mkdir", "-p", str(project_env.parent)))
         print(command("cp", str(SKILL_DIR / ".env.example"), str(project_env)))
         print(command("chmod", "600", str(project_env)))
-    print("   Разрешённый адрес TestOps задаётся инженером в [testops].allowed_origins файла {}.".format(
+    print("   Укажите ALLURE_ENDPOINT в выбранном файле. Не используйте .env в папке расширения "
+          "и не пишите токен в .env или чат.")
+    print("   Разрешите адрес TestOps в [testops].allowed_origins файла {}.".format(
         PROJECT_DIR / "alla-extensions" / "config.toml"))
-    print("   Сохрани личный API-токен TestOps в системном хранилище ОС (из корня проекта):")
+    print("   Сохраните личный API-токен в системном хранилище ОС. Выполните команду из корня проекта.")
     print(self_command("token", "set"))
-    print("   Введи токен в скрытом запросе; для общего токена во всех проектах используй --scope user, "
-          "для CI передай ALLURE_TOKEN переменной окружения.")
-    print("4. Повтори проверку окружения и проверь настройки и доступ к TestOps:")
-    print(self_command("setup"))
+    print("   Ввод токена скрыт. Для всех проектов используйте --scope user. "
+          "В CI передайте токен через переменную окружения ALLURE_TOKEN.")
+    print("{}. Проверьте настройку.".format(access_step + 1))
     print(self_command("check"))
-    print("   Команды /alla:* и субагенты загружаются самим расширением alla (перезапусти сеанс Qwen Code при обновлении).")
 
 
 def setup(argv: Sequence[str]) -> int:
     if argv:
-        return _bootstrap_error("setup не принимает аргументы: только проверка окружения и инструкция инженеру.", 2)
+        return _bootstrap_error("setup не принимает аргументы. Команда проверяет окружение "
+                                "и показывает инструкцию для самостоятельной настройки.", 2)
     status, message = environment_status()
     print("STATUS: " + status)
     print(message)
-    engineer_instructions()
+    engineer_instructions(ready=(status == "ready"))
     if venv_needs_ignore(PROJECT_DIR):
-        print("git не игнорирует .venv: добавь /.venv в .gitignore проекта сам.")
+        print("Git не игнорирует .venv. Добавьте /.venv в .gitignore проекта.")
     return 2 if status == "error" else 0
 
 
@@ -492,10 +498,8 @@ def main(argv: Sequence[str]) -> int:
     if status != "ready":
         print("STATUS: " + status)
         print(message)
-        print("Проверь окружение и прочитай инструкцию инженеру:")
-        print(self_command("setup"))
-        print("Не устанавливай пакеты и не меняй настройки автоматически. "
-              "После ручной подготовки повтори команду:")
+        engineer_instructions(ready=False)
+        print("После самостоятельной настройки повторите команду:")
         print(self_command(*argv))
         return 2 if status == "error" else 0
 

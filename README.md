@@ -105,77 +105,77 @@ TestOps: https://testops.example/launch/123456
 
 ## Установка
 
-Понадобятся Qwen Code, Python 3.11+, Allure TestOps 26.2.1.8 или новее с включённым MCP и
-личный API-токен TestOps. Используется уже установленный Qwen Code: устанавливать
-другую или конкретную версию для Аллы не нужно. Скрипт сам ходит в MCP TestOps (`<адрес TestOps>/api/mcp`);
-`mcp-remote` и настройка MCP в Qwen не нужны.
+Понадобятся Qwen Code, Python 3.11+, Allure TestOps 26.2.1.8 или новее с включённым MCP
+и личный API-токен TestOps. Отдельная версия Qwen и настройка MCP в Qwen не нужны.
 
-**1. Установите расширение `allure-alla-extension` в Qwen Code:**
+**1. Склонируйте репозиторий и установите расширение в проект.**
 
-```bash
-qwen extensions install https://github.com/<org>/alla-allure-analyzer-claude
-```
+> **Установка напрямую по URL репозитория (`qwen extensions install https://...`) может не работать.**
+> Сначала склонируйте репозиторий Аллы локально, затем установите расширение из этой папки.
 
-Для локальной разработки можно подключить клон репозитория ссылкой:
+Выполните команды из корня проекта автотестов.
 
 ```bash
-qwen extensions link /путь/к/alla-allure-analyzer-claude
+git clone https://github.com/<org>/alla-allure-analyzer-claude /путь/к/alla-allure-analyzer-claude
+qwen extensions install --scope project /путь/к/alla-allure-analyzer-claude
 ```
 
-После установки `allure-alla-extension` автоматически регистрирует скилл `/allure-alla-extension:launch`, все команды
-`/alla:*` и встроенных субагентов `alla-*` — копировать файлы в `.qwen/` проекта не нужно.
-Если в проекте ранее была установлена прежняя версия в `.qwen/skills/alla-launch/`,
-обязательно выполните ручной переход ниже — иначе проектные команды продолжат перекрывать
-команды расширения.
+`--scope project` включает Аллу только в текущем проекте. Файлы расширения лежат в
+`~/.qwen/extensions/allure-alla-extension` (или в `$QWEN_HOME/extensions/allure-alla-extension`).
+Копировать их в `.qwen/` проекта не нужно. Если раньше стояла версия в
+`.qwen/skills/alla-launch/`, выполните переход по инструкции ниже.
 
-**2. Подготовьте окружение и проверьте его.** Зависимости устанавливает инженер по
-правилам команды, например из корня проекта:
+**2. Создайте `.venv` и установите зависимости из корня проекта автотестов.**
 
 ```bash
 python3.11 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r ~/.qwen/extensions/allure-alla-extension/requirements.txt
-python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py setup
 ```
 
-`setup` только проверяет готовую `.venv`, Python и точные версии зависимостей. Команда
-`/alla:setup` (или `/allure-alla-extension:launch установи`) вызывает эту проверку и показывает инструкцию
-инженеру. Скилл не создаёт окружение, не запускает установку пакетов и не пишет
-конфигурацию. При отсутствии окружения или несовпадении версий он останавливается с
-`STATUS: setup_required`.
+Алла сама ничего не устанавливает и не меняет окружение. Команда `/alla:setup`
+проверяет `.venv` и показывает инструкцию для самостоятельной настройки.
 
-**3. Настройте доступ.** Самостоятельно скопируйте `~/.qwen/extensions/allure-alla-extension/.env.example` в
-`.qwen/alla.env` в корне проекта (или в общий `~/.qwen/alla.env` / `$QWEN_HOME/alla.env` для всех проектов; права `600` на Linux/macOS), затем заполните:
+**3. Настройте доступ к TestOps.**
 
-```text
-ALLURE_ENDPOINT=https://testops.company.ru
-```
+- Скопируйте `~/.qwen/extensions/allure-alla-extension/.env.example` в `.qwen/alla.env`
+  в корне проекта или в `~/.qwen/alla.env` для всех проектов. При заданном `QWEN_HOME`
+  общий файл — `$QWEN_HOME/alla.env`. На Linux и macOS задайте файлу права `600`.
+  Укажите `ALLURE_ENDPOINT=https://testops.company.ru`. Файл `.env` в папке расширения
+  перезаписывается при обновлении, поэтому настройки там не храните.
+- Разрешите адрес TestOps в `alla-extensions/config.toml` проекта.
 
-Не размещайте общие настройки в `~/.qwen/extensions/allure-alla-extension/.env`: этот файл перезаписывается
-при `qwen extensions update allure-alla-extension`. Токен в `.env` / `.qwen/alla.env` / `~/.qwen/alla.env` запрещён. Сохраните токен в системном хранилище ключей ОС (`keyring`) через скрытый ввод в терминале:
+  ```toml
+  [testops]
+  allowed_origins = ["https://testops.company.ru"]
+  ```
+
+- Сохраните личный API-токен в системном хранилище ОС. Ввод в терминале скрыт.
+  Токен в `.env`, `alla.env` и чат не пишите.
+
+  ```bash
+  python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py token set
+  ```
+
+  Подробности про `--scope user`, `--stdin`, CI и разные ОС — в
+  [справочнике по хранению токена](skills/launch/references/setup.md#хранение-токена).
+
+**4. Проверьте настройку и запускайте разбор.**
 
 ```bash
-python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py token set
+python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py check
 ```
 
-Для общего токена во всех проектах используйте `--scope user`, для передачи из менеджера секретов по конвейеру — `--stdin`; проверить источник без вывода секрета можно командой `token status`, удалить — `token delete`. Подробности по ОС и headless Linux описаны в [справочнике по хранению токена](skills/launch/references/setup.md#хранение-токена). Для CI токен можно передать переменной окружения `ALLURE_TOKEN`.
+После успешной проверки запустите разбор командой `/alla:run 123456` или
+`/allure-alla-extension:launch 123456`.
 
-В `alla-extensions/config.toml` проекта явно разрешите origin:
-
-```toml
-[testops]
-allowed_origins = ["https://testops.company.ru"]
-```
-
-Схема, хост и порт проверяются для MCP. Пустой список запрещает доступ;
-переменные окружения не расширяют политику, redirect не выполняется. Токен в чат не пишите.
-
-**4. Готово.** После `check` разбирайте прогоны командой `/allure-alla-extension:launch 123456` или `/alla:run 123456`.
-
-**Обновление.** Используйте встроенную команду Qwen Code CLI:
+**Обновление.** Выполните `git pull` в локальном клоне Аллы, затем обновите расширение.
 
 ```bash
 qwen extensions update allure-alla-extension
 ```
+
+Если зависимости изменились, повторите установку из шага 2 командой
+`.venv/bin/python -m pip install --require-hashes -r ~/.qwen/extensions/allure-alla-extension/requirements.txt`.
 
 ### Переход со старой версии (из `.qwen/skills/alla-launch/`)
 
@@ -295,7 +295,7 @@ TestOps прошёл или ошибка похожа на временный с
 | `/alla:code 2 release/1.4` | Разобрать проблему 2 по коду приложения на ветке стенда (расширение `sut-code`, см. «Расширения») |
 | `/alla:ticket 2 3` | Подготовить тикет по проблемам 2 и 3, показать его целиком и создать в трекере только после вашего «да» (расширение `tickets`, нужен адаптер или MCP-сервер трекера, см. «Расширения») |
 | `/alla:extensions` | Показать расширения; `enable git-publish` / `disable git-publish` — инструкция для ручного включения или выключения, `run git-publish 2` — повторить его действие для проблемы 2 |
-| `/alla:setup` | Проверить окружение и показать инструкцию инженеру |
+| `/alla:setup` | Проверить окружение и показать инструкцию для самостоятельной настройки |
 
 Команды `/alla:*` поставляются самим расширением `allure-alla-extension` — копировать их в `.qwen/commands/alla/`
 не нужно. Если в Qwen Code включено доверие к папкам, расширение и настройки workspace работают
@@ -526,7 +526,7 @@ Python-скрипт скилла выгружает прогон из TestOps, �
 
 | Команда | Что делает |
 |---|---|
-| `setup` | Только проверяет окружение и печатает инструкцию инженеру |
+| `setup` | Проверить окружение и показать инструкцию для самостоятельной настройки |
 | `token set \| status \| delete` | Управляет `ALLURE_TOKEN` в системном хранилище ОС (`--scope workspace\|user`, `--stdin`; запускает инженер) |
 | `check` | Проверяет Python, настройки, базу знаний и доступ к TestOps |
 | `prepare <ID или ссылка> [--fresh]` | Выгружает прогон и готовит задания. Неоконченный разбор моложе суток продолжает, `--fresh` начинает заново. Разбор старше суток продолжает только `next <папка>` |

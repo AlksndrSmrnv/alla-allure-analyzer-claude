@@ -73,6 +73,20 @@ def _text_block(text: str, first_line: str) -> str:
 # --- SKILL.md и ссылки --------------------------------------------------------------
 
 
+@pytest.mark.parametrize("path", [SKILL_DIR / "README.md", REFERENCES / "setup.md"])
+def test_install_docs_use_local_clone_with_project_scope(path: Path) -> None:
+    text = _read(path)
+    assert "qwen extensions link" not in text
+
+    install = text.split("## Установка\n", 1)[1].split("\n### ", 1)[0]
+    command = "qwen extensions install --scope project"
+    assert command in install
+    assert "git clone" in install
+    assert install.index("git clone") < install.index(command)
+    assert re.search(r"установка напрямую по URL репозитория[^\n]*может не работать", install, re.IGNORECASE)
+    assert re.search(r"сначала склонируйте\s+репозиторий", install, re.IGNORECASE)
+
+
 def test_skill_md_has_front_matter() -> None:
     text = _read(SKILL_MD)
     assert text.startswith("---\nname: launch\ndescription: ")

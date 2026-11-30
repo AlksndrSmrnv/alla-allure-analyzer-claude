@@ -290,7 +290,16 @@ def test_setup_real_process_is_read_only(tmp_path: Path, state: str, old_marker:
             expected = "setup_required"
         assert result.stdout.startswith("STATUS: " + expected + "\n"), result
         assert result.returncode == (2 if expected == "error" else 0), result
-        assert "инженер" in result.stdout and "token set" in result.stdout
+        assert "самостоятельно" in result.stdout
+        assert "token set" in result.stdout
+        assert any(line.endswith(" check") for line in result.stdout.splitlines())
+        assert ".env.example" in result.stdout
+        if expected == "ready":
+            assert "python3.11 -m venv" not in result.stdout
+            assert "--require-hashes" not in result.stdout
+        else:
+            assert "python3.11 -m venv" in result.stdout
+            assert "--require-hashes" in result.stdout
         assert _snapshot(tmp_path) == before
 
 
@@ -314,6 +323,27 @@ def test_setup_missing_environment_prints_manual_steps_without_creating_env(tmp_
     assert _snapshot(tmp_path) == before
     assert not (entry.parents[1] / ".env").exists()
     assert not (project / ".venv").exists()
+
+
+def test_bootstrap_setup_required_prints_full_manual_instructions(tmp_path: Path) -> None:
+    project, entry = _project(tmp_path)
+    before = _snapshot(tmp_path)
+
+    result = _run(entry, "prepare", "12345", cwd=project)
+
+    assert result.returncode == 0, result.stderr
+    status, reason, intro, *_ = result.stdout.splitlines()
+    assert status == "STATUS: setup_required"
+    assert reason.startswith("Окружения .venv нет")
+    assert "Выполните настройку самостоятельно" in intro
+    for step in ("-m venv", "--require-hashes", ".env.example", "ALLURE_ENDPOINT",
+                 "[testops].allowed_origins", "token set"):
+        assert step in result.stdout
+    assert any(line.endswith(" check") for line in result.stdout.splitlines())
+    assert not any(line.endswith(" setup") for line in result.stdout.splitlines())
+    assert result.stdout.splitlines()[-2] == "После самостоятельной настройки повторите команду:"
+    assert result.stdout.splitlines()[-1].endswith(" prepare 12345")
+    assert _snapshot(tmp_path) == before
 
 
 def test_setup_uses_real_venv_metadata_without_pip_or_marker(tmp_path: Path) -> None:

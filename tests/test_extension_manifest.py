@@ -113,7 +113,7 @@ def test_native_qwen_cli_install(tmp_path: Path) -> None:
     staged = stage_extension(tmp_path / "staged-alla-extension")
 
     install = subprocess.run(
-        [qwen, "extensions", "install", str(staged), "--consent"],
+        [qwen, "extensions", "install", "--scope", "project", str(staged), "--consent"],
         cwd=project,
         env=env,
         capture_output=True,

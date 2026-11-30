@@ -666,7 +666,7 @@ def test_entrypoint_requires_complete_setup(tmp_path: Path, state: str, message:
     assert result.stdout.startswith("STATUS: setup_required")
     assert message in result.stdout
     assert str(project.resolve() / ".venv") in result.stdout
-    assert f"{stub} setup" in result.stdout
+    assert f"{stub} prepare 123" in result.stdout
     assert "Traceback" not in result.stderr
 
 
@@ -701,7 +701,7 @@ def test_setup_refuses_unusable_project_venv(tmp_path: Path, python_body: str, m
     assert result.returncode == 2
     assert result.stdout.startswith("STATUS: error")
     assert message in result.stdout
-    assert f"{stub} setup" in result.stdout
+    assert f"{stub} check" in result.stdout
     assert python.read_text(encoding="utf-8").endswith(python_body + "\n")
     assert not (project / ".venv" / ".alla-setup-complete").exists()
 
