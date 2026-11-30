@@ -10,9 +10,15 @@ from skill_fixtures import project_fixture  # noqa: F401
 from test_skill_flow import _next, _prepare
 
 from alla_core.config import Settings
+from alla_core.exceptions import ConfigurationError
 from alla_core.models.clustering import ClusterExample, ClusterSignature, FailureCluster
 from alla_core.models.testops import FailedTestSummary
-from alla_core.services.prompt_builder_service import example_shares
+from alla_core.services.prompt_builder_service import (
+    PromptExample,
+    build_cluster_analysis_prompt,
+    build_cluster_examples_prompt,
+    example_shares,
+)
 from alla_skill_lib.analysis_format import parse_analysis, validate_analysis
 from alla_skill_lib.cluster_task import (
     build_cluster_task_with_sources,
@@ -255,6 +261,27 @@ def test_three_big_examples_share_trace_and_log_budgets_but_keep_full_messages()
         assert 0 < trace_chars <= settings.llm_prompt_trace_max_chars * share
         log_chars = sum(len(source.text) for source in sources if source.kind == "log")
         assert 0 < log_chars <= settings.llm_prompt_log_max_chars * share
+
+
+def test_prompt_builders_keep_full_message_with_none_limit() -> None:
+    message = "expected: <200> but was: <500>\n" + "Строка ответа сервиса\n" * 250 + "Конец ответа"
+    cluster = FailureCluster(
+        cluster_id="c", label="x", signature=ClusterSignature(), member_test_ids=[1],
+        member_count=1, representative_test_id=1, example_message=message)
+    example = PromptExample(
+        role="typical", test_result_id=1, test_name="createOrder", step=None,
+        message=message, trace=None, log=None)
+
+    analysis_prompt = build_cluster_analysis_prompt(cluster, message_max_chars=None)
+    examples_prompt = build_cluster_examples_prompt(cluster, [example], message_max_chars=None)
+
+    assert message in analysis_prompt.user_prompt
+    assert message in examples_prompt.user_prompt
+
+
+def test_prompt_message_limit_rejects_negative_value() -> None:
+    with pytest.raises(ConfigurationError, match="ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS"):
+        Settings.load(environ={"ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS": "-1"}, require_testops=False)
 
 
 @pytest.mark.parametrize("count", [1, 2])
