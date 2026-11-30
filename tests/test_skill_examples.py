@@ -12,6 +12,7 @@ from test_skill_flow import _next, _prepare
 from alla_core.config import Settings
 from alla_core.models.clustering import ClusterExample, ClusterSignature, FailureCluster
 from alla_core.models.testops import FailedTestSummary
+from alla_core.services.prompt_builder_service import example_shares
 from alla_skill_lib.analysis_format import parse_analysis, validate_analysis
 from alla_skill_lib.cluster_task import (
     build_cluster_task_with_sources,
@@ -19,6 +20,7 @@ from alla_skill_lib.cluster_task import (
     short_trace,
 )
 from eval.cassette import replay
+from eval.corpus import LaunchBuilder
 from eval.corpus_dev import same_assertion_two_npes
 
 HEAD = ("ЧТО СЛОМАЛОСЬ: Тесты получили 500.\nПРИЧИНА: приложение — сервис падает.\n"
@@ -102,10 +104,10 @@ def test_merged_cluster_shows_both_server_errors_and_needs_consistency(
     sources = json.loads((run_dir / "evidence" / "01.sources.json").read_text("utf-8"))
     tests = {record["test_result_id"] for record in sources.values()}
     assert tests == {example["test_result_id"] for example in entry["examples"]}
-    # Трейс не влезает в долю примера (200 символов): кадры JUnit выпали, кадр теста остался.
+    # В долю примера (1000 символов) помещаются и кадр теста, и кадры JUnit.
     traces = [record["text"] for record in sources.values() if record["kind"] == "trace"]
     assert traces and all("ru.company.orders.OrderApiTest." in text for text in traces)
-    assert not any("org.junit" in text for text in traces)
+    assert all("org.junit" in text for text in traces)
 
     log_ids = [key for key, record in sources.items() if record["kind"] == "log"]
     quotes = [sources[key]["text"].splitlines()[1][:60] for key in log_ids]
@@ -217,17 +219,18 @@ def _big_test(test_id: int, error: str) -> FailedTestSummary:
     return FailedTestSummary(
         test_result_id=test_id, name=f"test{test_id}", status="failed",
         status_message=f"expected: <200> but was: <500> {error} " + "m" * 3000,
-        status_trace="java.lang.AssertionError\n" + "\tat a.B.c(B.java:1)\n" * 200,
+        status_trace=f"java.lang.AssertionError: {error}\n" + "\tat a.B.c(B.java:1)\n" * 200,
         failed_step_path="step", log_snippet="--- [файл: app.log] ---\n" + noise)
 
 
-def test_three_big_examples_stay_within_the_old_limits_plus_headers() -> None:
+def test_three_big_examples_share_trace_and_log_budgets_but_keep_full_messages() -> None:
     tests = {i: _big_test(i, error) for i, error in
              ((1, "PoolTimeout"), (2, "NullPointer"), (3, "Deadlock"))}
     roles = ["typical", "different", "informative"]
+    settings = Settings()
     common = dict(position=1, total=1, launch_id=1, answer_path="/a.md", next_command="next",
                   tests_by_id=tests, full_trace=tests[1].status_trace, frames=[], hints=[],
-                  settings=Settings())
+                  settings=settings)
 
     def cluster(count: int) -> FailureCluster:
         return FailureCluster(
@@ -242,10 +245,66 @@ def test_three_big_examples_stay_within_the_old_limits_plus_headers() -> None:
     three = build_cluster_task_with_sources(cluster=cluster(3), log_snippet=tests[1].log_snippet,
                                             **common)
     assert three.blocks == 3 and one.blocks == 1
-    # Лимиты сообщения, трейса и лога делятся между примерами; сверху — заголовки блоков,
-    # пометки пропусков и текст про «СОГЛАСОВАННОСТЬ».
-    assert len(three.text) <= len(one.text) + 2500, (len(one.text), len(three.text))
-    assert {source.test_result_id for source in three.sources} == {1, 2, 3}
+    assert settings.llm_prompt_trace_max_chars == 2000
+    for test_id, test in tests.items():
+        sources = [source for source in three.sources if source.test_result_id == test_id]
+        assert [source.text for source in sources if source.kind == "message"] == [test.status_message]
+        share = example_shares(3, test_id)
+        trace, = [source.text for source in sources if source.kind == "trace"]
+        trace_chars = len(trace.removesuffix("...[обрезано]"))
+        assert 0 < trace_chars <= settings.llm_prompt_trace_max_chars * share
+        log_chars = sum(len(source.text) for source in sources if source.kind == "log")
+        assert 0 < log_chars <= settings.llm_prompt_log_max_chars * share
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("message_limit", [None, 0, 500])
+def test_prepare_preserves_long_messages_and_limits_them_only_when_configured(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    count: int, message_limit: int | None,
+) -> None:
+    if message_limit is None:
+        monkeypatch.delenv("ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS", raising=False)
+    else:
+        monkeypatch.setenv("ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS", str(message_limit))
+    builder = LaunchBuilder(5113, "Long status details")
+    messages = {}
+    for number in range(1, count + 1):
+        quote = f"Последний элемент ответа: пример {number}"
+        message = "expected: <200> but was: <500>\n" + "Строка ответа сервиса\n" * 250 + quote
+        result_id = builder.add_failure(
+            "orders-500", cause="unexpected-status", name=f"createOrder{number}",
+            message=message, step="Отправить заказ")
+        messages[result_id] = (message, quote)
+    fixture = builder.build("long_status_details").fixture
+    with replay(fixture):
+        run_dir, run, _ = _prepare(project, capsys, launch_id=fixture.launch["id"])
+    entry, = run["clusters"]
+    assert entry["example_blocks"] == count
+    file_id = entry["file_id"]
+    task = (run_dir / "clusters" / f"{file_id}.md").read_text(encoding="utf-8")
+    sources = json.loads((run_dir / "evidence" / f"{file_id}.sources.json").read_text("utf-8"))
+    message_sources = {key: source for key, source in sources.items() if source["kind"] == "message"}
+    assert {source["test_result_id"] for source in message_sources.values()} == messages.keys()
+    observations = []
+    for source_id, source in message_sources.items():
+        message, quote = messages[source["test_result_id"]]
+        if not message_limit:
+            expected = message
+        else:
+            budget = message_limit // count
+            expected = message[:budget] + "...[обрезано]"
+            assert quote not in task
+            quote = message.splitlines()[0]
+        assert source["text"] == expected
+        assert f"--- [{source_id} · сообщение об ошибке] ---\n{expected}\n" in task
+        observations.append(f"- [{source_id}] «{quote}»\n")
+
+    analysis = parse_analysis(
+        "ЧТО СЛОМАЛОСЬ: Заказ не создан.\nПРИЧИНА: тест — неверно задан ожидаемый статус.\n"
+        "НАБЛЮДЕНИЯ:\n" + "".join(observations)
+        + ("СОГЛАСОВАННОСТЬ: одна причина\n" if count > 1 else "") + TAIL)
+    assert validate_analysis(analysis, project, observed=True, sources=sources, examples=count) == []
 
 
 def _mixed_run(project: Path, capsys: pytest.CaptureFixture[str], consistency: str,
@@ -350,8 +409,8 @@ def test_headers_of_many_short_errors_with_long_names_stay_within_the_budget() -
     one, three = task(1), task(3)
     data = three.split("## Данные", 1)[1].split("--- Тесты кластера", 1)[0]
     # Лог с заголовками кусков — в пределах лимита лога (плюс сообщения и шапки примеров).
-    limits = (settings.llm_prompt_log_max_chars + settings.llm_prompt_message_max_chars
-              + settings.llm_prompt_trace_max_chars)
+    limits = settings.llm_prompt_log_max_chars + sum(len(test.status_message or "")
+                                                    for test in tests.values())
     assert len(data) <= limits + 3 * 200, len(data)
     assert len(three) <= len(one) + 2500, (len(one), len(three))
     assert long_name not in data.split("### Пример 1", 1)[1]  # длинное имя не повторяется

@@ -14,6 +14,7 @@ import skill_fixtures  # noqa: F401  # добавляет scripts/ в sys.path
 from alla_core.models.clustering import ClusterSignature, ClusteringReport, FailureCluster
 from alla_core.models import common
 from alla_core.models.testops import FailedTestSummary, TriageReport
+from alla_core.services.prompt_builder_service import build_launch_summary_prompt
 from alla_skill_lib import report
 from alla_skill_lib.analysis_format import ClusterAnalysis, parse_analysis
 from alla_skill_lib.proposals import Proposal
@@ -741,6 +742,16 @@ def test_summary_task_stays_small_with_many_problems(tmp_path: Path) -> None:
     rest = count - MAX_SUMMARY_LISTED
     assert f"--- Ещё {rest} проблем поменьше ({rest} тестов), по причинам: приложение — {rest}" in task
     assert len(task) < 25_000
+
+
+def test_launch_summary_prompt_keeps_full_message_without_analysis() -> None:
+    run = _run([1])
+    message = "expected: <200> but was: <500>\n" + "Строка ответа\n" * 400 + "Последняя строка"
+    run["clustering"]["clusters"][0]["example_message"] = message
+    prompt = build_launch_summary_prompt(
+        ClusteringReport.model_validate(run["clustering"]), TriageReport.model_validate(run["triage"]))
+
+    assert f"Сообщение: {message}" in prompt.user_prompt
 
 
 def test_summary_task_size_does_not_grow_with_problems(tmp_path: Path) -> None:

@@ -979,8 +979,8 @@ class TestDetailsAttachmentAugmentation:
         assert "пропущено дополнительных Details" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_large_details_is_truncated_with_marker(self):
-        details = "Expected: <ok>\nActual: " + ("x" * 5000)
+    async def test_large_details_is_appended_in_full(self):
+        details = "Expected: <ok>\nActual: " + "x" * 5000 + "\nПоследняя строка Details"
         att = AttachmentMeta(id=106, name="Details", type="text/plain")
         provider = FakeAttachmentProvider([att], {106: details.encode("utf-8")})
         service = LogExtractionService(provider, LogExtractionConfig(concurrency=1))
@@ -988,10 +988,7 @@ class TestDetailsAttachmentAugmentation:
 
         await service.enrich_with_logs([summary])
 
-        assert summary.status_message is not None
-        appended = summary.status_message.split("\n\n", 1)[1]
-        assert appended.endswith("\n... [Details обрезаны]")
-        assert len(appended) == 4096 + len("\n... [Details обрезаны]")
+        assert summary.status_message == f"AssertionError\n\n{details}"
 
     @pytest.mark.asyncio
     async def test_details_is_idempotent_when_already_inline(self):

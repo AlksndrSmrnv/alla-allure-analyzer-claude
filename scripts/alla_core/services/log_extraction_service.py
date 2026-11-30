@@ -442,7 +442,6 @@ _PROCESSABLE_MIME_EXACT = frozenset({
     "text/xml",
     "application/x-ndjson",
 })
-_DETAILS_MAX_APPEND_CHARS = 4096
 _DETAILS_ALLOWED_EXTENSIONS = frozenset({"", ".txt", ".log"})
 
 
@@ -463,7 +462,7 @@ def _augment_status_message_with_details(
     summary: FailedTestSummary,
     details_text: str,
 ) -> bool:
-    """Добавить Details-текст в status_message с нормализацией и cap."""
+    """Добавить нормализованный текст Details в status_message целиком."""
     normalized = details_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         return False
@@ -472,12 +471,6 @@ def _augment_status_message_with_details(
     current_normalized = current.replace("\r\n", "\n").replace("\r", "\n")
     if normalized in current or normalized in current_normalized:
         return False
-
-    if len(normalized) > _DETAILS_MAX_APPEND_CHARS:
-        normalized = (
-            normalized[:_DETAILS_MAX_APPEND_CHARS]
-            + "\n... [Details обрезаны]"
-        )
 
     summary.status_message = normalized if not current else f"{current}\n\n{normalized}"
     return True

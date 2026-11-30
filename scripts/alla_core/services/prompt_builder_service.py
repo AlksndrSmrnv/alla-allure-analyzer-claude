@@ -35,8 +35,8 @@ __all__ = [
     "DEFAULT_LOG_MAX_CHARS",
 ]
 
-DEFAULT_MESSAGE_MAX_CHARS = 2000
-DEFAULT_TRACE_MAX_CHARS = 400
+DEFAULT_MESSAGE_MAX_CHARS: int = 0
+DEFAULT_TRACE_MAX_CHARS: int = 2000
 DEFAULT_LOG_MAX_CHARS = 8000
 
 DATA_HEADING = "## Данные"
@@ -152,7 +152,7 @@ def build_cluster_analysis_prompt(
     log_snippet: str | None = None,
     full_trace: str | None = None,
     *,
-    message_max_chars: int = DEFAULT_MESSAGE_MAX_CHARS,
+    message_max_chars: int | None = DEFAULT_MESSAGE_MAX_CHARS,
     trace_max_chars: int = DEFAULT_TRACE_MAX_CHARS,
     log_max_chars: int = DEFAULT_LOG_MAX_CHARS,
     normalize_evidence: bool = True,
@@ -277,15 +277,16 @@ def build_cluster_examples_prompt(
     cluster: FailureCluster,
     examples: list[PromptExample],
     *,
-    message_max_chars: int = DEFAULT_MESSAGE_MAX_CHARS,
+    message_max_chars: int | None = DEFAULT_MESSAGE_MAX_CHARS,
     trace_max_chars: int = DEFAULT_TRACE_MAX_CHARS,
     log_max_chars: int = DEFAULT_LOG_MAX_CHARS,
 ) -> ClusterAnalysisPrompt:
     """Данные кластера по примерам: у каждого свой блок, id кусков общие (S1, S2…).
 
     Один пример — тот же вид, что у :func:`build_cluster_analysis_prompt`. Несколько —
-    лимиты сообщения, трейса и лога делятся: первому (типичному) половина, остальным
-    поровну из остатка (:func:`example_shares`). Сообщение и трейс, совпадающие с
+    лимиты трейса, лога и явно заданный положительный лимит сообщения делятся:
+    первому (типичному) половина, остальным поровну из остатка (:func:`example_shares`).
+    По умолчанию сообщения передаются целиком. Сообщение и трейс, совпадающие с
     первым примером, не повторяются. Лог примера ожидается уже отобранным под его долю;
     трейс, не влезающий в долю, заменяется ``short_trace`` (если он есть).
     """
@@ -334,8 +335,10 @@ def build_cluster_examples_prompt(
         if same_message:
             parts.append("Сообщение об ошибке — такое же, как в примере 1.")
         elif example.message:
-            add_source("message", _truncate_prompt_text(
-                example.message, max(1, int(message_max_chars * share))), example)
+            message_budget = message_max_chars
+            if message_max_chars is not None and message_max_chars > 0:
+                message_budget = max(1, int(message_max_chars * share))
+            add_source("message", _truncate_prompt_text(example.message, message_budget), example)
         same_trace = (number > 1 and first is not None and bool(example.trace)
                       and _trace_key(example.trace) == _trace_key(first.trace))
         if same_trace:
@@ -432,10 +435,7 @@ def build_launch_summary_prompt(
         if cluster.example_step_path:
             parts.append(f"Шаг теста: {cluster.example_step_path}")
         if cluster.example_message:
-            msg = cluster.example_message
-            if len(msg) > 500:
-                msg = msg[:500] + _TRUNCATION_SUFFIX
-            parts.append(f"Сообщение: {msg}")
+            parts.append(f"Сообщение: {cluster.example_message}")
         if cluster.example_trace_snippet:
             trace = cluster.example_trace_snippet
             if len(trace) > 800:
@@ -448,7 +448,7 @@ def build_launch_summary_prompt(
     )
 
 
-def _truncate_prompt_text(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
+def _truncate_prompt_text(text: str, max_chars: int | None) -> str:
+    if max_chars is None or max_chars <= 0 or len(text) <= max_chars:
         return text
     return text[:max_chars] + _TRUNCATION_SUFFIX

@@ -334,11 +334,12 @@ def _planned(method: str, message: str = "expected: <200> but was: <500>") -> Pl
 def test_surefire_reports_are_read_per_method_with_parameters_and_reruns(tmp_path: Path) -> None:
     reports = tmp_path / "target" / "surefire-reports"
     reports.mkdir(parents=True)
+    message = "boom 2: " + "diagnostic context " * 250 + "last field"
     (reports / "TEST-ru.company.orders.OrderTest-alla-j-1.xml").write_text(
         '<testsuite name="ru.company.orders.OrderTest(alla-j-1)">'
         '<testcase name="param(int)[1]" classname="ru.company.orders.OrderTest(alla-j-1)"/>'
         '<testcase name="param(int)[2]" classname="ru.company.orders.OrderTest(alla-j-1)">'
-        '<failure message="boom 2">trace</failure></testcase>'
+        f'<failure message="{message}">trace</failure></testcase>'
         '<testcase name="flaky" classname="ru.company.orders.OrderTest(alla-j-1)">'
         '<flakyFailure message="first"/></testcase>'
         '<testcase name="always" classname="ru.company.orders.OrderTest(alla-j-1)">'
@@ -351,7 +352,7 @@ def test_surefire_reports_are_read_per_method_with_parameters_and_reruns(tmp_pat
 
     cases = read_reports(tmp_path, "alla-j-1")
 
-    assert method_result(cases, _planned("param")) == rerun.CaseResult("failed", "boom 2")
+    assert method_result(cases, _planned("param")) == rerun.CaseResult("failed", message)
     assert method_result(cases, _planned("flaky")) == rerun.CaseResult("passed", flaky=True)
     assert method_result(cases, _planned("always")) == rerun.CaseResult("failed", "again")
     assert method_result(cases, _planned("off")) == rerun.CaseResult("skipped")
@@ -1058,7 +1059,10 @@ def test_variants_of_a_method_keep_every_ci_error_and_each_problem_its_own_test(
 ) -> None:
     run_dir, run, _ = _prepare(nested_project, capsys)
     tests = {test["test_result_id"]: test for test in run["triage"]["failed_tests"]}
-    tests[102].update(full_name=f"{ORDER}.createOrder[2]", status_message="boom 2")
+    message = "diagnostic context " * 250 + "first variant"
+    variant_message = "diagnostic context " * 250 + "second variant"
+    tests[101]["status_message"] = message
+    tests[102].update(full_name=f"{ORDER}.createOrder[2]", status_message=variant_message)
     tests[103].update(full_name=f"{ORDER}.createOrder[3]")  # тот же метод в другой проблеме
     order, login = _problem_of(run, 101), _problem_of(run, 103)
     picks = [(entry, test) for entry in run["clusters"]
@@ -1069,7 +1073,8 @@ def test_variants_of_a_method_keep_every_ci_error_and_each_problem_its_own_test(
 
     assert [(int(t.file_id), t.method) for t in plan.tests] == [
         (int(order), "createOrder"), (int(login), "createOrder")]
-    assert plan.tests[0].other_messages == ["boom 2"]
+    assert plan.tests[0].message == message
+    assert plan.tests[0].other_messages == [variant_message]
     assert plan.tests[0].other_ids == [102]
     signals = {int(t["test_result_id"]): codes for t, codes in ((tests[101], []),
                                                                  (tests[102], ["retry_passed"]))}
@@ -1079,7 +1084,7 @@ def test_variants_of_a_method_keep_every_ci_error_and_each_problem_its_own_test(
     assert surefire_filter(plan.tests) == f"{ORDER}#createOrder"
 
     # Локально воспроизводится ошибка второго варианта — это падение из CI, а не «иначе».
-    skill_fake_maven.install(tmp_path, {f"{ORDER}#createOrder": ["failed:boom 2"]})
+    skill_fake_maven.install(tmp_path, {f"{ORDER}#createOrder": [f"failed:{variant_message}"]})
     files, job = _job(tmp_path, timeout=60, test=replace(plan.tests[0], module=""))
     item = execute(files, job)["tests"][0]
     assert (item["outcome"], item["runs"]) == ("reproduced", 3)

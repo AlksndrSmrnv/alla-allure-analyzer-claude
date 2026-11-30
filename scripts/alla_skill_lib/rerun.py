@@ -54,7 +54,6 @@ NOT_IN_REACTOR = "Could not find the selected project in the reactor"
 TESTS_SKIPPED = "Tests are skipped."
 
 MAX_SHOWN_SKIPPED = 10
-MESSAGE_KEEP_CHARS = 4000
 MAX_OFFER_NAMES = 5
 # Признаки нестабильности теста (отбор — ``flaky.py``): код → как назвать пользователю.
 SIGNALS = {
@@ -197,7 +196,7 @@ def build_plan(
         if key in seen:
             merged = seen[key]
             merged.other_ids.append(int(test["test_result_id"]))
-            message = str(test.get("status_message") or "")[:MESSAGE_KEEP_CHARS]
+            message = str(test.get("status_message") or "")
             if not message.strip() and not merged.ci_message_missing:
                 # PlannedTest неизменяемый: заменяем его и в плане, и в seen.
                 updated = replace(merged, ci_message_missing=True)
@@ -233,7 +232,7 @@ def build_plan(
             method=jvm.method,
             source=jvm.source.as_posix(),
             module=module,
-            message=str(test.get("status_message") or "")[:MESSAGE_KEEP_CHARS],
+            message=str(test.get("status_message") or ""),
             duration_ms=test.get("duration_ms"),
             changed=changed,
             signals=list((signals or {}).get(int(test["test_result_id"]), [])),
@@ -589,7 +588,7 @@ def _case_result(case: ElementTree.Element) -> CaseResult:
         if failed is not None:
             message = failed.get("message") or _EXCEPTION_PREFIX_RE.sub(
                 "", first_line(failed.text or ""))
-            return CaseResult("failed", message[:MESSAGE_KEEP_CHARS])
+            return CaseResult("failed", message)
     if case.find("skipped") is not None:
         return CaseResult("skipped")
     flaky = case.find("flakyFailure") is not None or case.find("flakyError") is not None

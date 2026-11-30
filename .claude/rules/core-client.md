@@ -155,8 +155,8 @@ raw деклараций не даёт скрыть токен пустым по
 | `ALLURE_LOGS_CLUSTERING_WEIGHT` | нет | `0.15` | Вес log channel в кластеризации |
 | `ALLURE_CLUSTERING_LOG_SPLIT_THRESHOLD` | нет | `0.30` | Gate по ошибкам лога (см. `core-clustering.md`, «Кластеризация»); `0.0` отключает |
 | `ALLURE_CLUSTERING_RESOURCE_GATE` | нет | `true` | Gate по хостам и локаторам сообщения (см. `core-clustering.md`, «Кластеризация») |
-| `ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS` | нет | `2000` | Лимит message в задании |
-| `ALLURE_LLM_PROMPT_TRACE_MAX_CHARS` | нет | `400` | Лимит trace в задании |
+| `ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS` | нет | `0` | `0` сохраняет `statusDetails.message` целиком, `> 0` задаёт лимит в задании |
+| `ALLURE_LLM_PROMPT_TRACE_MAX_CHARS` | нет | `2000` | Лимит trace в задании |
 | `ALLURE_LLM_PROMPT_LOG_MAX_CHARS` | нет | `8000` | Лимит log в задании |
 | `ALLURE_RETRY_MAX_DETAIL_REQUESTS` | нет | `200` | Потолок запросов результата по id (без expand) за ошибками попыток на прогон; `0` — не запрашивать |
 | `ALLURE_IMAGES_PER_PROBLEM` | нет | `3` | Скриншотов на проблему в задании (0–3); `0` — не скачивать |
