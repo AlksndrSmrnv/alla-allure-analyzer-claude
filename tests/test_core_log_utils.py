@@ -1,13 +1,10 @@
 """Тесты для утилит разбора лог-секций."""
 
-import pytest
-
 import skill_fixtures  # noqa: F401  # добавляет scripts/ в sys.path
 from alla_core.utils.log_utils import (
     extract_correlation_pairs_from_json,
     extract_correlation_pairs_from_text,
     operation_ids,
-    parse_correlation_line,
     parse_log_sections,
 )
 
@@ -51,61 +48,6 @@ def test_parse_log_sections_returns_empty_when_only_http_is_filtered_out() -> No
     )
 
     assert parse_log_sections(log_snippet, include_http=False) == []
-
-
-def test_parse_correlation_line_normalizes_keys_and_keeps_first_value() -> None:
-    line = "Корреляция: OperUID=op-1, rqUID=req-1, operUID=op-2"
-
-    assert parse_correlation_line(line) == {
-        "operUID": "op-1",
-        "rqUID": "req-1",
-    }
-
-
-def test_parse_correlation_line_drops_type_name_placeholders() -> None:
-    line = "Корреляция: operUID=String, rqUID=String"
-
-    assert parse_correlation_line(line) == {}
-
-
-def test_parse_correlation_line_picks_real_value_after_placeholder() -> None:
-    line = "Корреляция: operUID=String, operUID=ab12cd34"
-
-    assert parse_correlation_line(line) == {"operUID": "ab12cd34"}
-
-
-@pytest.mark.parametrize("placeholder", ["string", "STRING", "String", " String "])
-def test_parse_correlation_line_drops_placeholders_case_insensitive(
-    placeholder: str,
-) -> None:
-    line = f"Корреляция: rqUID={placeholder}, rqUID=real-id-123"
-
-    assert parse_correlation_line(line) == {"rqUID": "real-id-123"}
-
-
-def test_parse_correlation_line_keeps_short_legacy_ids() -> None:
-    """Legacy HTTP-логи часто содержат 3-символьные id (см. test_clustering_service)."""
-    line = "Корреляция: operUID=abc, rqUID=def"
-
-    assert parse_correlation_line(line) == {"operUID": "abc", "rqUID": "def"}
-
-
-def test_parse_correlation_line_keeps_full_value_with_special_chars() -> None:
-    """Значение со спец-символами и точками целиком сохраняется, а не обрезается."""
-    line = "Корреляция: traceId=svc.v1.req-12345/xyz, rqUID=req-1"
-
-    assert parse_correlation_line(line) == {
-        "traceId": "svc.v1.req-12345/xyz",
-        "rqUID": "req-1",
-    }
-
-
-def test_parse_correlation_line_does_not_truncate_long_values() -> None:
-    """Значения длиннее 64 символов не должны обрезаться regex-ом."""
-    long_value = "a" * 96
-    line = f"Корреляция: traceId={long_value}"
-
-    assert parse_correlation_line(line) == {"traceId": long_value}
 
 
 def test_extract_correlation_pairs_from_text_json_format() -> None:

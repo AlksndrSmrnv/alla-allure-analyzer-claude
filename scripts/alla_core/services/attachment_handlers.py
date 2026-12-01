@@ -237,7 +237,7 @@ class StructuredErrorLogHandler:
 
 
 # ---------------------------------------------------------------------------
-# ErrorBlocksHandler — обёртка над _extract_error_blocks для text
+# ErrorBlocksHandler — обёртка над error_events для text и json
 # ---------------------------------------------------------------------------
 
 

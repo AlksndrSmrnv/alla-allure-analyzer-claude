@@ -1088,3 +1088,74 @@ def test_unreadable_source_of_a_rejected_fix_does_not_break_next_or_apply(
 
     assert done.startswith("STATUS: done"), done
     assert applied.startswith("STATUS: error"), applied
+
+
+@pytest.mark.parametrize(
+    "changed",
+    ["файл изменён локально", "правка агента применена", "код: неизвестно", "проверенная правка"],
+)
+def test_changed_code_does_not_unmark_flaky(changed: str) -> None:
+    """На изменённом коде (или когда git не ответил) отметка «нестабильный» не снимается."""
+    from alla_skill_lib import flaky
+
+    item = {"test_result_id": 1, "outcome": "reproduced", "runs": 3, "changed": changed}
+    result = {"attempts": 3, "tests": [item]}
+    plan = {"tests": [{"test_result_id": 1, "message": "boom"}]}
+    marks = {1: {"test": "a.B.m"}}
+
+    assert flaky.remember_plan(result, plan, marks).unmark == []
+
+
+def test_sync_preserves_partial_state_on_sync_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Сбой записи второй проблемы не теряет обновлённый хэш первой в state[FIX_AUTO_STATE]."""
+    from alla_skill_lib import workspace as ws
+
+    paths = ws.RunPaths(tmp_path / "run")
+    paths.analyses_dir.mkdir(parents=True)
+    kb_dir = tmp_path / "alla-kb"
+    fact1 = fix_facts.FixFact(
+        id="aaaaaaaaaaaa", signature="v12:1", log_digest="none", tests=["a.T.m1"],
+        file="src/T1.java", line=1, before=["old1"], after=["new1"],
+        launch_id=1, date="2026-12-01",
+    )
+    fact2 = fix_facts.FixFact(
+        id="bbbbbbbbbbbb", signature="v12:2", log_digest="none", tests=["a.T.m2"],
+        file="src/T2.java", line=1, before=["old2"], after=["new2"],
+        launch_id=1, date="2026-12-01",
+    )
+    store = fix_facts.FixStore(kb_dir)
+    store.save(fact1)
+    store.save(fact2)
+    old_text = "ЧТО СЛОМАЛОСЬ: old script analysis\n"
+    paths.analysis("01").write_text(old_text, encoding="utf-8")
+    state: dict[str, object] = {
+        fix_facts.FIX_AUTO_STATE: {"01": {"analysis": fix_facts.digest(old_text)}},
+    }
+    run: dict[str, object] = {
+        "project_root": str(tmp_path),
+        "clusters": [
+            {"file_id": "01", "kb_dir": str(kb_dir), "fix_auto": {"id": fact1.id}},
+            {"file_id": "02", "kb_dir": str(kb_dir), "fix_auto": {"id": fact2.id}},
+        ],
+    }
+    new_text_1 = "ЧТО СЛОМАЛОСЬ: updated script analysis 1\n"
+    new_text_2 = "ЧТО СЛОМАЛОСЬ: updated script analysis 2\n"
+    monkeypatch.setattr(
+        fix_facts, "current_text",
+        lambda _p, _r, entry: new_text_1 if entry["file_id"] == "01" else new_text_2,
+    )
+    real_write = ws.write_atomic
+
+    def fail_second(path: Path, text: str) -> None:
+        if path == paths.analysis("02"):
+            raise OSError("disk full")
+        real_write(path, text)
+
+    monkeypatch.setattr(ws, "write_atomic", fail_second)
+    with pytest.raises(fix_facts.SyncError):
+        fix_facts.sync(paths, run, state)
+
+    assert state[fix_facts.FIX_AUTO_STATE]["01"]["analysis"] == fix_facts.digest(new_text_1)
+    assert fix_facts.fix_auto_written(state, "01", new_text_1, run["clusters"][0]) is True

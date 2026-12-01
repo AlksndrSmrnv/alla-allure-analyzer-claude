@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 
 from alla_core.config import Settings
-from alla_core.exceptions import AllureApiError, AuthenticationError, McpError, PaginationLimitError
+from alla_core.exceptions import AllureApiError, McpError, PaginationLimitError
 from alla_skill_lib import workspace as ws
 
 
@@ -101,10 +101,7 @@ def fetch_error_hint(exc: BaseException, settings: Settings, env_file: Path) -> 
             "Запуск не найден: проверь номер запуска и что ALLURE_ENDPOINT указывает "
             "на нужный TestOps (адрес сайта, без /api в конце)."
         )
-    if (
-        any(isinstance(item, AuthenticationError) for item in causes)
-        or (api is not None and api.status_code in (401, 403))
-    ):
+    if api is not None and api.status_code in (401, 403):
         return (
             "Проверь ALLURE_TOKEN в системном хранилище ОС (или в окружении CI): токен "
             "неверный, просрочен или у него нет доступа к проекту. "

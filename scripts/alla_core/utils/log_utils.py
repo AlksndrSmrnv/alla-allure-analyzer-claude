@@ -75,17 +75,6 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     }
 )
 _KEY_ALTERNATION = "|".join(re.escape(key) for key in _CANONICAL_CORRELATION_KEYS)
-_CORRELATION_LINE_RE = re.compile(
-    r"^\s*Корреляция:\s*(?P<pairs>.+?)\s*$",
-    re.IGNORECASE,
-)
-# Для разбора структурированной строки ``Корреляция: k=v, k=v`` сохраняем
-# delimiter-based парсинг "до запятой/конца строки", иначе короткие легаси-id
-# (``operUID=abc``) и значения вне ``_CORRELATION_VALUE_PATTERN`` просто
-# выпадут. Фильтр плейсхолдеров применяется уже к полному извлечённому value.
-_CORRELATION_PAIR_RE = re.compile(
-    r"(?P<key>[A-Za-z][A-Za-z0-9]*)\s*=\s*(?P<value>[^,\s][^,]*?)(?=\s*(?:,|$))"
-)
 _CORR_ID_JSON_RE = re.compile(
     rf"\"(?P<key>{_KEY_ALTERNATION})\"\s*:\s*\"(?P<value>{_CORRELATION_VALUE_PATTERN})\"",
     re.IGNORECASE,
@@ -111,27 +100,6 @@ _CORR_ID_JSON_NUMBER_RE = re.compile(
 
 def _is_placeholder_value(value: str) -> bool:
     return value.strip().lower() in _PLACEHOLDER_VALUES
-
-
-def parse_correlation_line(line: str) -> dict[str, str]:
-    """Разобрать строку ``Корреляция: ...`` в mapping key -> value.
-
-    Ключи нормализуются к каноничному display-виду (``operUID``, ``rqUID``).
-    При дублирующихся ключах сохраняется первое непустое значение.
-    """
-    match = _CORRELATION_LINE_RE.match(line)
-    if match is None:
-        return {}
-
-    pairs: dict[str, str] = {}
-    for pair_match in _CORRELATION_PAIR_RE.finditer(match.group("pairs")):
-        raw_key = pair_match.group("key").strip()
-        raw_value = pair_match.group("value").strip()
-        if not raw_value or _is_placeholder_value(raw_value):
-            continue
-        display_key = _CANONICAL_CORRELATION_KEYS.get(raw_key.lower(), raw_key)
-        pairs.setdefault(display_key, raw_value)
-    return pairs
 
 
 def extract_correlation_pairs_from_text(text: str) -> dict[str, str]:

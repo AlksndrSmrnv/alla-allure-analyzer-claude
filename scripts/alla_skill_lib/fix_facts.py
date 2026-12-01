@@ -707,70 +707,72 @@ def sync(paths: ws.RunPaths, run: dict[str, Any], state: dict[str, Any]) -> set[
         key: dict(value) for key, value in (state.get(FIX_AUTO_STATE) or {}).items()
         if isinstance(value, dict)}
     active: set[str] = set()
-    for entry in run["clusters"]:
-        auto = entry.get("fix_auto")
-        if not auto:
-            continue
-        file_id = entry["file_id"]
-        ours = written.get(file_id, {})
-        analysis_path, proposal_path = paths.analysis(file_id), paths.proposal(file_id)
-        current = ws.read_text(analysis_path) if analysis_path.is_file() else ""
-        proposal = ws.read_text(proposal_path) if proposal_path.is_file() else ""
-        fact = current_fact(entry)
-        # Своё предложение — по отметке или по тексту факта, и отвергнутого тоже: после reject
-        # без отметки в state.json оно иначе осталось бы и прошло как правка модели (ревью Codex).
-        known = FixStore(Path(str(entry["kb_dir"]))).get_any(str(auto.get("id"))) \
-            if entry.get("kb_dir") else None
-        own_proposal = (not proposal.strip() or digest(proposal) == ours.get("proposal")
-                        or (known is not None and proposal == proposal_text(known)))
-        # Место правки — по текущему файлу: после apply или отката совет меняется (ревью Codex).
-        text = current_text(paths, run, entry)
-        if current.strip() and not fix_auto_written(state, file_id, current, entry):
-            # Разбор чужой (модели или поправлен руками) — его не трогаем. Но если факт больше
-            # не действует, своё неприменённое предложение снимаем: иначе отвергнутая правка
-            # ушла бы в вопрос apply (ревью Grok).
-            if (fact is None or text is None) and proposal.strip() and own_proposal \
-                    and not paths.proposal_record(file_id).is_file():
-                proposal_path.unlink(missing_ok=True)
-                # Отметку разбора оставляем: без неё правку руками узнали бы по началу текста
-                # как шаблон скрипта и стёрли следующим next (ревью Grok).
-                if file_id in written:
-                    written[file_id].pop("proposal", None)
-            continue
-        if fact is None or text is None:
-            if current.strip():
-                analysis_path.unlink(missing_ok=True)
-            if proposal.strip() and own_proposal and not paths.proposal_record(file_id).is_file():
-                proposal_path.unlink(missing_ok=True)
-            written.pop(file_id, None)
-            continue
-        ours = {"analysis": digest(text),
-                **({"proposal": written[file_id]["proposal"]}
-                   if "proposal" in written.get(file_id, {}) else {})}
-        try:
-            # Атомарно и с отметкой владельца сразу: сбой записи следующей проблемы не должен
-            # оставить шаблон скрипта «чужим» разбором (ревью Grok).
-            if current != text:
-                analysis_path.parent.mkdir(parents=True, exist_ok=True)
-                ws.write_atomic(analysis_path, text)
-        except OSError as exc:
-            # Отдать проблему модели нельзя: её разбор стал бы «чужим», а «верны все» сохранил
-            # бы его записью базы знаний вместо проверенной правки (ревью Grok).
-            raise SyncError(f"разбор проблемы {int(file_id)} по проверенной правке не "
-                            f"записан: {exc}") from exc
-        written[file_id] = dict(ours)
-        active.add(file_id)  # разбор — скрипта, даже если предложение ниже не записалось
-        if own_proposal and not paths.proposal_record(file_id).is_file():
-            wanted = proposal_text(fact)
+    try:
+        for entry in run["clusters"]:
+            auto = entry.get("fix_auto")
+            if not auto:
+                continue
+            file_id = entry["file_id"]
+            ours = written.get(file_id, {})
+            analysis_path, proposal_path = paths.analysis(file_id), paths.proposal(file_id)
+            current = ws.read_text(analysis_path) if analysis_path.is_file() else ""
+            proposal = ws.read_text(proposal_path) if proposal_path.is_file() else ""
+            fact = current_fact(entry)
+            # Своё предложение — по отметке или по тексту факта, и отвергнутого тоже: после reject
+            # без отметки в state.json оно иначе осталось бы и прошло как правка модели (ревью Codex).
+            known = FixStore(Path(str(entry["kb_dir"]))).get_any(str(auto.get("id"))) \
+                if entry.get("kb_dir") else None
+            own_proposal = (not proposal.strip() or digest(proposal) == ours.get("proposal")
+                            or (known is not None and proposal == proposal_text(known)))
+            # Место правки — по текущему файлу: после apply или отката совет меняется (ревью Codex).
+            text = current_text(paths, run, entry)
+            if current.strip() and not fix_auto_written(state, file_id, current, entry):
+                # Разбор чужой (модели или поправлен руками) — его не трогаем. Но если факт больше
+                # не действует, своё неприменённое предложение снимаем: иначе отвергнутая правка
+                # ушла бы в вопрос apply (ревью Grok).
+                if (fact is None or text is None) and proposal.strip() and own_proposal \
+                        and not paths.proposal_record(file_id).is_file():
+                    proposal_path.unlink(missing_ok=True)
+                    # Отметку разбора оставляем: без неё правку руками узнали бы по началу текста
+                    # как шаблон скрипта и стёрли следующим next (ревью Grok).
+                    if file_id in written:
+                        written[file_id].pop("proposal", None)
+                continue
+            if fact is None or text is None:
+                if current.strip():
+                    analysis_path.unlink(missing_ok=True)
+                if proposal.strip() and own_proposal and not paths.proposal_record(file_id).is_file():
+                    proposal_path.unlink(missing_ok=True)
+                written.pop(file_id, None)
+                continue
+            ours = {"analysis": digest(text),
+                    **({"proposal": written[file_id]["proposal"]}
+                       if "proposal" in written.get(file_id, {}) else {})}
             try:
-                if proposal != wanted:
-                    proposal_path.parent.mkdir(parents=True, exist_ok=True)
-                    ws.write_atomic(proposal_path, wanted)
-                written[file_id]["proposal"] = digest(wanted)
-            except OSError:
-                continue  # предложение — следующим next; модели его не отдаём (cli)
-    if written:
-        state[FIX_AUTO_STATE] = written
-    else:
-        state.pop(FIX_AUTO_STATE, None)
+                # Атомарно и с отметкой владельца сразу: сбой записи следующей проблемы не должен
+                # оставить шаблон скрипта «чужим» разбором (ревью Grok).
+                if current != text:
+                    analysis_path.parent.mkdir(parents=True, exist_ok=True)
+                    ws.write_atomic(analysis_path, text)
+            except OSError as exc:
+                # Отдать проблему модели нельзя: её разбор стал бы «чужим», а «верны все» сохранил
+                # бы его записью базы знаний вместо проверенной правки (ревью Grok).
+                raise SyncError(f"разбор проблемы {int(file_id)} по проверенной правке не "
+                                f"записан: {exc}") from exc
+            written[file_id] = dict(ours)
+            active.add(file_id)  # разбор — скрипта, даже если предложение ниже не записалось
+            if own_proposal and not paths.proposal_record(file_id).is_file():
+                wanted = proposal_text(fact)
+                try:
+                    if proposal != wanted:
+                        proposal_path.parent.mkdir(parents=True, exist_ok=True)
+                        ws.write_atomic(proposal_path, wanted)
+                    written[file_id]["proposal"] = digest(wanted)
+                except OSError:
+                    continue  # предложение — следующим next; модели его не отдаём (cli)
+    finally:
+        if written:
+            state[FIX_AUTO_STATE] = written
+        else:
+            state.pop(FIX_AUTO_STATE, None)
     return active

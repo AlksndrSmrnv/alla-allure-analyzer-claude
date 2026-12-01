@@ -15,10 +15,10 @@ from alla_core.services.clustering_service import _build_log_document
 from alla_core.services.log_extraction_service import (
     LogExtractionConfig,
     LogExtractionService,
-    _extract_error_blocks,
 )
 from alla_core.utils.log_events import (
     SOURCE_MARK_RE,
+    error_events,
     render_error_blocks,
     source_mark,
     strip_source_marks,
@@ -28,6 +28,10 @@ from alla_core.utils.log_utils import parse_log_sections
 from alla_core.utils.text_normalization import numeric_codes
 from alla_skill_lib.signature import cluster_signature, cluster_sources, signature_material
 from eval import corpus_dev
+
+
+def _extract_error_blocks(log_text: str) -> str:
+    return "\n\n".join(event.text for event in error_events(log_text))
 
 REPEATED = "".join(
     f"2026-10-03 10:00:{i:02d} [ERROR] OrderService: payment gateway timeout\n"

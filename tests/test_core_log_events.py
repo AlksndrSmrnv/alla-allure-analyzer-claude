@@ -8,17 +8,26 @@ import re
 import pytest
 import skill_fixtures  # noqa: F401  # scripts/ в sys.path
 
-from alla_core.services.log_extraction_service import _detect_content_type, _extract_error_blocks
+from alla_core.services.log_extraction_service import _detect_content_type
 from alla_core.utils.log_events import (
     _TIMESTAMP_RE,
+    LogEvent,
     error_events,
     error_field_codes,
     has_error_fields,
-    parse_events,
+    iter_events,
     render_error_blocks,
     strip_source_marks,
 )
 from eval import corpus_dev
+
+
+def parse_events(text: str) -> list[LogEvent]:
+    return list(iter_events(text))
+
+
+def _extract_error_blocks(log_text: str) -> str:
+    return "\n\n".join(event.text for event in error_events(log_text))
 
 FORMAT_LOGS = {
     "spring-boot": (corpus_dev.SPRING_BOOT_LOG, "merchant terminal T-77 is blocked"),

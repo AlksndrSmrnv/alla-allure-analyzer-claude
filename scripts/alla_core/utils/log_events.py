@@ -506,10 +506,6 @@ def iter_events(text: str) -> Iterator[LogEvent]:
         yield current
 
 
-def parse_events(text: str) -> list[LogEvent]:
-    return list(iter_events(text))
-
-
 def error_events(text: str) -> Iterator[LogEvent]:
     """События-ошибки: уровень ошибки, Traceback, исключение со стеком или запись любого
     уровня с полями ошибки ответа (:func:`has_error_fields`)."""

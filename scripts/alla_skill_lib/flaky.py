@@ -230,8 +230,8 @@ def remember_plan(
         test_id = int(item["test_result_id"])
         if item.get("outcome") == "passed" and not item.get("changed") and signals.get(test_id):
             mark.append({**item, "signals": signals[test_id]})
-        elif (item.get("outcome") == "reproduced" and not item.get("cut")
-              and int(item.get("runs") or 0) >= attempts and test_id in marks
-              and known_error.get(test_id)):
+        elif (item.get("outcome") == "reproduced" and not item.get("changed")
+              and not item.get("cut") and int(item.get("runs") or 0) >= attempts
+              and test_id in marks and known_error.get(test_id)):
             unmark.append(item)
     return RememberPlan(mark, unmark)

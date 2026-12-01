@@ -6,11 +6,8 @@ from pydantic import BaseModel, Field
 class ClusterSignature(BaseModel):
     """Сигнатура кластера — общие признаки, объединяющие тесты в группу."""
 
-    exception_type: str | None = None
     message_pattern: str | None = None
-    common_frames: list[str] = Field(default_factory=list)
     category: str | None = None
-    representative_message: str | None = None
 
 
 class ClusterExample(BaseModel):

@@ -220,3 +220,27 @@ def test_tomcat_thread_names_are_not_error_codes() -> None:
     examples = select_examples([0, 1, 2, 3], failures, distance, ([ASSERT] * 4, ["s"] * 4, docs))
     assert [(e.role, e.test_result_id) for e in examples] == [
         ("typical", 80), ("different", 81), ("informative", 83)]
+
+
+def test_select_examples_only_processes_cluster_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    """select_examples не нормализует логи чужих кластеров и пропускает одиночные кластеры."""
+    from alla_core.services import clustering_service
+
+    calls: list[int] = []
+    real_log_codes = clustering_service._log_codes
+
+    def spy_log_codes(failure: FailedTestSummary) -> tuple[str, ...]:
+        calls.append(failure.test_result_id)
+        return real_log_codes(failure)
+
+    monkeypatch.setattr(clustering_service, "_log_codes", spy_log_codes)
+    failures = [_failure(100 + i, _log(f"error kind_{chr(65 + i)}")) for i in range(10)]
+    docs = ([ASSERT] * 10, ["s"] * 10, [f"error kind_{chr(65 + i)}" for i in range(10)])
+
+    singleton = select_examples([3], failures, lambda a, b: 0.0, docs)
+    assert [(e.role, e.test_result_id) for e in singleton] == [("typical", 103)]
+    assert calls == []
+
+    pair = select_examples([2, 7], failures, lambda a, b: 0.0 if a == b else 0.5, docs)
+    assert [e.test_result_id for e in pair] == [102, 107]
+    assert calls == [102, 107]

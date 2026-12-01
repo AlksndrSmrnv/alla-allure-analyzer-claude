@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -154,7 +155,11 @@ class Settings:
                 )
         for name, (low, high) in BOUNDS.items():
             value = getattr(self, name)
-            if (low is not None and value < low) or (high is not None and value > high):
+            if (
+                (isinstance(value, float) and not math.isfinite(value))
+                or (low is not None and value < low)
+                or (high is not None and value > high)
+            ):
                 allowed = f"от {low}" if high is None else f"от {low} до {high}"
                 raise ConfigurationError(
                     f"{ENV_PREFIX}{name.upper()}: допустимо {allowed}, получено {value}"
@@ -307,8 +312,13 @@ def _coerce(name: str, kind: type, raw: str) -> object:
             return False
         raise ConfigurationError(f"{env_name}: ожидается true/false, получено {shown}")
     try:
-        return kind(raw)
+        parsed = kind(raw)
     except ValueError:
         raise ConfigurationError(
             f"{env_name}: ожидается число, получено {shown}"
         ) from None
+    if isinstance(parsed, float) and not math.isfinite(parsed):
+        raise ConfigurationError(
+            f"{env_name}: ожидается конечное число, получено {shown}"
+        )
+    return parsed

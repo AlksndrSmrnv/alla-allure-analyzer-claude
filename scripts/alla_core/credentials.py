@@ -14,7 +14,6 @@ from typing import Any
 from alla_core.exceptions import ConfigurationError
 
 KEYRING_SERVICE = "alla-allure-testops"
-SCOPES = ("workspace", "user")
 _ENTRYPOINT = Path(__file__).resolve().parents[1] / "alla_skill.py"
 SETTING_COMMAND = (
     f'python "{_ENTRYPOINT}" token set'
@@ -266,12 +265,17 @@ def token_status(project_root: Path | None, environ: Mapping[str, str]) -> Token
     except ConfigurationError:
         backends = []
     if backends:
-        backend_available = True
-        backend_name = describe_backend(backends[0])
-        if project_root is not None:
-            ws_account = workspace_account(project_root)
-            has_workspace = any(bool(_get_password(backend, ws_account)) for backend in backends)
-        has_user = any(bool(_get_password(backend, "user")) for backend in backends)
+        try:
+            if project_root is not None:
+                ws_account = workspace_account(project_root)
+                has_workspace = any(bool(_get_password(backend, ws_account)) for backend in backends)
+            has_user = any(bool(_get_password(backend, "user")) for backend in backends)
+        except ConfigurationError:
+            has_workspace = False
+            has_user = False
+        else:
+            backend_available = True
+            backend_name = describe_backend(backends[0])
     if has_env:
         active_source = "env"
     elif has_workspace:

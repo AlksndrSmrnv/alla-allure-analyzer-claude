@@ -12,14 +12,31 @@ from alla_core.models.testops import AttachmentMeta, FailedTestSummary
 from alla_core.services.log_extraction_service import (
     LogExtractionConfig,
     LogExtractionService,
+    _collect_text_http_signals,
     _decode_text,
-    _detect_and_extract_http,
     _detect_content_type,
-    _extract_error_blocks,
-    _extract_text_http_info,
-    _scan_json_for_http_info,
+    _extract_http_artifacts,
+    _format_http_info,
+    _scan_json_for_http_signals,
 )
+from alla_core.utils.log_events import error_events
 from skill_factories import make_failed_test_summary
+
+
+def _extract_error_blocks(log_text: str) -> str:
+    return "\n\n".join(event.text for event in error_events(log_text))
+
+
+def _extract_text_http_info(text: str) -> str:
+    return _format_http_info(_collect_text_http_signals(text))
+
+
+def _scan_json_for_http_info(obj: object) -> str:
+    return _format_http_info(_scan_json_for_http_signals(obj))
+
+
+def _detect_and_extract_http(content: bytes, content_type: str, *, text: str | None = None) -> str:
+    return _extract_http_artifacts(content, content_type, text=text)[0]
 
 
 class TestExtractErrorBlocks:

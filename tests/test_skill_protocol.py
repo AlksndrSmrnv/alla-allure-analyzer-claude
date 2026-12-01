@@ -22,7 +22,7 @@ from test_skill_flow import (
 )
 
 from alla_core.config import Settings
-from alla_core.exceptions import AllureApiError, AuthenticationError, PaginationLimitError
+from alla_core.exceptions import AllureApiError, PaginationLimitError
 from alla_skill_lib import cli
 from alla_skill_lib import workspace as ws
 from alla_skill_lib.errors import fetch_error_hint
@@ -349,7 +349,7 @@ def _wrapped(cause: BaseException, endpoint: str = "mcp") -> AllureApiError:
         (PaginationLimitError("много"), "ALLURE_MAX_PAGES (сейчас 7)"),
         (AllureApiError(404, "нет", "/api/launch/1"), "Запуск не найден"),
         (AllureApiError(403, "нельзя", "/api/launch/1"), "Проверь ALLURE_TOKEN"),
-        (AuthenticationError("HTTP 401"), "Проверь ALLURE_TOKEN"),
+        (AllureApiError(401, "unauthorized", "mcp"), "Проверь ALLURE_TOKEN"),
         (RuntimeError("непонятно"), ""),
     ],
 )

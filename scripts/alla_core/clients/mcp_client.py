@@ -158,7 +158,6 @@ class TestOpsMcpClient:
         session = exchange.headers.get("mcp-session-id")
         self._session_id = session or None
         self._protocol = version
-        self._generation += 1
         notified = await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, None)
         self._check_status(notified, had_session=False)
         tools: list[dict[str, Any]] = []
@@ -193,6 +192,7 @@ class TestOpsMcpClient:
                 "а он не задан: нужен ALLURE_PROJECT_ID",
             )
         self._params = params
+        self._generation += 1
         return tools
 
     async def _ensure_ready(self) -> dict[str, str | None]:
@@ -495,7 +495,7 @@ class TestOpsMcpClient:
         exchange = await self._request(method, params)
         if exchange.status == 404 and self._session_id:
             async with self._init_lock:
-                if self._generation == generation:
+                if self._generation == generation or self._params is None:
                     logger.info("MCP TestOps: сеанс истёк, открываю новый")
                     await self._initialize()
             exchange = await self._request(method, params)
@@ -837,19 +837,26 @@ def _step(raw: dict[str, Any], metas: dict[int, AttachmentMeta]) -> ExecutionSte
     return ExecutionStep.model_validate(data)
 
 
+_BASE64_WS = str.maketrans("", "", " \t\r\n")
+
+
 def _decode(content: str, mime: str | None) -> bytes:
     """Байты вложения: текстовый MIME — строка как есть (UTF-8), другой MIME — base64.
 
     Без MIME строка — base64, только если раскодированное похоже на бинарный файл (сигнатура
     картинки, PDF, архива или нулевые байты): слово «test» тоже правильный base64, а лог
-    без типа должен остаться логом.
+    без типа должен остаться логом. MIME-переносы строк (``\\r``, ``\\n``, пробелы, табы)
+    снимаются до ``b64decode(validate=True)``.
     """
     kind = (mime or "").lower().split(";")[0].strip()
     text = content.encode("utf-8")
     if kind.startswith(_TEXT_TYPES) or kind.endswith(("+json", "+xml")):
         return text
+    compact = content.translate(_BASE64_WS)
+    if not compact:
+        return text
     try:
-        data = base64.b64decode(content, validate=True)
+        data = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError):
         return text
     if kind or data.startswith(_BINARY_MAGIC) or b"\x00" in data[:4096]:

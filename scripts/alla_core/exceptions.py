@@ -9,10 +9,6 @@ class ConfigurationError(AllaError):
     """Отсутствующая или некорректная конфигурация."""
 
 
-class AuthenticationError(AllaError):
-    """Не удалось аутентифицироваться в Allure TestOps."""
-
-
 class AllureApiError(AllaError):
     """HTTP-ошибка от Allure TestOps API."""
 
@@ -42,8 +38,6 @@ FATAL_MCP_REASONS = frozenset({"not_found", "transport", "no_tool", "no_project"
 
 def is_fatal_testops_error(exc: BaseException) -> bool:
     """Системная ошибка доступа, политики или сеанса TestOps: продолжать цикл бессмысленно."""
-    if isinstance(exc, AuthenticationError):
-        return True
     if isinstance(exc, AllureApiError) and (
         exc.status_code in (401, 403) or 300 <= exc.status_code < 400
     ):

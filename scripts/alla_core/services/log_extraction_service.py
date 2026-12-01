@@ -28,7 +28,6 @@ from alla_core.services.attachment_handlers import (
     log_operation_ids,
 )
 from alla_core.services.image_attachments import image_attachments, is_image_attachment
-from alla_core.utils.log_events import error_events
 from alla_core.utils.log_focus import StreamingLogSelector, selection_error_text
 from alla_core.utils.log_utils import (
     extract_correlation_pairs_from_json,
@@ -195,14 +194,6 @@ def _collect_text_http_signals(text: str) -> _HttpSignals:
     return signals
 
 
-def _extract_text_http_info(text: str) -> str:
-    """Извлечь HTTP-контекст из сырого текста через regex.
-
-    Возвращает форматированную строку или пустую строку если ничего не найдено.
-    """
-    return _format_http_info(_collect_text_http_signals(text))
-
-
 # ---------------------------------------------------------------------------
 # Сканирование JSON для HTTP-информации
 # ---------------------------------------------------------------------------
@@ -285,11 +276,6 @@ def _scan_json_for_http_signals(obj: Any) -> _HttpSignals:
     )
 
 
-def _scan_json_for_http_info(obj: Any) -> str:
-    """Извлечь HTTP-контекст из распарсенного JSON-объекта."""
-    return _format_http_info(_scan_json_for_http_signals(obj))
-
-
 def _try_parse_json_signals(content: bytes) -> list[_HttpSignals] | None:
     """Потоково распарсить JSON через ijson и извлечь HTTP-сигналы.
 
@@ -337,26 +323,6 @@ def _extract_http_artifacts(
 
     signals = _collect_text_http_signals(text)
     return _format_http_info(signals), _format_correlation_hint(signals)
-
-
-def _detect_and_extract_http(
-    content: bytes,
-    content_type: str,
-    *,
-    text: str | None = None,
-) -> str:
-    """Извлечь HTTP-контекст из аттачмента.
-
-    Для JSON: потоковый парсинг через ijson, при ошибке — regex.
-    Для XML/text: regex по декодированному тексту.
-    text — уже декодированный текст (передаётся чтобы избежать повторного декодирования).
-    """
-    http_info, _correlation_hint = _extract_http_artifacts(
-        content,
-        content_type,
-        text=text,
-    )
-    return http_info
 
 
 def _extract_status_details_correlation_hint(
@@ -475,20 +441,6 @@ def _augment_status_message_with_details(
 
     summary.status_message = normalized if not current else f"{current}\n\n{normalized}"
     return True
-
-
-# ---------------------------------------------------------------------------
-# Извлечение ERROR-блоков
-# ---------------------------------------------------------------------------
-
-def _extract_error_blocks(log_text: str) -> str:
-    """Тексты событий-ошибок лога через пустую строку, без пометок и свёртки.
-
-    Границы и уровни задаёт :mod:`alla_core.utils.log_events`. Для лога вида
-    ``<ISO-время> [ERROR] …`` результат побайтово прежний: строка ``[ERROR]`` и
-    её продолжение до следующей записи со временем.
-    """
-    return "\n\n".join(event.text for event in error_events(log_text))
 
 
 # ---------------------------------------------------------------------------

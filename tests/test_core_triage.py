@@ -319,3 +319,51 @@ def test_status_details_reject_non_strings(monkeypatch, tmp_path, value):
     )
     assert summary.status_message is None
     assert summary.status_trace is None
+
+
+@pytest.mark.asyncio
+async def test_bare_exception_header_counts_as_known_attempt_error(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Сообщение вида «java.lang.NullPointerException:» без трейса считается известной ошибкой попытки."""
+    settings = _make_settings(monkeypatch, tmp_path)
+    final = _make_failed_result(
+        id=10,
+        statusDetails={"message": "java.lang.NullPointerException:"},
+        historyId="h-bare",
+    )
+    attempt = _make_failed_result(
+        id=9,
+        hidden=True,
+        statusDetails={"message": "java.lang.NullPointerException:"},
+        historyId="h-bare",
+    )
+    client = _Client(results=[attempt, final])
+
+    report = await TriageService(client, settings).analyze_launch(123)
+
+    assert report.retries.errors_total == 1
+    assert report.retries.errors_known == 1
+    assert report.failed_tests[0].attempts[0].same_as_final is True
+
+
+def test_extract_error_from_step_handles_whitespace_and_partial_status_details(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Пустой из пробелов step.message не прячет statusDetails, а недостающий trace добирается оттуда."""
+    from alla_core.models.testops import ExecutionStep
+
+    service = TriageService(_Client(results=[]), _make_settings(monkeypatch, tmp_path))
+    blank_step = ExecutionStep(
+        name="step", status="failed", message="   \n\t ",
+        statusDetails={"message": "real msg", "trace": "real trace"},
+    )
+    assert service._extract_error_from_step(blank_step) == ("real msg", "real trace")
+
+    partial_step = ExecutionStep(
+        name="step", status="failed", message="direct msg",
+        statusDetails={"message": "other msg", "trace": "nested trace"},
+    )
+    assert service._extract_error_from_step(partial_step) == ("direct msg", "nested trace")

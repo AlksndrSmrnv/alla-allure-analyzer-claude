@@ -115,7 +115,7 @@ class _ErrorKeys:
 
     @property
     def known(self) -> bool:
-        return self.top is not None or self.trace is not None
+        return self.message is not None or self.top is not None or self.trace is not None
 
 
 def _error_keys(status_details: object, trace: str | None) -> _ErrorKeys:
@@ -614,16 +614,15 @@ class TriageService:
         - Прямые поля ``message`` и ``trace`` на шаге
         - Вложенный dict ``statusDetails`` с ключами ``message``/``trace``
         """
-        message = step.message
-        trace = step.trace
+        message = _diagnostic_text(step.message)
+        trace = _diagnostic_text(step.trace)
+        if (not message or not trace) and step.status_details and isinstance(step.status_details, dict):
+            if not message:
+                message = _diagnostic_text(step.status_details.get("message"))
+            if not trace:
+                trace = _diagnostic_text(step.status_details.get("trace"))
         if message or trace:
             return message, trace
-
-        if step.status_details and isinstance(step.status_details, dict):
-            message = _diagnostic_text(step.status_details.get("message"))
-            trace = _diagnostic_text(step.status_details.get("trace"))
-            if message or trace:
-                return message, trace
 
         return None, None
 

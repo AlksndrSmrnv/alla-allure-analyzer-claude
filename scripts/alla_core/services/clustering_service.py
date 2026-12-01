@@ -1164,10 +1164,11 @@ def generate_cluster_id(
     member_ids всегда включаются в хеш для гарантии уникальности,
     даже при совпадающих сигнатурах.
     """
+    # Пустые слоты сохранены для стабильности cluster_id (раньше — exception_type и common_frames).
     components = [
-        signature.exception_type or "",
+        "",
         signature.category or "",
-        "|".join(signature.common_frames),
+        "",
         signature.message_pattern or "",
     ]
     if member_ids:
@@ -1243,12 +1244,19 @@ def select_examples(
     def test_id(index: int) -> int:
         return failures[index].test_result_id
 
+    if not indices:
+        return []
+    if len(indices) == 1:
+        return [ClusterExample(role="typical", test_result_id=test_id(indices[0]))]
+
     messages, steps, raw_logs = documents
     # Номера строк, потоков, коротких id в логе (exec-1 / exec-7, Worker.java:40 / :41) — не
     # другая проблема: логи сравниваются без цифр, но с кодами ошибок (error_code=10001,
     # ORA-01017, HTTP 401) из исходного лога — разные коды остаются разными ошибками.
-    logs = [(_DIGITS_RE.sub("#", log), _log_codes(failures[index]))
-            for index, log in enumerate(raw_logs)]
+    logs = {
+        index: (_DIGITS_RE.sub("#", raw_logs[index]), _log_codes(failures[index]))
+        for index in indices
+    }
     typical = min(indices, key=lambda i: (sum(distance(i, j) for j in indices), test_id(i)))
     chosen = [typical]
     examples = [ClusterExample(role="typical", test_result_id=test_id(typical))]

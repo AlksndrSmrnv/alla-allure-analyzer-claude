@@ -532,3 +532,28 @@ def test_subprocess_rejects_file_keyring_via_keyringrc_and_env_override(tmp_path
         assert "недоступно системное хранилище" in res_set.stdout
         assert SYNTHETIC_TOKEN not in res_set.stdout + res_set.stderr
         assert not store_file.exists()
+
+
+def test_token_status_degrades_gracefully_when_keyring_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Заблокированный или недоступный keyring не роняет token_status, особенно при env-токене."""
+    class LockedSecretService(secret_service_mod.Keyring):
+        def get_password(self, service: str, username: str) -> str | None:
+            raise kr_errors.KeyringError("keyring locked")
+
+    # Подменяем _allowed_backend_types, чтобы проверка точного класса приняла тестовый бэкенд.
+    locked = object.__new__(LockedSecretService)
+    monkeypatch.setattr(keyring, "get_keyring", lambda: locked)
+    monkeypatch.setattr(credentials, "_allowed_backend_types", lambda: frozenset({LockedSecretService}))
+
+    status_env = credentials.token_status(tmp_path, {"ALLURE_TOKEN": "ci-token"})
+    assert status_env.backend_available is False
+    assert status_env.has_env is True
+    assert status_env.has_workspace is False
+    assert status_env.has_user is False
+    assert status_env.active_source == "env"
+
+    status_empty = credentials.token_status(tmp_path, {})
+    assert status_empty.backend_available is False
+    assert status_empty.active_source == ""

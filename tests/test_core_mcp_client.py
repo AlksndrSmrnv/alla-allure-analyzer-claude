@@ -28,7 +28,7 @@ from skill_fake_testops import (
 from alla_core import exceptions
 from alla_core.clients.mcp_client import TestOpsMcpClient, _decode
 from alla_core.config import ProjectRef, Settings
-from alla_core.exceptions import AllureApiError, AuthenticationError, ConfigurationError, McpError
+from alla_core.exceptions import AllureApiError, ConfigurationError, McpError
 from alla_core.models.common import TestStatus as Status
 from alla_core.models.testops import FailedTestSummary, ImageAttachmentRef
 from alla_core.services.log_extraction_service import LogExtractionConfig, LogExtractionService
@@ -258,7 +258,6 @@ def test_bad_token_is_a_token_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(("error", "fatal"), [
-    (AuthenticationError("denied"), True),
     *((AllureApiError(status, "error", "mcp"), True) for status in (302, 307, 401, 403)),
     *((AllureApiError(status, "error", "mcp"), False) for status in (0, 404, 503)),
     *((McpError(reason, "error"), True)
@@ -1161,6 +1160,11 @@ def test_unknown_attachment_is_not_found(monkeypatch: pytest.MonkeyPatch) -> Non
     ("test", "text/plain", b"test"),
     (base64.b64encode(PNG).decode(), None, PNG),  # нулевые байты — бинарное
     (base64.b64encode(PNG).decode(), "image/png", PNG),
+    ("\r\n".join([base64.b64encode(PNG).decode()[:12], base64.b64encode(PNG).decode()[12:]]) + "\n",
+     "image/png", PNG),
+    ("\n".join([base64.b64encode(PNG).decode()[:12], base64.b64encode(PNG).decode()[12:]]),
+     None, PNG),
+    ("   \n\t ", "image/png", b"   \n\t "),
     ("не base64", "image/png", "не base64".encode()),
     ('{"a":1}', "application/vnd.api+json", b'{"a":1}'),
 ])
@@ -1256,3 +1260,59 @@ def test_other_project_has_no_such_launch(monkeypatch: pytest.MonkeyPatch) -> No
     results = _run(_settings(), lambda client: client.get_all_test_results_for_launch(777),
                    project_id=7)
     assert results == []
+
+
+@pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf", "+Infinity"])
+def test_non_finite_float_settings_rejected(raw: str) -> None:
+    with pytest.raises(ConfigurationError, match="ALLURE_CLUSTERING_THRESHOLD"):
+        Settings.load(require_testops=False, environ={"ALLURE_CLUSTERING_THRESHOLD": raw})
+    with pytest.raises(ConfigurationError, match="ALLURE_CLUSTERING_THRESHOLD"):
+        Settings(clustering_threshold=float(raw)).validate(require_testops=False)
+
+
+def test_failed_reinitialize_does_not_bump_generation_for_concurrent_waiters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Сбой tools/list при переоткрытии сеанса не увеличивает generation: ожидающий повторит init."""
+    fake = FakeTestOps(default_launch())
+    state = {"tools_calls": 0, "expired": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        method = body.get("method")
+        if method == "tools/call" and state["expired"]:
+            return httpx.Response(404, text="session expired")
+        if method == "tools/list":
+            state["tools_calls"] += 1
+            if state["tools_calls"] == 2:
+                # Первое переоткрытие падает на tools/list после initialize.
+                state["expired"] = False
+                return httpx.Response(500, text="temporary failure")
+        return fake.handle(request)
+
+    orig_async_client = httpx.AsyncClient
+
+    def patched(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched)
+
+    async def scenario(client: TestOpsMcpClient) -> tuple[list[Any], int]:
+        await client.connect()
+        gen_before = client._generation
+        # Два параллельных запроса получают 404; первый падает в tools/list, второй должен
+        # заново выполнить _initialize(), а не уйти в tools/call с _params=None.
+        results = await asyncio.gather(
+            client.get_test_result_detail(101),
+            client.get_test_result_detail(102),
+            return_exceptions=True,
+        )
+        return list(results), client._generation - gen_before
+
+    results, gen_delta = _run(_settings(), scenario)
+    errors = [item for item in results if isinstance(item, BaseException)]
+    ok = [item for item in results if not isinstance(item, BaseException)]
+    assert len(errors) == 1 and isinstance(errors[0], AllureApiError) and errors[0].status_code == 500
+    assert len(ok) == 1 and ok[0].id in (101, 102)
+    assert gen_delta == 1
