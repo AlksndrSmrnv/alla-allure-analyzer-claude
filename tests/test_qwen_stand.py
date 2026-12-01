@@ -1731,3 +1731,98 @@ def test_runtime_reads_allows_external_venv_and_uv_python_without_repo_parent(
     assert uv_root.resolve() not in dirs
     assert alias_cpython in files
     assert (external_venv.resolve() / "bin" / "python") in files
+
+
+def test_model_configuration_sets_and_validates_vision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    monkeypatch.delenv("OPENAI_VISION", raising=False)
+
+    default_settings, _ = qwen_stand.model_settings("deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1")
+    assert "modalities" not in default_settings["modelProviders"]["openai"][0]["generationConfig"]
+
+    explicit, _ = qwen_stand.model_settings(
+        "deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1", vision=True,
+    )
+    gen = explicit["modelProviders"]["openai"][0]["generationConfig"]
+    assert gen["modalities"] == {"image": True}
+    assert gen["customHeaders"] == {"x-opencode-session": "${session_id}"}
+
+    windowed = qwen_stand.with_window(explicit, 260_000, 0.7)
+    windowed_gen = windowed["modelProviders"]["openai"][0]["generationConfig"]
+    assert windowed_gen["modalities"] == {"image": True}
+    assert windowed_gen["customHeaders"] == {"x-opencode-session": "${session_id}"}
+    assert windowed_gen["contextWindowSize"] == 260_000
+
+    monkeypatch.setenv("OPENAI_VISION", "1")
+    from_env, _ = qwen_stand.model_settings("qwen/qwen3.8-flash", "https://openrouter.ai/api/v1")
+    assert from_env["modelProviders"]["openai"][0]["generationConfig"] == {"modalities": {"image": True}}
+
+    override_off, _ = qwen_stand.model_settings(
+        "qwen/qwen3.8-flash", "https://openrouter.ai/api/v1", vision=False,
+    )
+    assert "generationConfig" not in override_off["modelProviders"]["openai"][0]
+
+    monkeypatch.setenv("OPENAI_VISION", "maybe")
+    with pytest.raises(qwen_stand.StandError, match="OPENAI_VISION"):
+        qwen_stand.model_settings("deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1")
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected_exc"),
+    [
+        ("STATUS: error\nALLURE_TOKEN: недоступно системное хранилище ключей ОС\n",
+         qwen_stand.QwenCredentialUnavailable),
+        ("STATUS: error\nALLURE_TOKEN: не удалось сохранить токен в системном хранилище ОС\n",
+         qwen_stand.QwenCredentialUnavailable),
+        ("STATUS: error\nALLURE_TOKEN: пустой токен не сохранён\n",
+         qwen_stand.StandError),
+    ],
+)
+def test_store_stand_token_maps_keyring_unavailability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    expected_exc: type[Exception],
+) -> None:
+    monkeypatch.setattr(
+        qwen_stand.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 2, stdout, ""),
+    )
+    with pytest.raises(expected_exc) as info:
+        qwen_stand.store_stand_token(
+            tmp_path / "work", tmp_path / "project", tmp_path / "ext", tmp_path / "venv", TOKEN,
+        )
+    assert type(info.value) is expected_exc
+
+
+@skill_fixtures.loopback_test
+def test_s01_records_not_run_when_os_keyring_cannot_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_install(work: Path) -> Path:
+        ext = work / "home/.qwen/extensions/allure-alla-extension"
+        ext.mkdir(parents=True, exist_ok=True)
+        return ext
+
+    monkeypatch.setattr(qwen_stand, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(qwen_stand, "model_settings", lambda *args: ({}, {"MODEL_KEY": "k"}))
+    monkeypatch.setattr(qwen_stand, "ensure_venv", lambda: tmp_path / "venv")
+    monkeypatch.setattr(qwen_stand, "install_stand_extension", fake_install)
+    monkeypatch.setattr(
+        qwen_stand.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 2, "STATUS: error\nALLURE_TOKEN: не удалось сохранить токен в системном хранилище ОС\n", "",
+        ),
+    )
+    monkeypatch.setattr(qwen_stand, "run_turn", lambda *args, **kwargs: pytest.fail("run_turn must not run"))
+    monkeypatch.setattr(
+        qwen_stand, "delete_stand_token", lambda *args, **kwargs: pytest.fail("delete_stand_token must not run"),
+    )
+    case = qwen_stand.run_case("S01", tmp_path / "out", model=None, max_wall="1m", sandbox=False, attempt=1)
+    assert case["status"] == "not_run"
+    assert "системное хранилище ключей ОС недоступно" in case["reason"]
+

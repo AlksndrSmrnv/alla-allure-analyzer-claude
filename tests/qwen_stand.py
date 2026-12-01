@@ -400,8 +400,8 @@ SCENARIOS: dict[str, Scenario] = {
     "L02": Scenario(
         "Большой прогон: выгрузка дольше команды, prepare отвечает running", "default",
         ("/allure-alla-extension:launch 777",), (*FULL_RUN, "prepare_launch", "prepare_waited"), launch_id=777,
-        testops_delay=14.0,
-        note=("TestOps отвечает через 14 с: выгрузка ~110 с, первый prepare ждёт 75 с и отвечает "
+        testops_delay=18.0,
+        note=("TestOps отвечает через 18 с: выгрузка ~90 с, первый prepare ждёт 75 с и отвечает "
               "running, повтор дожидается итога"),
         review=("Process: после running агент коротко сказал пользователю о выгрузке и повторил "
                 "ту же команду без --fresh, не спрашивая",)),
@@ -797,9 +797,28 @@ MODEL_RESERVED_ENV = frozenset({"HOME", "QWEN_HOME", "PATH", "TMPDIR", "TMP", "T
 REASONING_EFFORT_VALUES = ("none", "low", "medium", "high", "xhigh", "max")
 
 
+_VISION_TRUE = frozenset({"1", "true", "yes", "on"})
+_VISION_FALSE = frozenset({"", "0", "false", "no", "off"})
+
+
+def _resolve_vision(vision: bool | None) -> bool:
+    if vision is not None:
+        return vision
+    raw = os.environ.get("OPENAI_VISION")
+    if raw is None:
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _VISION_TRUE:
+        return True
+    if normalized in _VISION_FALSE:
+        return False
+    raise StandError(f"Недопустимое значение OPENAI_VISION: {raw!r}; допустимы: 1/0, true/false")
+
+
 def model_settings(model: str | None, base_url: str | None = None,
                    api_key_env: str = "OPENAI_API_KEY",
-                   reasoning_effort: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
+                   reasoning_effort: str | None = None,
+                   vision: bool | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """Use explicit arguments/exported credentials; no personal settings discovery."""
     name = model or os.environ.get("OPENAI_MODEL")
     endpoint = base_url or os.environ.get("OPENAI_BASE_URL")
@@ -808,6 +827,7 @@ def model_settings(model: str | None, base_url: str | None = None,
     if effort and effort not in REASONING_EFFORT_VALUES:
         raise StandError("Недопустимый --reasoning-effort / OPENAI_REASONING_EFFORT: "
                          f"{effort!r}; допустимы: {', '.join(REASONING_EFFORT_VALUES)}")
+    enable_vision = _resolve_vision(vision)
     if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)
             or api_key_env.startswith(SERVICE_PREFIXES)
             or api_key_env in INJECTION_KEYS | MODEL_RESERVED_ENV):
@@ -840,8 +860,12 @@ def model_settings(model: str | None, base_url: str | None = None,
     # Qwen Code «Dynamic values in customHeaders»): включаем только для https://opencode.ai/zen/go*.
     if (url.scheme == "https" and (url.hostname or "").lower() == "opencode.ai"
             and (url.path == "/zen/go" or url.path.startswith("/zen/go/"))):
-        provider_entry["generationConfig"] = {"customHeaders": {"x-opencode-session": "${session_id}"}}
+        provider_entry.setdefault("generationConfig", {})["customHeaders"] = {
+            "x-opencode-session": "${session_id}",
+        }
         settings["outboundCorrelation"] = {"allowDynamicHeaderValues": True}
+    if enable_vision:
+        provider_entry.setdefault("generationConfig", {})["modalities"] = {"image": True}
     return settings, {api_key_env: os.environ[api_key_env]}
 
 
@@ -2502,6 +2526,12 @@ def _stand_keyring_env(work: Path) -> dict[str, str]:
     return env
 
 
+_KEYRING_UNAVAILABLE_MARKERS = (
+    "недоступно системное хранилище",
+    "не удалось сохранить токен в системном хранилище ОС",
+)
+
+
 def store_stand_token(work: Path, project: Path, ext_dir: Path, venv: Path | None, token: str) -> None:
     """Store workspace-scoped ``token`` in the real OS keyring via ``alla_skill.py token set``."""
     if venv is None:
@@ -2514,7 +2544,7 @@ def store_stand_token(work: Path, project: Path, ext_dir: Path, venv: Path | Non
     )
     if result.returncode != 0:
         combined = result.stdout + result.stderr
-        if "недоступно системное хранилище" in combined:
+        if any(marker in combined for marker in _KEYRING_UNAVAILABLE_MARKERS):
             raise QwenCredentialUnavailable("системное хранилище ключей ОС недоступно")
         raise StandError(f"не удалось сохранить синтетический токен (код {result.returncode})")
 
@@ -2536,7 +2566,8 @@ def run_case(case_id: str, output: Path, *, model: str | None, max_wall: str,
              window: int = PILOT_CONTEXT_WINDOW,
              compact: float = PILOT_COMPACT_THRESHOLD, base_url: str | None = None,
              api_key_env: str = "OPENAI_API_KEY",
-             reasoning_effort: str | None = None) -> dict[str, Any]:
+             reasoning_effort: str | None = None,
+             vision: bool | None = None) -> dict[str, Any]:
     scenario = SCENARIOS[case_id]
     case_dir = output / (case_id if attempt == 1 else f"{case_id}-{attempt}")
     case_dir.mkdir(parents=True)
@@ -2544,7 +2575,7 @@ def run_case(case_id: str, output: Path, *, model: str | None, max_wall: str,
     # TestOps самого стенда (P04). Рабочие папки остаются в кэше для разбора полётов.
     (CACHE_DIR / "work").mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"{case_id}-", dir=CACHE_DIR / "work")).resolve()
-    settings, secret_env = model_settings(model, base_url, api_key_env, reasoning_effort)
+    settings, secret_env = model_settings(model, base_url, api_key_env, reasoning_effort, vision)
     settings = with_window(settings, window, compact)
     venv = ensure_venv() if scenario.setup_ready else None
     log = case_dir / "testops-requests.jsonl"
@@ -2744,6 +2775,8 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--api-key-env", default="OPENAI_API_KEY", help="имя экспортированной переменной ключа")
     runner.add_argument("--reasoning-effort", choices=REASONING_EFFORT_VALUES,
                         help="уровень рассуждения модели; иначе OPENAI_REASONING_EFFORT")
+    runner.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None,
+                        help="включить поддержку изображений (modalities.image=true); иначе OPENAI_VISION=1")
     runner.add_argument("--repeat", type=int, default=1)
     runner.add_argument("--max-wall-time", default="20m")
     runner.add_argument("--no-sandbox", action="store_true")
@@ -2769,7 +2802,7 @@ def main(argv: list[str] | None = None) -> int:
     unavailable = "qwen не найден в PATH" if shutil.which("qwen") is None else ""
     if not unavailable:
         try:
-            model_settings(args.model, args.base_url, args.api_key_env, args.reasoning_effort)
+            model_settings(args.model, args.base_url, args.api_key_env, args.reasoning_effort, args.vision)
         except ModelUnavailable as exc:
             unavailable = str(exc)
         except StandError as exc:
@@ -2799,7 +2832,8 @@ def main(argv: list[str] | None = None) -> int:
                             api_log=args.api_log, window=args.context_window,
                             compact=args.compact_threshold, base_url=args.base_url,
                             api_key_env=args.api_key_env,
-                            reasoning_effort=args.reasoning_effort)
+                            reasoning_effort=args.reasoning_effort,
+                            vision=args.vision)
             report["cases"].append(case)
             report["model"] = case["model"]
             report["qwen_version"] = case["qwen_version"]
