@@ -156,7 +156,7 @@ def test_rules_keep_the_core_directives() -> None:
         "чего не хватает",
         "симптом", "поведение системы", "первопричина", "свяжи их",
         "игнорировать нельзя", "важнее текста assertion",
-        "Лог пуст или без ошибок", "«Шаг теста» — вспомогательный контекст",
+        "Если в приложенном логе нет явных ошибок", "«Шаг теста» — вспомогательный контекст",
         "Где искать код автотеста", "не больше 3 файлов", "Ничего не изменяй",
         # Поиск начинался и при готовой подсказке (стенд Qwen: E07, E10 glob, A01 grep).
         "Открывай только файлы из раздела", "ни glob, ни grep_search, ни командами shell",
@@ -178,7 +178,8 @@ def test_executor_rules_name_every_prohibition() -> None:
     text = " ".join(EXECUTOR_RULES.split())
     for phrase in (
         "только то, что сказано", "ничего не добавляй", "только читай", "Своих скриптов не пиши",
-        "python -c", "heredoc", "write_file", ".env", "run.json", "evidence/", "не обходи",
+        "python -c", "heredoc", "write_file", ".env", ".qwen/.env", "run.json", "state.json",
+        "evidence/", "не обходи",
         "Проблема скилла:",
     ):
         assert phrase in text, phrase

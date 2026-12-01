@@ -31,3 +31,4 @@ extraPaths = ["scripts", "tests"]
 testpaths = ["tests"]
 markers = ["loopback: starts a real HTTP server on 127.0.0.1"]
 addopts = "-rs"
+asyncio_default_fixture_loop_scope = "function"

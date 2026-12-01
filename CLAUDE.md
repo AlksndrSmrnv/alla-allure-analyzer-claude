@@ -32,7 +32,7 @@ failed/broken падения; анализ пишет модель Qwen Code п�
 | `commands/alla/*.md` | слэш-команды расширения Qwen `/alla:run`, `/alla:apply`, `/alla:continue`…; в `.qwen/` проекта копировать не нужно |
 | `extensions/` | расширения скилла: `README.md` (контракт для авторов), встроенные `git-publish/`, `sut-code/`, `tickets/`; пользовательские — `<проект>/alla-extensions/` |
 | `scripts/alla_skill.py` | точка входа (Python 3.8+), перезапускает себя в `.venv` проекта автотестов |
-| `scripts/alla_skill_lib/` | логика скилла: `cli`, `workspace`, `pipeline`, `rerun`, `rerun_worker`, `flaky`, `learn`, `fix_facts`, `batch_task`, `agent_rules`, `extensions`, `confirmed`, `cluster_task`, `sources`, `analysis_format`, `code_hints`, `report`, `known_issues`, `projects`, `related`, `problem_state`, `kb`, `signature`, `modules`, `feedback`, `history`, `proposals`, `errors`, `session_rules`, `session_log`, `review`, `review_model`, `jobs`, `retries`, `images`, `extension_data` |
+| `scripts/alla_skill_lib/` | логика скилла: `cli`, `workspace`, `pipeline`, `rerun`, `rerun_worker`, `flaky`, `learn`, `fix_facts`, `batch_task`, `agent_rules`, `extensions`, `confirmed`, `cluster_task`, `sources`, `analysis_format`, `code_hints`, `report`, `known_issues`, `projects`, `related`, `problem_state`, `kb`, `signature`, `modules`, `feedback`, `history`, `proposals`, `errors`, `session_rules`, `session_log`, `review`, `review_model`, `jobs`, `retries`, `images`, `extension_data`, `child_env`, `file_preview` |
 | `scripts/alla_core/` | ядро: клиент MCP TestOps (`clients/mcp_client.py`), настройки (`config.py`), секреты (`credentials.py`), триаж, логи, кластеризация, блок «Данные» |
 | `tests/` | `test_skill_*` — скилл на фейковом TestOps, `test_core_*` — ядро, `test_extension_manifest.py` — манифест и установка расширения; `qwen_stand.py` + `fake_testops_server.py` — стенд настоящего Qwen |
 | `tests/eval/` | эталон точности: кассеты прогонов (`record.py` пишет у команды), размеченный корпус dev/holdout, метрики склеек, дробления, скрытых групп и потери доказательств (`run_eval.py`), см. `README.md` там же |
@@ -46,7 +46,7 @@ python3.11 -m venv .venv && .venv/bin/pip install --require-hashes -r requiremen
 .venv/bin/mypy scripts extensions               # strict, без ошибок
 .venv/bin/python tests/qwen_stand.py run --case A01 --output /tmp/alla-stand-001
 .venv/bin/python tests/eval/run_eval.py --details   # эталон, офлайн, ~2 с
-ALLA_WHEELHOUSE=/local/wheels bash .github/scripts/skill_setup_smoke.sh # offline setup → check → prepare + install
+ALLA_WHEELHOUSE=/local/wheels bash .github/scripts/skill_setup_smoke.sh # offline setup → check → prepare
 ```
 
 CI — `.github/workflows/ci.yml` (GitHub Actions, ubuntu-latest): на Python 3.11 и 3.12 —
@@ -56,8 +56,8 @@ pytest в два шага (`not loopback` и `loopback`): локальный п�
 (`--python-version` версии матрицы: на 3.12 ставится numpy с заглушками на синтаксисе 3.12)
 и эталон (только dev: holdout проверяет `test_eval_quality`, отдельно его не печатать);
 отдельный job гоняет `skill_setup_smoke.sh` в контейнере `python:3.11` —
-подготовку окружения явными командами инженера, отсутствие записи у `setup`/toggle,
-`check`/`prepare` против фейкового TestOps и `qwen extensions install` в изолированном HOME.
+подготовку окружения явными командами инженера, отсутствие записи у `setup`/toggle и
+`check`/`prepare` против фейкового TestOps.
 Стенд Qwen в CI не запускается: он только для macOS и платный. ruff и mypy закреплены в
 `requirements-dev.in` точными версиями — обновлять вместе с исправлением их замечаний.
 
