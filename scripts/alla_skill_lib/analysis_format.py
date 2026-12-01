@@ -217,8 +217,9 @@ class ClusterAnalysis:
         """Чем отличаются примеры: текст после «разные проблемы —»."""
         if self.consistency_kind != "different":
             return ""
-        text = _one_line(self.consistency)
-        return text[len("разные проблемы"):].lstrip(" —–-:,.").strip()
+        head = _one_line(self.consistency).lstrip("«\"'*_ ")
+        tail = head[len("разные проблемы"):].lstrip("»\"'*_ ")
+        return tail.lstrip(" —–-:,.").strip()
 
     @property
     def missing_text(self) -> str:

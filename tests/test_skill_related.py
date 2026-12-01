@@ -337,7 +337,7 @@ def test_related_problems_are_merged_in_report_brief_and_summary(
     assert "- Разбор каждой проблемы — в подробностях ниже: проблемы 1, 2" in report
     assert "Похоже, одна причина" not in report
     assert "### Проблема 1 — " in report and "### Проблема 2 — " in report
-    assert "- Агент счёл одной причиной с проблемой 2: покупатель в заказе не заполнен" in report
+    assert "- **Агент счёл одной причиной с проблемой 2:** покупатель в заказе не заполнен" in report
     state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
     assert state["related"] == {"groups": 1, "problems": 2, "edges": {"near": 1},
                                 "confirmed_groups": 1, "confirmed_problems": 2}

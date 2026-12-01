@@ -852,7 +852,7 @@ def test_related_problems_become_one_item_and_one_problem_in_counts(tmp_path: Pa
     assert "- Разбор каждой проблемы — в подробностях ниже: проблемы 1, 2" in section
     details = full.split("## Подробности по проблемам", 1)[1]
     assert "### Проблема 1 — 3 теста" in details and "### Проблема 2 — 2 теста" in details
-    assert "- Агент счёл одной причиной с проблемой 1: в заказе не заполнен покупатель" in details
+    assert "- **Агент счёл одной причиной с проблемой 1:** в заказе не заполнен покупатель" in details
 
 
 def test_terminal_brief_scopes_missing_evidence_to_a_merged_example(tmp_path: Path) -> None:
@@ -951,3 +951,239 @@ def test_merged_problem_keeps_rerun_results_and_flaky_marks(tmp_path: Path) -> N
             "локально»)") in item
     assert "- Перезапуск локально, проблема 2: 2 теста: нестабильные — 1, воспроизводятся — 1" in item
     assert "- Нестабильные по базе знаний: a (с 2026-10-24); b (с 2026-10-24)" in item
+
+
+def test_confirmed_non_test_moves_out_of_agent_and_confirmed_test_keeps_proposal_in_brief(
+    tmp_path: Path,
+) -> None:
+    run = _run([4, 3])
+    confirmed = {
+        "01": {
+            "extension": "sut-code",
+            "confirmed": "2026-12-01",
+            "category": "приложение",
+            "title": "Бэкенд сломал контракт",
+            "cause": "OrderService возвращает 500 вместо 201",
+            "fix": ["Починить OrderService"],
+            "details": [],
+        },
+        "02": {
+            "source": "feedback",
+            "confirmed": "2026-12-01",
+            "category": "тест",
+            "cause": "Контракт POST /orders действительно стал 201",
+            "fix": ["Обновить ожидание кода ответа"],
+            "details": [],
+        },
+    }
+    console, full = _render(
+        tmp_path, run, [TEST, TEST],
+        proposals={"01": _proposal(), "02": _proposal()},
+        apply_states={"01": "not_applied", "02": "not_applied"},
+        confirmed=confirmed,
+    )
+    attention = _section(console, "Требуют вашего внимания")
+    assert "**Проблема 1**" in attention
+    assert "Подтверждено: [ПРИЛОЖЕНИЕ] OrderService возвращает 500 вместо 201" in attention
+    agent = _section(console, "Агент может поправить сам")
+    assert "**Проблема 1**" not in agent
+    assert "**Проблема 2**" in agent
+    assert "Подтверждено: [АВТОТЕСТ] Контракт POST /orders действительно стал 201" in agent
+    assert "Правка: `src/OrderTest.java:6` — ждёт вашего «да»" in agent
+    assert "Проверьте: меняется ожидаемое значение в проверке (200 → 201)" in agent
+    # Неприменённая правка для подтверждённого бага приложения не попадает в блок правок.
+    proposals_section = full.split("## Правки автотестов", 1)[1]
+    assert "### Проблема 1:" not in proposals_section
+    assert "### Проблема 2:" in proposals_section
+
+
+def test_confirmed_preserves_agents_original_category_and_orders_details_cleanly(
+    tmp_path: Path,
+) -> None:
+    run = _run([5])
+    confirmed = {
+        "01": {
+            "source": "feedback",
+            "confirmed": "2026-12-01",
+            "category": "приложение",
+            "cause": "Реальный баг в бэкенде",
+            "fix": ["Починить бэкенд"],
+            "details": ["OrderService.java:88"],
+        }
+    }
+    _, full = _render(tmp_path, run, [ENV], confirmed=confirmed)
+    top, details = full.split("## Подробности по проблемам", 1)
+    # В карточке сначала подтверждённая причина, а прежний разбор сохраняет свою категорию.
+    assert top.index("**Подтверждено инженером**") < top.index("- Агент считал:")
+    assert "- Агент считал: проблема стенда или окружения — auth-service не отвечает." in top
+    assert "- Что делать:" not in top  # старые шаги агента не конфликтуют с подтверждёнными
+    # В подробностях тоже есть подтверждённый блок и честная категория прежнего разбора.
+    assert "- **Подтверждено инженером**" in details
+    assert "- **Агент считал:** проблема стенда или окружения — auth-service не отвечает." in details
+    assert "- **Разбор предлагал:**" in details
+
+
+def test_confirmed_app_bug_sorts_before_unknown_in_attention(tmp_path: Path) -> None:
+    run = _run([2, 10, 5])
+    confirmed = {
+        "03": {
+            "extension": "sut-code",
+            "confirmed": "2026-12-01",
+            "category": "приложение",
+            "cause": "Подтверждённый баг приложения",
+            "fix": ["Починить"],
+            "details": [],
+        }
+    }
+    console, full = _render(tmp_path, run, [APP, UNKNOWN, UNKNOWN], confirmed=confirmed)
+    for text in (console, full):
+        attention = _section(text, "Требуют вашего внимания")
+        assert attention.index("Проблема 3") < attention.index("Проблема 1") < attention.index("Проблема 2")
+
+
+def test_confirmed_overrides_stale_kb_group_and_rejected_warnings(tmp_path: Path) -> None:
+    from alla_skill_lib.known_issues import KnownIssue, KnownIssues, KnownRecord
+
+    run = _run([5, 4, 3])
+    old_rec = KnownRecord("/kb", "old_rec", "Старая запись", "приложение", "Старое описание", "Старый шаг")
+    rej_rec = KnownRecord("/kb", "rej_rec", "Отвергнутая", "окружение", "Неверная запись", "Шаг")
+    known = KnownIssues(
+        refs={"01": old_rec, "02": old_rec},
+        groups=[KnownIssue(old_rec, ["01", "02"], 9)],
+        rejected={"03": rej_rec},
+    )
+    confirmed = {
+        "01": {
+            "extension": "sut-code",
+            "kb_entry": "new_rec",
+            "category": "приложение",
+            "cause": "Новая подтверждённая причина",
+            "fix": ["Новый шаг"],
+            "details": [],
+        },
+        "03": {
+            "source": "feedback",
+            "kb_entry": "real_rec",
+            "category": "приложение",
+            "cause": "Причина от инженера",
+            "fix": ["Фикс от инженера"],
+            "details": [],
+        },
+    }
+    console, full = _render(tmp_path, run, [APP, APP, ENV], known=known, confirmed=confirmed)
+    assert "Новая подтверждённая причина" in console
+    assert "[подтверждено по коду]" in console
+    assert "разбор опирался на отвергнутую запись" not in console
+    assert "причина не подтверждена; если она известна" not in full
+    assert "[известная проблема: old_rec]" in console  # осталась только у проблемы 2
+
+
+def test_summary_rest_reflects_confirmed_category_beyond_listed(tmp_path: Path) -> None:
+    run = _run([10] * MAX_SUMMARY_LISTED + [1])
+    analyses = {entry["file_id"]: parse_analysis(UNKNOWN) for entry in run["clusters"]}
+    before = build_summary_data(run, analyses, set(), confirmed={})
+    after = build_summary_data(
+        run, analyses, set(),
+        confirmed={
+            str(MAX_SUMMARY_LISTED + 1): {
+                "source": "feedback",
+                "category": "приложение",
+                "cause": "Подтверждённый баг",
+                "fix": ["Починить"],
+            }
+        },
+    )
+    assert after != before
+    assert "приложение — 1 проблема (1 тест)" in after.splitlines()[-1]
+    assert "1 из них подтверждены инженером" in after.splitlines()[-1]
+
+
+def test_brief_known_sorts_problem_numbers_ascending(tmp_path: Path) -> None:
+    from alla_skill_lib.known_issues import KnownIssue, KnownIssues, KnownRecord
+
+    run = _run([1, 2, 1, 1, 10])
+    rec = KnownRecord("/kb", "pool", "Пул БД", "окружение", "Описание", "Шаг")
+    known = KnownIssues(refs={"02": rec, "05": rec}, groups=[KnownIssue(rec, ["02", "05"], 12)])
+    console, _ = _render(tmp_path, run, [ENV] * 5, known=known)
+    assert "**Проблема 2 и 5** · 12 тестов · [известная проблема: pool]" in console
+
+
+def test_markdown_safety_in_test_links_flagged_raw_and_proposal_fences(tmp_path: Path) -> None:
+    run = _run([2, 1])
+    run["triage"]["failed_tests"][0]["name"] = "createOrder[0](customer)"
+    run["triage"]["failed_tests"][0]["link"] = "https://testops.example/tr/1?a=(b)"
+    raw_bad = "```python\n## Скрытый заголовок\nбез закрывающей ограды"
+    prop = Proposal(
+        decision="fix",
+        file="src/OrderTest.java",
+        line=10,
+        before=['String md = "```json\\n{}\\n```";', "assertEquals(200, status);"],
+        after=['String md = "```json\\n{\\"ok\\":true}\\n```";', "assertEquals(201, status);"],
+        why="Обновить ожидаемый JSON",
+    )
+    _, full = _render(
+        tmp_path, run, [TEST, raw_bad],
+        flagged={"02"},
+        proposals={"01": prop},
+    )
+    assert r"[createOrder\[0\](customer)](https://testops.example/tr/1?a=%28b%29)" in full
+    details = full.split("## Подробности по проблемам", 1)[1]
+    assert "````text\n" + raw_bad + "\n````" in details
+    proposals_part = full.split("## Правки автотестов", 1)[1]
+    assert "````java\n" in proposals_part
+    assert "**Проверьте:**" in proposals_part and "**Проверь:**" not in proposals_part
+
+
+def test_merged_manual_group_surfaces_unknown_proposal_warning_on_smaller_member(
+    tmp_path: Path,
+) -> None:
+    run = _run([5, 2])
+    related = _related(([1, 2], "локатор кнопки изменился"), run=run)
+    console, full = _render(
+        tmp_path, run, [TEST_NO_CODE, TEST],
+        proposals={"02": _proposal()},
+        apply_states={"02": "unknown"},
+        related=related,
+    )
+    manual_brief = _section(console, "Автотест сломан, но править вручную")
+    assert "Правка (проблема 2): Проверьте `git diff`" in manual_brief
+    assert "`src/OrderTest.java:6`" in manual_brief
+    top = full.split("\n---\n", 1)[0]
+    manual_file = _section(top, "Автотест сломан, но править вручную")
+    assert "- Проблема 2, правка: правка в `src/OrderTest.java:6` применялась" in manual_file
+
+
+def test_kb_auto_omits_redundant_what_boilerplate_in_report_and_brief(tmp_path: Path) -> None:
+    from alla_skill_lib.known_issues import KnownIssues, KnownRecord, known_issue_analysis
+    from alla_skill_lib.kb import KBRecord
+
+    kb_rec = KBRecord(
+        id="pool_1234",
+        title="Пул БД исчерпан",
+        category="env",
+        description="Соединения HikariCP зависли.",
+        resolution_steps=["Перезапустить сервис."],
+        error_example="HikariPool",
+        created={"date": "2026-11-15"},
+    )
+    rec = KnownRecord(
+        kb_dir="/kb", id=kb_rec.id, title=kb_rec.title, category="окружение",
+        description=kb_rec.description, first_step="Перезапустить сервис.", created="2026-11-15",
+    )
+    known = KnownIssues(refs={"01": rec}, auto={"01"})
+    analysis_text = known_issue_analysis(kb_rec, ("S1", "HikariPool timeout"))
+    console, full = _render(tmp_path, _run([3]), [analysis_text], known=known)
+    assert "«Пул БД исчерпан»\nБаза знаний:" in console
+    assert "Эту ошибку уже разобрал и подтвердил инженер" not in full
+    assert "- **Разобрано по базе знаний**:" in full
+
+
+def test_compact_brief_shortens_verbose_tags_and_keeps_header_crisp(tmp_path: Path) -> None:
+    count = MAX_DETAILED_BRIEF_CARDS + 1
+    run = _run([2] * count)
+    run["clusters"][0]["history"] = {"launches": 4, "first_date": "2026-11-01"}
+    console, _ = _render(tmp_path, run, [APP] * count)
+    header_line = next(line for line in console.splitlines() if line.startswith("**Проблема 1**"))
+    assert "[повторяется: 4 прогона]" in header_line
+    assert "уже была в 4 других прогонах" not in header_line
+    assert len(header_line) <= 165

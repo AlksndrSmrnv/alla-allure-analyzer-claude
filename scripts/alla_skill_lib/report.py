@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from alla_core.models.clustering import ClusteringReport
@@ -162,6 +164,27 @@ _BLOCK_MARKUP_RE = re.compile(
 )
 # Строка-ограда целиком: ``` или ~~~ с необязательным языком («```text»).
 _FENCE_LINE_RE = re.compile(r"^\s*(?:`{3,}|~{3,})\s*[\w+-]*\s*$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_CODE_LANGS = {
+    ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".cs": "csharp",
+    ".go": "go",
+    ".rb": "ruby",
+    ".groovy": "groovy",
+    ".xml": "xml",
+    ".json": "json",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".sql": "sql",
+    ".sh": "bash",
+}
 CATEGORY_LABELS = {
     "тест": "ошибка в автотесте",
     "приложение": "возможная ошибка приложения",
@@ -213,12 +236,17 @@ class _Problem:
         return int(self.entry["member_count"])
 
     @property
-    def label(self) -> str:
-        if self.confirmed is not None:
-            return CATEGORY_LABELS[self.confirmed["category"]]
+    def analysis_label(self) -> str:
+        """Категория самого разбора модели (без подмены подтверждённым выводом)."""
         if self.flagged or self.analysis.category is None:
             return FLAGGED_LABEL
         return CATEGORY_LABELS[self.analysis.category]
+
+    @property
+    def label(self) -> str:
+        if self.confirmed is not None:
+            return CATEGORY_LABELS[self.confirmed["category"]]
+        return self.analysis_label
 
     @property
     def tag(self) -> str:
@@ -311,7 +339,8 @@ def build_summary_data(
     rest = largest[MAX_SUMMARY_LISTED:]
     return "\n".join([
         prompt.user_prompt,
-        *(["", _summary_rest(rest, analyses, flagged, rejected, known.auto if known else set())]
+        *(["", _summary_rest(rest, analyses, flagged, rejected, known.auto if known else set(),
+                             confirmed or {})]
           if rest else []),
         *(["", *_summary_known(known)] if known and known.groups else []),
         *(["", *_summary_related(related, run, separate or set())] if related and related.groups else []),
@@ -403,18 +432,25 @@ def _summary_rest(
     flagged: set[str],
     rejected: dict[str, KnownRecord],
     auto: set[str],
+    confirmed: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
     """Проблемы, не вошедшие в задание по одной, — одной строкой: сколько их и по каким причинам.
 
-    Разборы по отвергнутой записи и разобранные по базе знаний без агента (``auto``)
-    считаются и здесь: иначе ``reject`` маленькой проблемы не менял бы данные сводки, и она
-    осталась бы прежней.
+    Разборы по отвергнутой записи, разобранные по базе знаний без агента (``auto``) и
+    подтверждённые инженером считаются и здесь: иначе ``reject`` или подтверждение маленькой
+    проблемы не меняли бы данные сводки, и она осталась бы прежней.
     """
     problems: Counter[str] = Counter()
     tests: Counter[str] = Counter()
+    confirmed_map = confirmed or {}
     for entry in rest:
-        category = analyses[entry["file_id"]].category
-        key = "не ясна" if entry["file_id"] in flagged or category is None else category
+        file_id = entry["file_id"]
+        sure = confirmed_map.get(file_id)
+        if sure is not None:
+            key = str(sure["category"])
+        else:
+            category = analyses[file_id].category
+            key = "не ясна" if file_id in flagged or category is None else category
         problems[key] += 1
         tests[key] += int(entry["member_count"])
     total = sum(tests.values())
@@ -423,7 +459,7 @@ def _summary_rest(
         f"({tests[key]} {_plural(tests[key], 'тест', 'теста', 'тестов')})"
         for key, count in sorted(problems.items(), key=lambda item: (-tests[item[0]], item[0]))
     ]
-    unconfirmed = sum(1 for entry in rest if entry["file_id"] in rejected)
+    unconfirmed = sum(1 for entry in rest if entry["file_id"] in rejected and entry["file_id"] not in confirmed_map)
     note = (
         f"; у {unconfirmed} из них разбор опирался на запись базы знаний, которую пользователь "
         "потом отверг, — их причина не подтверждена" if unconfirmed else ""
@@ -431,6 +467,8 @@ def _summary_rest(
     by_record = sum(1 for entry in rest if entry["file_id"] in auto)
     note += (f"; {by_record} из них разобраны по записи базы знаний без агента: эти ошибки уже "
              "подтвердил инженер" if by_record else "")
+    confirmed_rest = sum(1 for entry in rest if entry["file_id"] in confirmed_map)
+    note += (f"; {confirmed_rest} из них подтверждены инженером" if confirmed_rest else "")
     return (
         f"--- Ещё {len(rest)} {_plural(len(rest), 'проблема', 'проблемы', 'проблем')} поменьше "
         f"({total} {_plural(total, 'тест', 'теста', 'тестов')}), по причинам: "
@@ -716,11 +754,12 @@ def _problem(
     is_flagged = file_id in flagged
     proposal = proposals.get(file_id)
     state = apply_states.get(file_id, "not_applied")
-    if proposal is not None and proposal.is_fix and not is_flagged:
+    if (proposal is not None and proposal.is_fix and not is_flagged
+            and (confirmed is None or confirmed["category"] == "тест")):
         # Состояние неизвестно: apply её не применит, обещать «агент поправит» нельзя.
         bucket = MANUAL if state == "unknown" else AGENT
     elif confirmed is not None:
-        # Пользователь подтвердил вывод расширения: раздел — по его категории.
+        # Пользователь подтвердил причину (расширение или feedback): раздел — по его категории.
         bucket = {"приложение": ATTENTION, "тест": MANUAL}.get(confirmed["category"], ENVIRONMENT)
     elif (is_flagged or analysis.category in (None, "приложение", "неизвестно")
           or analysis.consistency_kind == "different"):
@@ -730,29 +769,44 @@ def _problem(
     else:
         bucket = ENVIRONMENT
     if known is not None:
+        ref = known.refs.get(file_id)
+        group = known.group_of(file_id)
+        mismatch = known.mismatched.get(file_id)
+        rejected = known.rejected.get(file_id)
+        kb_auto = file_id in known.auto
+        if confirmed is not None:
+            # Подтверждённая причина сильнее устаревших/отвергнутых ссылок разбора.
+            if ref is None or confirmed.get("kb_entry") != ref.id:
+                ref = None
+                group = None
+                kb_auto = False
+            mismatch = None
+            rejected = None
         return _Problem(
             entry, analysis, is_flagged, proposal, state, bucket,
-            known=known.refs.get(file_id),
-            mismatch=known.mismatched.get(file_id),
-            group=known.group_of(file_id),
-            rejected=known.rejected.get(file_id),
+            known=ref,
+            mismatch=mismatch,
+            group=group,
+            rejected=rejected,
             confirmed=confirmed,
-            kb_auto=file_id in known.auto,
+            kb_auto=kb_auto,
         )
     # Без проверки по базе знаний (вызов без known): ссылка разбора как есть.
     ref = None if is_flagged or not analysis.kb_ref else KnownRecord(
         kb_dir="", id=analysis.kb_ref, title=analysis.kb_ref, category=None, description="",
         first_step="", verified=False,
     )
+    if confirmed is not None and (ref is None or confirmed.get("kb_entry") != ref.id):
+        ref = None
     return _Problem(entry, analysis, is_flagged, proposal, state, bucket, known=ref,
                     confirmed=confirmed)
 
 
 def _sort_key(problem: _Problem) -> tuple[int, int, int]:
     """Внутри раздела: сначала ошибки приложения, затем большие проблемы."""
-    likely_bug = problem.bucket == ATTENTION and not problem.flagged and (
-        problem.analysis.category == "приложение"
-    )
+    category = (problem.confirmed["category"] if problem.confirmed is not None
+                else None if problem.flagged else problem.analysis.category)
+    likely_bug = problem.bucket == ATTENTION and category == "приложение"
     return (0 if likely_bug else 1, -problem.size, problem.number)
 
 
@@ -895,6 +949,12 @@ def _merged_item(unit: list[_Problem], tests: _Tests, not_proposed: dict[str, st
         lines.append("- Где в коде: " + "; ".join(code))
     if largest.bucket == MANUAL:
         lines.append(f"- Почему агент не правил сам: {_not_fixed_reason(largest, not_proposed)}")
+        for member in sorted(unit, key=lambda p: p.number):
+            if (member is not largest and member.proposal is not None
+                    and member.proposal.is_fix and member.state == "unknown"):
+                lines.append(
+                    f"- Проблема {member.number}, правка: {_not_fixed_reason(member, not_proposed)}"
+                )
     others = _outside(group, unit)
     if others:
         lines.append(f"- Та же причина, по мнению агента, и {_at_problems(others, MAX_REPORT_GROUP_NUMBERS)}")
@@ -924,17 +984,19 @@ def _outside(group: RelatedGroup, unit: list[_Problem]) -> list[str]:
 def _item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str]) -> list[str]:
     analysis = problem.analysis
     lines = [_item_title(problem)]
+    lines += _confirmed_lines(problem)
     if problem.flagged:
         lines.append("- Разбор не прошёл проверку формата, его текст — в подробностях ниже.")
     else:
-        what = _one_line(analysis.what)
-        if what:
-            lines.append(f"- Что случилось: {what}")
+        if problem.kb_auto:
+            lines += _kb_auto_lines(problem)
+        else:
+            what = _one_line(analysis.what)
+            if what:
+                lines.append(f"- Что случилось: {what}")
         lines.append(f"- {_opinion_label(problem)} {_opinion(problem, _reason(problem))}")
-        lines += _kb_auto_lines(problem)
         lines += _consistency_lines(analysis, "- ")
         lines += _evidence_lines(analysis, "- Наблюдения:", "- Не хватает: ")
-    lines += _confirmed_lines(problem)
     if problem.bucket == AGENT and problem.proposal is not None:
         lines += [
             f"- Обратите внимание: {warning}"
@@ -946,7 +1008,13 @@ def _item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str]) -> lis
             else "- Статус: ждёт вашего «да» — агент покажет изменения перед записью"
         )
     elif not problem.flagged:
-        lines += _fix_lines(analysis, "Разбор предлагал:" if problem.rejected else "Что делать:")
+        has_confirmed_steps = (
+            problem.confirmed is not None
+            and any(str(step).strip() for step in problem.confirmed.get("fix", []))
+        )
+        if not has_confirmed_steps:
+            label = "Разбор предлагал:" if problem.rejected or problem.confirmed else "Что делать:"
+            lines += _fix_lines(analysis, label)
         if analysis.code:
             lines.append("- Где в коде: " + "; ".join(analysis.code))
     if problem.bucket == MANUAL:
@@ -959,17 +1027,18 @@ def _item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str]) -> lis
     return lines
 
 
-def _flaky_lines(unit: list[_Problem]) -> list[str]:
+def _flaky_lines(unit: list[_Problem], *, bold: bool = False) -> list[str]:
     """Итог перезапуска (по проблеме, если их несколько) и отмеченные нестабильные тесты."""
     lines = []
     for problem in unit:
         if problem.rerun_summary:
             which = f", проблема {problem.number}" if len(unit) > 1 else ""
-            lines.append(f"- Перезапуск локально{which}: {problem.rerun_summary} (раздел "
-                         "«Перезапуск локально»)")
+            title = f"**Перезапуск локально{which}:**" if bold else f"Перезапуск локально{which}:"
+            lines.append(f"- {title} {problem.rerun_summary} (раздел «Перезапуск локально»)")
     marked = [name for problem in unit for name in problem.flaky_marked]
     if marked:
-        lines.append("- Нестабильные по базе знаний: " + "; ".join(marked))
+        title = "**Нестабильные по базе знаний:**" if bold else "Нестабильные по базе знаний:"
+        lines.append(f"- {title} " + "; ".join(marked))
     return lines
 
 
@@ -1118,13 +1187,15 @@ def _brief_units(bucket: str, units: list[list[_Problem]]) -> list[list[list[_Pr
     Проблемы одной известной проблемы в разделе сворачиваются в один пункт на месте первой
     из них; каждая остаётся проблемой в счётчиках. Объединённых пунктов это не касается:
     у известной проблемы группы «одна причина» нет (``related.candidate_groups``).
-    В «Агент может поправить сам» не сворачиваются: у каждой своя правка и своя команда.
+    В «Агент может поправить сам» и для подтверждённых инженером проблем не сворачиваются:
+    у каждой своя правка или подтверждённый вывод.
     """
     folds: list[list[list[_Problem]]] = []
     placed: dict[tuple[str, str], list[list[_Problem]]] = {}
     for unit in units:
         problem = unit[0]
-        known = len(unit) == 1 and problem.group is not None and bucket != AGENT
+        known = (len(unit) == 1 and problem.group is not None
+                 and problem.confirmed is None and bucket != AGENT)
         key = problem.group.record.key if known and problem.group is not None else None
         if key is not None and key in placed:
             placed[key].append(unit)
@@ -1142,7 +1213,8 @@ def _brief_known(unit: list[_Problem], tests: _Tests, compact: bool) -> list[str
     assert first.group is not None
     record = first.group.record
     size = _size(unit)
-    numbers = _merged_title([p.entry["file_id"] for p in unit], MAX_BRIEF_GROUP_NUMBERS)
+    ordered = sorted(unit, key=lambda p: p.number)
+    numbers = _merged_title([p.entry["file_id"] for p in ordered], MAX_BRIEF_GROUP_NUMBERS)
     lines = [
         (f"**{numbers}** · {size} {_plural(size, 'тест', 'теста', 'тестов')} "
          f"· [известная проблема: {record.id}]"
@@ -1166,7 +1238,7 @@ def _brief_merged(unit: list[_Problem], tests: _Tests, not_proposed: dict[str, s
     largest = _largest(unit)
     size = _size(unit)
     numbers = [p.entry["file_id"] for p in sorted(unit, key=lambda p: p.number)]
-    tags = [MERGED_TAG, *_merged_tags(unit)]
+    tags = [MERGED_TAG, *_merged_tags(unit, compact=compact)]
     others = _outside(group, unit)
     if others:
         tags.append(f"та же причина {_at_problems(others, MAX_BRIEF_GROUP_NUMBERS)}")
@@ -1187,15 +1259,24 @@ def _brief_merged(unit: list[_Problem], tests: _Tests, not_proposed: dict[str, s
         lines.append(_brief_field("Что делать:", _brief_clip(step, BRIEF_STEP_CHARS)))
     if largest.bucket == MANUAL:
         lines.append(_brief_manual_reason(largest, not_proposed))
+        for member in sorted(unit, key=lambda p: p.number):
+            if (member is not largest and member.proposal is not None
+                    and member.proposal.is_fix and member.state == "unknown"):
+                lines.append(_brief_field(
+                    f"Правка (проблема {member.number}):",
+                    "Проверьте `git diff`: состояние правки неизвестно, apply повторно её не применит. "
+                    f"Место: `{member.proposal.location}`",
+                ))
     return lines if compact else lines + _brief_example(largest, tests)
 
 
-def _merged_tags(unit: list[_Problem]) -> list[str]:
+def _merged_tags(unit: list[_Problem], *, compact: bool = False) -> list[str]:
     """Метки участников объединённого пункта без повторов; повтор — по самому частому,
     нестабильность — суммой по участникам (одинаковые метки не схлопываются в одну)."""
-    tags = [tag for p in unit for tag in _brief_tags(p, related=False, history=False, flaky=False)]
+    tags = [tag for p in unit for tag in _brief_tags(p, related=False, history=False, flaky=False,
+                                                     compact=compact)]
     repeated = max(unit, key=lambda p: (p.entry.get("history") or {}).get("launches", 0))
-    return list(dict.fromkeys([*tags, *_history_tags(repeated), *_flaky_tags(unit)]))
+    return list(dict.fromkeys([*tags, *_history_tags(repeated, compact=compact), *_flaky_tags(unit)]))
 
 
 def _flaky_tags(unit: list[_Problem]) -> list[str]:
@@ -1216,6 +1297,20 @@ def _brief_lines(items: list[str], prefix: str, what: str) -> list[str]:
     return lines
 
 
+def _brief_proposal_lines(problem: _Problem) -> list[str]:
+    """Строки правки агента в терминале: место, статус и первое предупреждение."""
+    proposal = problem.proposal
+    assert proposal is not None
+    status = "уже применено" if problem.applied else "ждёт вашего «да»"
+    return [
+        _brief_field("Правка:", f"`{proposal.location}` — {status}"),
+        *[
+            _brief_field("Проверьте:", _brief_clip(warning, BRIEF_WARNING_CHARS))
+            for warning in weakening_warnings(proposal.before, proposal.after)[:1]
+        ],
+    ]
+
+
 def _brief_item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str], compact: bool) -> list[str]:
     """Проблема в терминале — блок: «Проблема N · размер · [метки]», что случилось и строки
     с подписями: что думает агент, что делать, пример теста.
@@ -1225,7 +1320,7 @@ def _brief_item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str], 
     """
     analysis = problem.analysis
     size = f"{problem.size} {_plural(problem.size, 'тест', 'теста', 'тестов')}"
-    tags = "".join(f" · [{tag}]" for tag in _brief_tags(problem))
+    tags = "".join(f" · [{tag}]" for tag in _brief_tags(problem, compact=compact))
     lines = [f"**Проблема {problem.number}** · {size}{tags}"]
     example = [] if compact else _brief_example(problem, tests)
     if problem.flagged and problem.confirmed is None:
@@ -1234,11 +1329,17 @@ def _brief_item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str], 
         return lines + example
     # Строка без подписи: разметку модели в начале убираем до выбора первого предложения,
     # иначе «1. Заказ…» дало бы предложение «1.».
-    what = first_sentence(_plain_line(_one_line(analysis.what)))
+    if problem.kb_auto and problem.known is not None:
+        what = f"«{_plain_line(_one_line(problem.known.title))}»"
+    else:
+        what = first_sentence(_plain_line(_one_line(analysis.what)))
     _brief_symptom(lines, what, compact)
     if problem.confirmed is not None:
         cause = _brief_clip(_one_line(str(problem.confirmed["cause"])), BRIEF_CAUSE_CHARS)
         lines.append(_brief_field("Подтверждено:", f"[{problem.tag}] {cause}"))
+        if problem.bucket == AGENT and problem.proposal is not None:
+            lines += _brief_proposal_lines(problem)
+            return lines + example
         steps = [str(step) for step in problem.confirmed.get("fix", []) if str(step).strip()]
         if steps:
             lines.append(_brief_field("Что делать:", _brief_clip(_one_line(steps[0]), BRIEF_STEP_CHARS)))
@@ -1249,14 +1350,8 @@ def _brief_item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str], 
     lines.append(_brief_field(_opinion_label(problem), f"[{problem.tag}] {reason}"))
     if analysis.category == "неизвестно" and analysis.missing_text:
         lines.append(_brief_field("Не хватает:", _brief_clip(analysis.missing_text, BRIEF_TEXT_CHARS)))
-    proposal = problem.proposal
-    if problem.bucket == AGENT and proposal is not None:
-        status = "уже применено" if problem.applied else "ждёт вашего «да»"
-        lines.append(_brief_field("Правка:", f"`{proposal.location}` — {status}"))
-        lines += [
-            _brief_field("Проверьте:", _brief_clip(warning, BRIEF_WARNING_CHARS))
-            for warning in weakening_warnings(proposal.before, proposal.after)[:1]
-        ]
+    if problem.bucket == AGENT and problem.proposal is not None:
+        lines += _brief_proposal_lines(problem)
         return lines + example
     # Шаги разбора по отвергнутой записи лечат не подтверждённую причину — не советуем их.
     step = analysis.first_fix_step() if problem.rejected is None else ""
@@ -1269,7 +1364,10 @@ def _brief_item(problem: _Problem, tests: _Tests, not_proposed: dict[str, str], 
 
 def _brief_symptom(lines: list[str], what: str, compact: bool) -> None:
     if what and compact:
-        lines[0] += f" — {_brief_clip(what, BRIEF_COMPACT_TEXT_CHARS)}"
+        limit = BRIEF_COMPACT_TEXT_CHARS
+        if len(lines[0]) > 60:
+            limit = max(40, min(limit, 160 - len(lines[0]) - 3))
+        lines[0] += f" — {_brief_clip(what, limit)}"
     elif what:
         lines.append(_brief_clip(what, BRIEF_TEXT_CHARS))
 
@@ -1335,11 +1433,13 @@ def _reason(problem: _Problem) -> str:
 
 
 def _opinion_label(problem: _Problem) -> str:
-    """Подпись мнения агента: о разборе по отвергнутой записи — в прошедшем времени, у
-    разбора по записи базы знаний — не агент, а запись."""
+    """Подпись мнения агента: о разборе по отвергнутой записи или перекрытом подтверждением —
+    в прошедшем времени, у разбора по записи базы знаний — не агент, а запись."""
     if problem.kb_auto:
         return "База знаний:"
-    return "Агент считал:" if problem.rejected is not None else "Агент считает:"
+    if problem.rejected is not None or problem.confirmed is not None:
+        return "Агент считал:"
+    return "Агент считает:"
 
 
 KB_AUTO_TAG = "разобрано по базе знаний"
@@ -1366,9 +1466,10 @@ def _kb_auto_lines(problem: _Problem) -> list[str]:
 
 
 def _opinion(problem: _Problem, reason: str) -> str:
-    """Что агент думает о причине: категория и обоснование."""
+    """Что агент думает о причине: категория самого разбора и обоснование."""
     text = _one_line(reason)
-    return f"{problem.label} — {text}" if text else problem.label
+    label = problem.analysis_label
+    return f"{label} — {text}" if text else label
 
 
 MIXED_GROUP_NOTE = "в группе, похоже, несколько проблем"
@@ -1410,11 +1511,13 @@ def _evidence_lines(analysis: ClusterAnalysis, title: str, missing_title: str) -
     return lines
 
 
-def _history_tags(problem: _Problem) -> list[str]:
+def _history_tags(problem: _Problem, *, compact: bool = False) -> list[str]:
     history = problem.entry.get("history")
     if not history:
         return []
     launches = history["launches"]
+    if compact:
+        return [f"повторяется: {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}"]
     return [
         f"повторяется: уже была в {launches} "
         f"{_plural(launches, 'другом прогоне', 'других прогонах', 'других прогонах')}"
@@ -1423,14 +1526,15 @@ def _history_tags(problem: _Problem) -> list[str]:
 
 def _brief_tags(
     problem: _Problem, *, related: bool = True, history: bool = True, flaky: bool = True,
+    compact: bool = False,
 ) -> list[str]:
     tags: list[str] = []
     if problem.confirmed is not None:
         tags.append(FEEDBACK_TAG if _from_feedback(problem.confirmed) else CONFIRMED_TAG)
     if not problem.flagged and problem.analysis.consistency_kind == "different":
-        tags.append(MIXED_GROUP_NOTE)
+        tags.append("несколько проблем в группе" if compact else MIXED_GROUP_NOTE)
     if history:
-        tags += _history_tags(problem)
+        tags += _history_tags(problem, compact=compact)
     if problem.known is not None:
         tags.append(f"известная проблема: {problem.known.id}")
     if problem.kb_auto:
@@ -1438,7 +1542,7 @@ def _brief_tags(
     if problem.mismatch is not None:
         tags.append(f"расходится с базой знаний: {problem.mismatch.id}")
     if problem.rejected is not None:
-        tags.append(REJECTED_TAG)
+        tags.append("отвергнутая запись базы знаний" if compact else REJECTED_TAG)
     if flaky:
         tags += _flaky_tags([problem])
     if related and problem.related is not None:
@@ -1492,25 +1596,30 @@ def _test_links(tests: list[dict[str, Any]], total: int) -> str:
 
 def _test_link(test: dict[str, Any]) -> str:
     name = _one_line(str(test.get("name") or test["test_result_id"]))
-    return f"[{name}]({test['link']})" if test.get("link") else name
+    if not test.get("link"):
+        return name
+    label = name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    url = str(test["link"]).replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+    return f"[{label}]({url})"
 
 
-def _history_lines(problem: _Problem) -> list[str]:
+def _history_lines(problem: _Problem, *, bold: bool = False) -> list[str]:
     lines: list[str] = []
     history = problem.entry.get("history")
     if history:
         launches = history["launches"]
         where = _plural(launches, "другом прогоне", "других прогонах", "других прогонах")
+        title = "**Повторяется:**" if bold else "Повторяется:"
         lines.append(
-            f"- Повторяется: уже была в {launches} {where}, "
+            f"- {title} уже была в {launches} {where}, "
             f"впервые {format_date(history['first_date'])}"
         )
-    lines += _known_lines(problem)
+    lines += _known_lines(problem, bold=bold)
     if problem.related is not None:
         others = _others(problem.related, problem.number)
-        lines.append(
-            f"- Агент счёл одной причиной с {_with_problems(others)}: {_one_line(problem.related.cause)}"
-        )
+        head = f"Агент счёл одной причиной с {_with_problems(others)}:"
+        title = f"**{head}**" if bold else head
+        lines.append(f"- {title} {_one_line(problem.related.cause)}")
     return lines
 
 
@@ -1527,7 +1636,7 @@ REJECTED_SUMMARY_NOTE = (
 )
 
 
-def _known_lines(problem: _Problem) -> list[str]:
+def _known_lines(problem: _Problem, *, bold: bool = False) -> list[str]:
     """Известная проблема у проблемы в report.md: запись, группа или расхождение с записью."""
     if problem.group is not None and problem.known is not None:
         # У каждой проблемы — не больше MAX_REPORT_GROUP_NUMBERS номеров: иначе отчёт рос бы
@@ -1540,12 +1649,16 @@ def _known_lines(problem: _Problem) -> list[str]:
                 f" и ещё {len(others) - len(shown)} (все — в разделе «Известные проблемы "
                 "из базы знаний»)"
             )
+        head = f"Известная проблема: {problem.known.id}"
+        prefix = f"**{head}**" if bold else head
         return [(
-            f"- Известная проблема: {problem.known.id} — «{_one_line(problem.known.title)}», "
+            f"- {prefix} — «{_one_line(problem.known.title)}», "
             f"вместе {together}"
         )]
     if problem.known is not None:
-        return [f"- Известная проблема: {problem.known.id} (есть в базе знаний проекта)"]
+        head = f"Известная проблема: {problem.known.id}"
+        prefix = f"**{head}**" if bold else head
+        return [f"- {prefix} (есть в базе знаний проекта)"]
     if problem.rejected is not None:
         return [(
             f"- Разбор опирался на запись базы знаний {problem.rejected.id} "
@@ -1580,16 +1693,20 @@ def _details(
         size = f"{problem.size} {_plural(problem.size, 'тест', 'теста', 'тестов')}"
         lines += ["", f"### Проблема {problem.number} — {size} · {problem.label}"]
         lines.append(f"- **Ошибка в TestOps:** {_one_line(str(problem.entry['label']))}")
+        lines += _confirmed_lines(problem)
         if problem.flagged:
             lines.append("- Разбор не прошёл проверку формата, текст приведён как есть:")
-            lines += ["", analysis.raw, ""]
+            lines += ["", *_code_fence(analysis.raw.splitlines(), "text"), ""]
         else:
+            if problem.kb_auto:
+                lines += _kb_auto_lines(problem)
+            else:
+                lines.append(f"- **Что случилось:** {_one_line(analysis.what)}")
             lines += [
-                f"- **Что случилось:** {_one_line(analysis.what)}",
                 f"- **{_opinion_label(problem)}** {_opinion(problem, analysis.cause_reason)}",
                 *_consistency_lines(analysis, "- **", bold=True),
                 *_evidence_lines(analysis, "- **Наблюдения:**", "- **Не хватает:** "),
-                "- **Разбор предлагал:**" if problem.rejected else "- **Как исправить:**",
+                "- **Разбор предлагал:**" if problem.rejected or problem.confirmed else "- **Как исправить:**",
                 *(f"   {line}" for line in analysis.fix.splitlines()),
             ]
             if analysis.code:
@@ -1597,7 +1714,8 @@ def _details(
         if problem.bucket == MANUAL:
             reason = _not_fixed_reason(problem, not_proposed)
             lines.append(f"- **Почему агент не правил сам:** {reason}")
-        lines += _history_lines(problem)
+        lines += _flaky_lines([problem], bold=True)
+        lines += _history_lines(problem, bold=True)
         members = tests.of_cluster(problem.entry)
         retries = report_line(retry_facts(members))
         if retries:
@@ -1638,12 +1756,15 @@ def _proposal_details(problems: list[_Problem], proposals: dict[str, Proposal]) 
     fixes = [
         p for p in problems
         if p.proposal is not None and p.proposal.is_fix and not p.flagged
+        and (p.confirmed is None or p.confirmed["category"] == "тест"
+             or p.applied or p.state == "unknown")
     ]
     if not fixes:
         return []
     lines = ["", "## Правки автотестов, которые агент может применить"]
     for problem in fixes:
         proposal = proposals[problem.entry["file_id"]]
+        lang = _code_lang(proposal.file)
         state = {
             "applied": " — уже применено",
             "unknown": " — состояние правки неизвестно (файл менялся после применения)",
@@ -1654,16 +1775,24 @@ def _proposal_details(problems: list[_Problem], proposals: dict[str, Proposal]) 
             f"**Почему:** {proposal.why}",
             "",
             "**Было:**",
-            "```",
-            *proposal.before,
-            "```",
+            *_code_fence(proposal.before, lang),
             "**Стало:**",
-            "```",
-            *proposal.after,
-            "```",
-            *(f"**Проверь:** {warning}" for warning in weakening_warnings(proposal.before, proposal.after)),
+            *_code_fence(proposal.after, lang),
+            *(f"**Проверьте:** {warning}" for warning in weakening_warnings(proposal.before, proposal.after)),
         ]
     return lines
+
+
+def _code_lang(file_path: str | None) -> str:
+    return _CODE_LANGS.get(Path(file_path).suffix.lower(), "") if file_path else ""
+
+
+def _code_fence(lines: list[str], lang: str = "") -> list[str]:
+    """Ограда кода длиннее любой серии обратных кавычек внутри блока."""
+    longest = max((len(m.group(0)) for line in lines for m in _BACKTICK_RUN_RE.finditer(line)),
+                  default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}{lang}", *lines, fence]
 
 
 def _one_line(text: str) -> str:

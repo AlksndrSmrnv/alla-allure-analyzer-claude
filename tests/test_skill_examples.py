@@ -200,6 +200,23 @@ def test_words_of_another_option_are_named_in_the_error() -> None:
     assert any("«одна причина» и «разные проблемы»" in error for error in errors), errors
 
 
+@pytest.mark.parametrize(("line", "expected"), [
+    ("СОГЛАСОВАННОСТЬ: «разные проблемы» — первый по 500, второй по таймауту.",
+     "первый по 500, второй по таймауту."),
+    ("СОГЛАСОВАННОСТЬ: *разные проблемы* — «первый» по 500, второй по таймауту.",
+     "«первый» по 500, второй по таймауту."),
+    ("СОГЛАСОВАННОСТЬ:\n**разные проблемы** — \"OrderService\" и \"PayService\"",
+     '"OrderService" и "PayService"'),
+])
+def test_consistency_detail_strips_leading_markup_without_mangling(line: str, expected: str) -> None:
+    analysis = parse_analysis(
+        f"ЧТО СЛОМАЛОСЬ: Упало.\nПРИЧИНА: неизвестно — непонятно.\nНЕ ХВАТАЕТ: логов.\n"
+        f"{line}\nКАК ИСПРАВИТЬ:\n1. Проверить.\n"
+    )
+    assert analysis.consistency_kind == "different"
+    assert analysis.consistency_detail == expected
+
+
 @pytest.mark.parametrize(("members", "rest_shown"), [(2, False), (3, True)])
 def test_rest_of_the_group_is_mentioned_only_when_it_exists(members: int, rest_shown: bool) -> None:
     tests = {i: FailedTestSummary(test_result_id=i, name=f"t{i}", status="failed",

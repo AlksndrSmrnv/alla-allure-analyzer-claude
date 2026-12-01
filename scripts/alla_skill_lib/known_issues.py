@@ -106,6 +106,7 @@ def known_issues(
     flagged: set[str],
     paths: ws.RunPaths,
     auto: Iterable[str] = (),
+    confirmed: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> KnownIssues:
     """Подтвердить ссылки разборов на записи базы знаний и собрать группы.
 
@@ -113,14 +114,23 @@ def known_issues(
     запись подходит кластеру сейчас, категория разбора совпадает с категорией
     записи и примеры не названы «разными проблемами». Группа — от двух проблем.
     ``auto`` — проблемы, которые скрипт разобрал по записи (``sync_known_auto``).
+    ``confirmed`` — подтверждённые инженером причины (вывод расширения или
+    сохранённый feedback): если инженер подтвердил другую запись или причину,
+    устаревшие/отвергнутые ссылки разбора в ``refs``/``rejected``/``mismatched``
+    не попадают.
     """
     result = KnownIssues()
     cache: dict[tuple[str, str], KBRecord | None] = {}
     unreachable: set[str] = set()
+    confirmed_map = confirmed or {}
     for entry in run["clusters"]:
         file_id = entry["file_id"]
         analysis = analyses.get(file_id)
         if analysis is None or file_id in flagged or not analysis.kb_ref:
+            continue
+        sure = confirmed_map.get(file_id)
+        if sure is not None and sure.get("kb_entry") != analysis.kb_ref:
+            # Инженер подтвердил другую причину/запись: старая ссылка разбора недействительна.
             continue
         kb_dir = str(entry.get("kb_dir") or "")
         if not kb_dir:
@@ -136,13 +146,16 @@ def known_issues(
         if record is None:
             continue
         if _rejected(record, run, entry, paths):
-            result.rejected[file_id] = _from_record(kb_dir, record, entry)
+            if sure is None:
+                result.rejected[file_id] = _from_record(kb_dir, record, entry)
             continue
         if not _matches(record, run, entry, paths):
             continue
         known = _from_record(kb_dir, record, entry)
-        if analysis.category != known.category:
-            result.mismatched[file_id] = known
+        effective_category = sure.get("category") if sure is not None else analysis.category
+        if effective_category != known.category:
+            if sure is None:
+                result.mismatched[file_id] = known
         else:
             result.refs[file_id] = known
 
@@ -409,13 +422,18 @@ def _quote_text(line: str) -> str:
     """Цитата одной строкой: без «ёлочек» (они закрыли бы её раньше) и не длиннее лимита.
 
     Сверка цитаты не различает вид кавычек, а начало строки — её часть: обрезанная по границе
-    слова цитата находится в куске так же.
+    слова цитата находится в куске так же. Если последний пробел слишком близко к началу
+    (например, длинный JSON или URL после префикса «ERROR »), режем по символьному пределу,
+    чтобы цитата не оказалась короче ``MIN_QUOTE_CHARS``.
     """
     text = " ".join(line.replace("«", '"').replace("»", '"').split())
     if len(text) <= KB_AUTO_QUOTE_CHARS:
         return text
     cut = text[:KB_AUTO_QUOTE_CHARS]
-    return cut[: cut.rfind(" ")].rstrip() if " " in cut else cut
+    word_end = cut.rfind(" ")
+    if word_end >= KB_AUTO_QUOTE_CHARS // 2 and _significant(cut[:word_end]):
+        return cut[:word_end].rstrip()
+    return cut
 
 
 def _record_steps(record: KBRecord) -> list[str]:

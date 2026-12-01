@@ -135,7 +135,7 @@ def test_reject_removes_a_problem_from_the_group_and_its_tag(tmp_path: Path) -> 
     assert known.groups == [] and set(known.refs) == {"01"}
     console, full = _render(run, analyses, paths, known)
     assert "[известная проблема: payment_db_pool_1a2b3c4d]" in console
-    assert full.count("- Известная проблема:") == 2  # в разделе и в подробностях
+    assert full.count("Известная проблема: payment_db_pool_1a2b3c4d") == 2  # в разделе и в подробностях
     assert "### Известные проблемы из базы знаний" not in full
 
 
@@ -410,7 +410,10 @@ def test_report_cards_name_a_bounded_part_of_a_large_group(tmp_path: Path) -> No
     _, full = _render(run, analyses, paths, _known(run, analyses, paths))
     section = next(line for line in full.splitlines() if line.startswith("- «Пул"))
     assert section.endswith(f"— проблемы {', '.join(str(n) for n in range(1, count + 1))} · {count} тестов")
-    cards = [line for line in full.splitlines() if line.startswith(f"- Известная проблема: {ENTRY}")]
+    cards = [
+        line for line in full.splitlines()
+        if line.startswith((f"- Известная проблема: {ENTRY}", f"- **Известная проблема: {ENTRY}**"))
+    ]
     assert len(cards) == 2 * count  # карточка и подробности
     rest = count - 1 - MAX_REPORT_GROUP_NUMBERS
     assert cards[0].endswith(
@@ -481,3 +484,35 @@ def test_history_keeps_only_confirmed_references(tmp_path: Path) -> None:
     records = run_records(run, analyses, set(), "run", refs)
     assert [r["kb_entry"] for r in records] == [ENTRY, None]
     assert [r["kb_entry"] for r in run_records(run, analyses, set(), "run")] == [ENTRY, ENTRY]
+
+
+def test_confirmed_override_excludes_stale_and_rejected_kb_refs(tmp_path: Path) -> None:
+    record = _record()
+    run, analyses, paths = _setup(tmp_path, [5, 4], [_kb(APP), _kb(APP)], records=[record])
+    confirmed = {
+        "01": {
+            "extension": "sut-code",
+            "category": "приложение",
+            "kb_entry": "different_record_9999",
+            "cause": "Реальная причина из кода",
+            "fix": ["Починить сервис"],
+        }
+    }
+    known = known_issues(run, analyses, set(), paths, confirmed=confirmed)
+    assert "01" not in known.refs and "01" not in known.rejected and "01" not in known.mismatched
+    assert known.groups == [] and set(known.refs) == {"02"}
+
+    # Даже если запись отвергнута для 01, подтверждённая причина не добавляет её в rejected.
+    record.reject("v7:sig1")
+    ProjectKB(Path(run["kb_dir"])).save(record)
+    known = known_issues(run, analyses, set(), paths, confirmed=confirmed)
+    assert "01" not in known.rejected
+
+
+def test_quote_text_does_not_truncate_below_min_quote_chars() -> None:
+    from alla_skill_lib.known_issues import KB_AUTO_QUOTE_CHARS, _quote_text, _significant
+
+    long_line = "ERROR " + "x" * (KB_AUTO_QUOTE_CHARS + 50)
+    quoted = _quote_text(long_line)
+    assert len(quoted) == KB_AUTO_QUOTE_CHARS
+    assert _significant(quoted)
