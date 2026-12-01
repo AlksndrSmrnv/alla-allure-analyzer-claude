@@ -519,3 +519,8 @@ def test_parse_output_reads_tool_use_and_text_result() -> None:
 def test_long_note_is_cut_with_ellipsis() -> None:
     cell = review._cell("слово " * 100)
     assert len(cell) == 300 and cell.endswith("…") and "|" not in cell.replace("\\|", "")
+
+
+def test_review_model_prompt_uses_kak_ispravit_header() -> None:
+    assert "КАК ИСПРАВИТЬ" in review_model.SYSTEM_PROMPT
+    assert "ЧТО ДЕЛАТЬ" not in review_model.SYSTEM_PROMPT

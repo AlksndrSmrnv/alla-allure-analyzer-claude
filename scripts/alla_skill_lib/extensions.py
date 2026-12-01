@@ -55,7 +55,7 @@ MANIFEST_FILE = "extension.toml"
 AGENT_PREFIX = "alla-"
 BLOCK_HEADING = "Расширения:"
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
-# Имена, чей субагент alla-<имя> затёр бы субагента самого скилла в .qwen/agents/.
+# Имена, чей субагент alla-<имя> конфликтует с субагентом самого скилла.
 RESERVED_NAMES = frozenset({BATCH_AGENT.removeprefix("alla-")})
 # Слэш-команды встроенных плагинов, перенесённые в commands/alla/ расширения alla.
 # Своя замена встроенного плагина в alla-extensions/<имя>/ с api = 1 может по-прежнему
@@ -115,7 +115,7 @@ class Extension:
     agent: Path | None = None
     timeout: int = DEFAULT_TIMEOUT
     overrides_bundled: bool = False
-    # Слэш-команды Qwen расширения: имя → файл; ставятся в .qwen/commands/alla/<имя>.md.
+    # Слэш-команды Qwen расширения: имя → файл (для своих расширений инженер кладёт их в .qwen/).
     commands: dict[str, Path] = field(default_factory=dict)
     snapshot: bool = False
 
@@ -520,8 +520,8 @@ def active(project_root: Path) -> Active:
 def command_conflict(extension: Extension, catalog: Catalog, config: Config) -> str | None:
     """Команда расширения, которая уже есть у другого включённого расширения, — что сказать.
 
-    ``enable`` ставит расширение последним, а ``active`` отдаёт команду первому: включение
-    поверх занятой команды затёрло бы её файл и само осталось бы неактивным.
+    ``enable`` предлагает добавить расширение последним, а ``active`` отдаёт команду первому:
+    расширение с занятой командой осталось бы неактивным.
     """
     for other in config.enabled:
         found = catalog.extensions.get(other)
@@ -787,8 +787,8 @@ def render_task(
     }
     for action in extension.actions:
         arguments = ["extensions", "action", extension.name, action, "--context", str(context_file)]
-        if context.get("event") == MANY_REQUEST_EVENT:
-            arguments += ["--reports-dir", context["reports_dir"]]
+        if context.get("reports_dir"):
+            arguments += ["--reports-dir", str(context["reports_dir"])]
         values[f"action_{action.replace('-', '_')}"] = ws.skill_command(*arguments)
     for key, value in context["settings"].items():
         values[f"settings_{key.replace('-', '_')}"] = value

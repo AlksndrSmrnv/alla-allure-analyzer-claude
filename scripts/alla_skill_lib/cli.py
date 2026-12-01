@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import hashlib
 import json
@@ -778,7 +779,7 @@ def cmd_prepare(
     for warning in run["warnings"]:
         print(f"Внимание: {warning}")
     print(body)
-    return 0
+    return _exit_code(status)
 
 
 def _prepare_settings(project_root: Path) -> Settings | int:
@@ -1264,15 +1265,26 @@ def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
     total = len(entries)
     # Точно узнанные проблемы разбирает скрипт по текущим записям базы знаний — до подсчёта
     # неразобранных: после reject такая проблема становится обычной и ждёт разбора модели.
-    before = state.get(KB_AUTO_STATE), state.get(fix_facts.FIX_AUTO_STATE)
+    before = json.dumps(
+        [state.get(KB_AUTO_STATE), state.get(fix_facts.FIX_AUTO_STATE)], sort_keys=True
+    )
     known_auto, auto_notes = sync_known_auto(paths, run, state)
     # Проверенные правки (fix_facts) — так же: разбор и предложение пишет скрипт.
     try:
         fix_auto = fix_facts.sync(paths, run, state)
     except fix_facts.SyncError as exc:
+        after_err = json.dumps(
+            [state.get(KB_AUTO_STATE), state.get(fix_facts.FIX_AUTO_STATE)], sort_keys=True
+        )
+        if after_err != before:
+            with contextlib.suppress(OSError):
+                ws.write_json(paths.state_json, state)
         return "error", (f"{exc}. Скажи это пользователю: повторить можно той же командой "
                          f"{paths.next_command()}, когда место на диске или права будут в порядке.")
-    if (state.get(KB_AUTO_STATE), state.get(fix_facts.FIX_AUTO_STATE)) != before:
+    after = json.dumps(
+        [state.get(KB_AUTO_STATE), state.get(fix_facts.FIX_AUTO_STATE)], sort_keys=True
+    )
+    if after != before:
         ws.write_json(paths.state_json, state)
     scripted = known_auto | fix_auto
     manual_total = sum(1 for item in entries
@@ -1462,8 +1474,12 @@ def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
         flaky.marked_by_problem(run, flaky.marks_for_run(run)),
     )
     ws.write_atomic(paths.report, full)
-    # Уже применённую или неоднозначную правку повторно не предлагаем.
-    offered = {file_id: p for file_id, p in fixes.items() if states[file_id] == "not_applied"}
+    # Уже применённую, неоднозначную или подтверждённую не как «тест» правку повторно не предлагаем.
+    offered = {
+        file_id: p for file_id, p in fixes.items()
+        if states[file_id] == "not_applied"
+        and (file_id not in confirmed or confirmed[file_id].get("category") == "тест")
+    }
     # Проблему проверенной правки (fix_facts) перезапуск как флаки не берёт и без файла
     # предложения: тесты прошли бы без правки и дали ложную отметку (ревью Grok).
     offer = _rerun_offer(paths, run, analyses, flagged, set(confirmed) | fix_auto, states)
@@ -2530,7 +2546,7 @@ def _skip(paths: ws.RunPaths, entry: dict[str, Any], reason: str) -> tuple[str, 
     state["skipped"] = sorted({*state.get("skipped", []), file_id})
     ws.write_json(paths.state_json, state)
     return "saved", "\n".join([
-        f"Кластер №{int(file_id)} пропущен и попадёт в отчёт как «неизвестно».",
+        f"Проблема №{int(file_id)} пропущена и попадёт в отчёт как «неизвестно».",
         f"Продолжи разбор: {paths.next_command()}",
     ])
 

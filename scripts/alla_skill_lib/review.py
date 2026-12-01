@@ -329,7 +329,6 @@ def skill_fingerprint() -> str:
         "commands/alla/*.md",
         "agents/*.md",
         "scripts/**/*.py",
-        "scripts/*.mjs",
     ):
         files += sorted(root.glob(pattern))
     digest = hashlib.sha256()

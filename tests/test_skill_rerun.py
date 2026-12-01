@@ -787,7 +787,6 @@ def test_passed_test_without_a_ci_signal_is_not_marked_in_kb_or_testops(
     skill_fake_maven.install(nested_project / "autotests", {
         f"{ORDER}#createOrder": ["passed"], f"{ORDER}#updateOrder": ["passed"]})
     run_dir, run, _ = _prepare(nested_project, capsys)
-    monkeypatch.setenv("ALLURE_RERUN_RESOLVE", "true")
 
     out = _start(run_dir, capsys, _problem_of(run, 101))  # 500 без повторов: стенд мог лежать
     out = _wait_done(run_dir, capsys) if out.startswith("STATUS: running") else out
@@ -1342,3 +1341,99 @@ def test_maven_rc_guard_does_not_change_reviewer_cli_environment() -> None:
 
     assert inherited_env({"MAVEN_SKIP_RC": "0", "OPENAI_API_KEY": "exported-model-key"}) == {
         "MAVEN_SKIP_RC": "0", "OPENAI_API_KEY": "exported-model-key"}
+
+
+def test_job_state_rechecks_result_and_failed_after_worker_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Если воркер записал result.json или failed между проверкой файлов и _alive, итог не теряется."""
+    files = JobFiles(tmp_path / "rerun")
+    files.root.mkdir()
+    ws.write_json(files.plan, {"job": "j1", "timeout": 60})
+
+    def write_result_on_alive(target: JobFiles, timeout: int) -> bool:
+        ws.write_json(target.result, {"job": "j1", "tests": []})
+        return False
+
+    monkeypatch.setattr(rerun, "_alive", write_result_on_alive)
+    assert rerun.job_state(files).state == "done"
+
+    files.result.unlink()
+
+    def write_failed_on_alive(target: JobFiles, timeout: int) -> bool:
+        target.failed.write_text("явная причина\n", encoding="utf-8")
+        return False
+
+    monkeypatch.setattr(rerun, "_alive", write_failed_on_alive)
+    failed = rerun.job_state(files)
+    assert failed.state == "failed" and failed.reason == "явная причина"
+
+
+def test_start_job_publishes_plan_only_after_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """plan.json публикуется только после записи pid, чтобы параллельный job_state не видел план без pid."""
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    paths = ws.RunPaths(run_root)
+    files = rerun.job_files(paths)
+    plan = rerun.Plan(tests=[_planned("a")], groups=[], attempts=1, project_root=str(tmp_path))
+    seen_during_popen: dict[str, Any] = {}
+
+    class FakeProc:
+        pid = 424242
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> FakeProc:
+        seen_during_popen["plan_exists"] = files.plan.exists()
+        seen_during_popen["staged"] = Path(cmd[-1])
+        seen_during_popen["staged_exists"] = Path(cmd[-1]).is_file()
+        return FakeProc()
+
+    monkeypatch.setattr(rerun.subprocess, "Popen", fake_popen)
+    job = rerun.start_job(paths, plan, 60, [])
+    assert job is not None
+    assert not seen_during_popen["plan_exists"]
+    assert seen_during_popen["staged_exists"]
+    assert not seen_during_popen["staged"].exists()
+    assert files.pid.is_file() and files.plan.is_file()
+    assert rerun_worker._read_plan(files, seen_during_popen["staged"])["job"] == job
+
+
+def test_fallback_build_error_is_not_masked_by_reactor_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """После NOT_IN_REACTOR ошибка сборки в fallback-запуске не маскируется ошибкой реактора."""
+    files, plan = _job(tmp_path, timeout=60, test=_planned("a"))
+    plan["groups"][0]["module"] = "mod"
+    plan["groups"][0]["select"] = ["-pl", "mod", "-am"]
+    plan["groups"][0]["fallback_cwd"] = str(tmp_path / "mod")
+    plan["tests"][0]["module"] = "mod"
+    calls: list[bool] = []
+
+    def fake_maven(group: Any, batch: Any, suffix: str, extra: list[str], log: Path,
+                   deadline: float, fallback: bool) -> tuple[int, bool]:
+        calls.append(fallback)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as handle:
+            if not fallback:
+                handle.write(f"[ERROR] {rerun.NOT_IN_REACTOR} : mod\n".encode("utf-8"))
+            else:
+                handle.write(b"[ERROR] COMPILATION ERROR : missing symbol Foo\n")
+        return 1, False
+
+    monkeypatch.setattr(rerun_worker, "_maven", fake_maven)
+    result = rerun_worker.execute(files, plan)
+    assert calls == [False, True]
+    assert result["build_errors"]["mod"] == ["COMPILATION ERROR : missing symbol Foo"]
+    full_log = files.maven_log(1, "mod").read_text(encoding="utf-8")
+    assert rerun.NOT_IN_REACTOR in full_log and "missing symbol Foo" in full_log
+
+
+def test_render_running_polls_on_status_running_not_text_change() -> None:
+    state = rerun.JobState("running", plan={"started": time.time()},
+                           progress={"attempt": 1, "attempts": 3, "done": 1, "total": 2, "passed": 0})
+    wait_cmd = "python3 alla_skill.py rerun --run /tmp/run --wait"
+    text = rerun.render_running(state, waits=1, wait_command=wait_cmd)
+    assert "STATUS: running" in text
+    assert "пока ответ не сменится" not in text
+    assert text.splitlines()[-1] == wait_cmd

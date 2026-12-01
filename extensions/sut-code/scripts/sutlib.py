@@ -364,6 +364,13 @@ def wait_job(job: Job, deadline: float, process: subprocess.Popen[bytes] | None,
             shutil.rmtree(job.folder, ignore_errors=True)
             raise SutError(f"{what} не удалось: {reason}")
         if not job_alive(job, process):
+            # Фоновая работа могла записать done/failed и завершиться между проверками и job_alive.
+            if job.done.is_file():
+                return
+            if job.failed.is_file():
+                reason = job.failed.read_text(encoding="utf-8", errors="replace").strip()
+                shutil.rmtree(job.folder, ignore_errors=True)
+                raise SutError(f"{what} не удалось: {reason}")
             shutil.rmtree(job.folder, ignore_errors=True)
             raise SutError(f"{what} прервалось — повтори запрос, начнётся заново")
         if time.monotonic() > deadline:

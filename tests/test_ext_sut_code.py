@@ -830,3 +830,19 @@ def test_repeat_request_drops_the_previous_finding_and_accepts_full_paths(
     assert action(project, capsys, "prepare", context)[0] == 0  # новый запрос по той же проблеме
     assert not context.with_suffix(".finding.json").exists()
     assert not context.with_suffix(".txt").exists()
+
+
+def test_wait_job_rechecks_done_after_process_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Если фоновая работа записала done и вышла прямо перед job_alive, wait_job не теряет её итог."""
+    job = sutlib.Job(tmp_path / "job")
+    job.folder.mkdir()
+
+    def finish_during_alive_check(target: sutlib.Job, process: Any = None) -> bool:
+        target.done.write_text("ok", encoding="utf-8")
+        return False
+
+    monkeypatch.setattr(sutlib, "job_alive", finish_during_alive_check)
+    sutlib.wait_job(job, time.monotonic() + 5, None, "Клон")
+    assert job.done.is_file()

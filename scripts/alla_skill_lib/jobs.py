@@ -118,6 +118,9 @@ def job_state(files: JobFiles) -> JobState:
     progress = _read(files.progress)
     if _alive(files):
         return JobState("running", started, progress)
+    # Дочерний процесс мог записать exit и завершиться между проверкой exit и _alive.
+    if files.exit.is_file():
+        return JobState("done", started, delivered=files.delivered.is_file())
     return JobState("lost", started, progress, delivered=delivered)
 
 

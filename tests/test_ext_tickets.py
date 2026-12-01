@@ -951,3 +951,20 @@ def test_mcp_adapter_typo_in_a_tool_name_is_refused_before_sending(case: Any) ->
         'tool = "add_coment"', 'tool = "add_comment"'), encoding="utf-8")
     assert "Создан тикет" in t.submit(ctx, store.load(record["request_id"]),
                                       record["shown_hash"], store)
+
+
+def test_hint_exits_silently_on_green_launch(
+    case: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Зелёный прогон (0 проблем) не печатает ошибку рекомендаций в блоке расширений."""
+    ctx, snap, store = case
+    snap["problems"] = []
+    update_snapshot(ctx, snap)
+    result = t.assess({**ctx, "params": {}, "text_params": {}}, snap, store, automatic=True)
+    assert result["units"] == [] and result["rejected"] == {}
+    ctx_file = Path(ctx["project_root"]) / "hint-context.json"
+    ctx_file.write_bytes(t.canonical(ctx))
+    monkeypatch.setenv("ALLA_CONTEXT", str(ctx_file))
+    monkeypatch.setattr(sys, "argv", ["ticket_hint.py"])
+    assert t.run("hint") == 0
+    assert capsys.readouterr().out == ""

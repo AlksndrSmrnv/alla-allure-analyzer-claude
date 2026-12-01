@@ -589,3 +589,87 @@ def test_repeat_flag_is_the_only_way_to_reapply_an_unknown_fix(project: Path, te
     assert code == 0 and out.startswith("STATUS: applied")
     assert "assertEquals(201" in test_file.read_text(encoding="utf-8")
     assert (run_dir / "proposals" / f"{order}.orig.1").is_file()
+
+
+def test_prepare_returns_nonzero_when_next_step_errors(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    monkeypatch.setattr(cli, "next_step", lambda paths: ("error", "диск заполнен"))
+    code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
+    assert code == 1 and out.startswith("STATUS: error") and "диск заполнен" in out
+
+
+def test_next_persists_state_when_fix_facts_sync_raises(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    """Если fix_facts.sync обновил state до SyncError, частичный state сохраняется в state.json."""
+    from alla_skill_lib import fix_facts
+
+    run_dir, _, _ = _prepare(project, capsys)
+
+    def partial_sync(paths: ws.RunPaths, run: dict, state: dict) -> set[str]:
+        state[fix_facts.FIX_AUTO_STATE] = {"01": {"analysis": "abc"}}
+        raise fix_facts.SyncError("нет места на диске")
+
+    monkeypatch.setattr(cli.fix_facts, "sync", partial_sync)
+    code, out = _run(["next", "--run", str(run_dir)], capsys)
+    assert code == 1 and out.startswith("STATUS: error") and "нет места на диске" in out
+    saved = ws.read_json(ws.RunPaths(run_dir).state_json)
+    assert saved[fix_facts.FIX_AUTO_STATE] == {"01": {"analysis": "abc"}}
+
+
+def test_done_does_not_offer_apply_when_confirmed_non_test(
+    project: Path, testops: FakeTestOps, capsys,
+) -> None:
+    """Если инженер подтвердил проблему с правкой агента не как «тест», done не предлагает apply."""
+    run_dir, run, _ = _prepare(project, capsys)
+    order, login = _clusters(run)
+    (run_dir / "analyses" / f"{order}.md").write_text(TEST_ANALYSIS, encoding="utf-8")
+    assert _next(run_dir, capsys).startswith("STATUS: propose")
+    (run_dir / "proposals" / f"{order}.md").write_text(PROPOSAL, encoding="utf-8")
+    out = _finish(run_dir, capsys, {login: MARKDOWN_ANALYSIS})
+    assert f"Правка автотеста для проблемы {int(order)}:" in out
+
+    confirmed_path = ws.RunPaths(run_dir).confirmed(order)
+    confirmed_path.parent.mkdir(parents=True, exist_ok=True)
+    ws.write_json(confirmed_path, {
+        "extension": "sut-code", "problem": int(order), "category": "приложение",
+        "title": "Ошибка сервиса", "cause": "баг в контроллере", "fix": ["Поправить сервис"],
+        "details": [], "kb_id": "kb-1",
+    })
+    out = _next(run_dir, capsys)
+    if out.startswith("STATUS: summary"):
+        (run_dir / "summary.md").write_text("Краткая сводка после подтверждения.\n", encoding="utf-8")
+        out = _next(run_dir, capsys)
+    assert out.startswith("STATUS: done"), out
+    assert f"Правка автотеста для проблемы {int(order)}:" not in out
+
+    # Если подтверждённая категория — «тест», правка по-прежнему предлагается.
+    ws.write_json(confirmed_path, {
+        "extension": "sut-code", "problem": int(order), "category": "тест",
+        "title": "Устаревший автотест", "cause": "тест ждёт старый код", "fix": ["Обновить код в тесте"],
+        "details": [], "kb_id": "kb-2",
+    })
+    out = _next(run_dir, capsys)
+    if out.startswith("STATUS: summary"):
+        (run_dir / "summary.md").write_text("Краткая сводка после подтверждения теста.\n", encoding="utf-8")
+        out = _next(run_dir, capsys)
+    assert out.startswith("STATUS: done"), out
+    assert f"Правка автотеста для проблемы {int(order)}:" in out
+
+
+def test_skip_and_feedback_blocked_use_problem_terminology(
+    project: Path, testops: FakeTestOps, capsys,
+) -> None:
+    from alla_skill_lib import feedback
+
+    run_dir, run, _ = _prepare(project, capsys)
+    order, _ = _clusters(run)
+    code, out = _run(["skip", str(int(order)), "--run", str(run_dir)], capsys)
+    assert code == 0 and f"Проблема №{int(order)} пропущена" in out
+    assert "Кластер №" not in out
+
+    auto_entry = next(entry for entry in run["clusters"] if entry["auto"])
+    blocked = feedback._blocked(ws.RunPaths(run_dir), auto_entry)
+    assert blocked is not None and "У этой проблемы нет данных об ошибке" in blocked
+    assert "кластер" not in blocked.lower()

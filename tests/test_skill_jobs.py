@@ -304,3 +304,20 @@ def test_review_repeat_names_its_run_folder(
     assert code == 0 and out.startswith("STATUS: running"), out
     assert out.rstrip().splitlines()[-1] == ws.skill_command("review", "--run", str(run_dir))
     assert jobs.wait(_job(project, f"review-{run_dir.name}"), 60).state == "done"
+
+
+def test_job_state_rechecks_exit_after_process_terminates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Если дочерний процесс записал exit и завершился между проверкой exit и _alive, итог не теряется."""
+    files = jobs.JobFiles(tmp_path / "run1")
+    files.root.mkdir()
+    files.pid.write_text(f"999999 {time.time():.0f}", encoding="utf-8")
+
+    def finish_during_alive_check(target: jobs.JobFiles) -> bool:
+        target.exit.write_text("0", encoding="utf-8")
+        return False
+
+    monkeypatch.setattr(jobs, "_alive", finish_during_alive_check)
+    state = jobs.job_state(files)
+    assert state.state == "done" and not state.delivered

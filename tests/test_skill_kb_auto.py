@@ -443,7 +443,7 @@ def test_remember_many_saves_what_it_can_and_names_the_rest(
     assert code == 0 and out.startswith("STATUS: saved"), out
     assert "Запомнено в базе знаний проблем: 1 из 2." in out
     assert f"Не сохранены проблемы {int(login)}" in out and "без --from-analysis" in out
-    assert f"- Проблема {int(login)}: разбор кластера не прошёл проверку формата" in out
+    assert f"- Проблема {int(login)}: разбор проблемы не прошёл проверку формата" in out
     assert "Затем выполни" not in out  # команды отказа по одной проблеме не вкладываются
 
     # Разбор уже сохранён в записи, но на неё не ссылается: отказ «уже подтверждали» — без

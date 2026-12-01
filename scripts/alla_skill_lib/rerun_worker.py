@@ -47,10 +47,23 @@ SKIPPED_BY_BUILD_REASON = (
     "нужное свойство или профиль передайте через ALLURE_RERUN_MAVEN_ARGS")
 
 
+def _read_plan(files: JobFiles, staged: Path | None) -> dict[str, Any]:
+    if staged is not None:
+        try:
+            data = json.loads(staged.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = json.loads(files.plan.read_text(encoding="utf-8"))
+    else:
+        data = json.loads(files.plan.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
 def main(argv: list[str]) -> int:
     files = JobFiles(Path(argv[0]))
+    staged = Path(argv[1]) if len(argv) > 1 else None
     try:
-        plan = json.loads(files.plan.read_text(encoding="utf-8"))
+        plan = _read_plan(files, staged)
         with hold_lock(Path(plan["lock"])) as held:
             if not held:
                 _fail(files, "в проекте уже идёт другой перезапуск тестов — дождись его итога")
@@ -99,19 +112,22 @@ def execute(files: JobFiles, plan: dict[str, Any]) -> dict[str, Any]:
             suffix = f"alla-{plan['job']}-{attempt}"
             log = files.maven_log(attempt, group.module)
             use_fallback = group.module in fallback
+            error_offset = 0
             code, killed = _maven(group, batch, suffix, extra, log, deadline, use_fallback)
             if code and not killed and not use_fallback and group.fallback_cwd and _says(log, NOT_IN_REACTOR):
-                # Модуля нет в <modules> реактора — запускаем его как отдельный проект.
+                # Модуля нет в <modules> реактора — запускаем его как отдельный проект;
+                # ошибки сборки и признак пропуска тестов читаем только из повторного запуска.
                 fallback.add(group.module)
+                error_offset = log.stat().st_size if log.is_file() else 0
                 code, killed = _maven(group, batch, suffix, extra, log, deadline, True)
             timed_out = timed_out or killed
             if code and not killed:
-                build[group.module] = build_errors(log)
+                build[group.module] = build_errors(log, offset=error_offset)
             cases = read_reports(Path(group.fallback_cwd or group.cwd), suffix)
             for test in batch:
                 found = method_result(cases, test)
                 if found is None:
-                    stop(test, _missing_reason(killed, code, log))
+                    stop(test, _missing_reason(killed, code, log, offset=error_offset))
                     continue
                 if found.status == "skipped":
                     stop(test, "пропущен (skipped)")
@@ -181,7 +197,8 @@ def _maven(
         command, error = [], "небезопасные параметры или неназванные тесты Maven"
     if error:
         log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(f"[ERROR] {error}\n", encoding="utf-8")
+        with open(log, "ab") as out:
+            out.write(f"[ERROR] {error}\n".encode("utf-8"))
         return 126, False
     shown = command[: len(command) - len(extra)]
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -236,20 +253,23 @@ def _group_alive(process: subprocess.Popen[bytes]) -> bool:
     return True
 
 
-def _missing_reason(killed: bool, code: int, log: Path) -> str:
+def _missing_reason(killed: bool, code: int, log: Path, *, offset: int = 0) -> str:
     """Почему теста нет в отчётах этого запуска."""
     if killed:
         return TIMEOUT_REASON
     if code:
         return BUILD_REASON
-    if _says(log, TESTS_SKIPPED):
+    if _says(log, TESTS_SKIPPED, offset=offset):
         return SKIPPED_BY_BUILD_REASON
     return "нет в отчётах surefire"
 
 
-def _says(log: Path, text: str) -> bool:
+def _says(log: Path, text: str, *, offset: int = 0) -> bool:
     try:
-        return text in log.read_text(encoding="utf-8", errors="replace")
+        with open(log, "rb") as handle:
+            if offset > 0:
+                handle.seek(offset)
+            return text in handle.read().decode("utf-8", errors="replace")
     except OSError:
         return False
 

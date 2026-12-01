@@ -458,6 +458,8 @@ def _bootstrap_error(message: str, code: int = 1) -> int:
 
 def _explicit_project_root(argv: Sequence[str]) -> Path | None:
     for idx, arg in enumerate(argv):
+        if arg == "--":
+            break
         if arg == "--project-root" and idx + 1 < len(argv):
             return Path(argv[idx + 1]).expanduser().resolve()
         if arg.startswith("--project-root="):
@@ -506,13 +508,14 @@ def main(argv: Sequence[str]) -> int:
             print(self_command(*argv))
         return 2 if status == "error" else 0
 
-    if running_in_venv() or os.environ.get(CHILD_MARKER):
+    venv_resolved = str(VENV_DIR.resolve())
+    if running_in_venv() or os.environ.get(CHILD_MARKER) == venv_resolved:
         sys.path.insert(0, str(SCRIPTS_DIR))
         from alla_skill_lib.cli import main as cli_main
 
         return cli_main(list(argv))
 
-    env = dict(os.environ, **{CHILD_MARKER: "1"})
+    env = dict(os.environ, **{CHILD_MARKER: venv_resolved})
     command = [str(venv_python()), "-B", str(Path(__file__).resolve())] + list(argv)
     return subprocess.call(command, env=env)
 

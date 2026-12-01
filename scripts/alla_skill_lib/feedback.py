@@ -421,7 +421,7 @@ def _remember_locked(
                 source.read_text(encoding="utf-8"), entry, project_root, paths)
             if analysis_errors:
                 return _refused(paths, file_id, [
-                    "разбор кластера не прошёл проверку формата ("
+                    "разбор проблемы не прошёл проверку формата ("
                     + "; ".join(analysis_errors[:3]) + ") — analyses/NN.md не переписывай: "
                     "спроси пользователя причину и рецепт и запиши их в файл обратной связи"
                 ], entry_id)
@@ -764,7 +764,7 @@ def _scripted_fix(paths: ws.RunPaths, entry: dict[str, Any], source: Path) -> bo
 
 def _blocked(paths: ws.RunPaths, entry: dict[str, Any]) -> str | None:
     if entry.get("auto") or not entry.get("signature"):
-        return "У этого кластера нет данных об ошибке (сообщения, трейса, лога) — запоминать нечего."
+        return "У этой проблемы нет данных об ошибке (сообщения, трейса, лога) — запоминать нечего."
     if not paths.evidence(entry["file_id"]).is_file():
         return (f"Нет {paths.evidence(entry['file_id']).name} — папка разбора повреждена: "
                 "выполни prepare заново с --fresh, затем повтори.")

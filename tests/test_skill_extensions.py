@@ -309,7 +309,7 @@ def test_apply_and_revert_fire_hooks(project: Path, testops: FakeTestOps, capsys
     context_file = task.with_suffix(".json")
     assert task.read_text(encoding="utf-8") == (
         "Проблема 1, файл src/test/java/ru/company/orders/OrderTest.java:6, $greeting_missing, "
-        f"привет.\nКоманда: {ws.skill_command('extensions', 'action', 'demo', 'act', '--context', str(context_file))}\n"
+        f"привет.\nКоманда: {ws.skill_command('extensions', 'action', 'demo', 'act', '--context', str(context_file), '--reports-dir', str(run_dir.parent))}\n"
     )
     context = json.loads(context_file.read_text(encoding="utf-8"))
     assert context["api"] == 1 and context["event"] == "after_apply" and context["launch_id"] == 777
@@ -922,3 +922,34 @@ def test_new_config_header_explains_manual_enabled_change(project: Path, capsys)
     assert code == 0 and "список меняет инженер вручную" in out
     assert "меняют его команды" not in out
     assert not ext.config_path(project).exists()
+
+
+def test_task_action_command_works_with_custom_reports_dir(
+    project: Path, testops: FakeTestOps, tmp_path: Path, capsys,
+) -> None:
+    """$action_* включает --reports-dir для всех событий, не только on_request_many."""
+    import shlex
+
+    manifest = MANIFEST.replace('event = "after_apply"', 'event = "on_request"')
+    make_demo(project, extension_toml=manifest)
+    configure_extension(project, "demo")
+    custom_reports = tmp_path / "custom-reports"
+    code, out = _run(
+        ["prepare", "777", "--project-root", str(project), "--reports-dir", str(custom_reports)],
+        capsys,
+    )
+    assert code == 0, out
+    run_dir = next(path for path in custom_reports.iterdir() if (path / "run.json").is_file())
+    code, out = _run(
+        ["extensions", "run", "demo", "1", "--run", str(run_dir), "--project-root", str(project)],
+        capsys,
+    )
+    assert code == 0, out
+    task = (run_dir / "extensions" / "demo" / "on_request-01.md").read_text(encoding="utf-8")
+    command_line = next(line.removeprefix("Команда: ") for line in task.splitlines()
+                        if line.startswith("Команда: "))
+    argv = shlex.split(command_line)[2:]
+    assert "--reports-dir" in argv and str(custom_reports.resolve()) in argv
+    code, out = _run([*argv, "--project-root", str(project), "--", "ping"], capsys)
+    assert code == 0 and out.startswith("STATUS: ok"), out
+    assert "сделано для проблемы 1, аргументы ['ping']" in out

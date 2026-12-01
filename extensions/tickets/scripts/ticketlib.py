@@ -327,6 +327,8 @@ def assess(ctx: dict[str, Any], snap: dict[str, Any], store: Store,
     items = problems(snap)
     selected = sorted(items) if automatic else sorted(set(ctx.get("selected_numbers", [])))
     if not selected:
+        if automatic:
+            return {"units": [], "rejected": {}, "params": params, "text": text}
         raise TicketError("Назови номера проблем для подготовки тикетов.")
     rejected: dict[int, str] = {}
     research: set[int] = set()

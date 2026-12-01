@@ -429,3 +429,41 @@ def test_project_root_switches_the_venv_python(
     assert probed == [expected]
     assert launched and launched[0][0] == str(expected)
     assert all(str(first) not in str(path) for path in probed)
+
+
+def test_explicit_project_root_ignores_args_after_double_dash(tmp_path: Path) -> None:
+    """Аргументы после «--» принадлежат действию расширения и не переключают --project-root."""
+    other = tmp_path / "other"
+    assert alla_skill._explicit_project_root(
+        ["extensions", "action", "sut-code", "search", "--", "--project-root", str(other)]
+    ) is None
+    assert alla_skill._explicit_project_root(
+        ["extensions", "action", "sut-code", "search", "--", f"--project-root={other}"]
+    ) is None
+    assert alla_skill._explicit_project_root(
+        ["extensions", "action", "sut-code", "search", "--project-root", str(other), "--", "q"]
+    ) == other.resolve()
+
+
+def test_child_marker_reexecs_when_project_root_switches_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Унаследованный CHILD_MARKER другого .venv не отменяет переключение на новый --project-root."""
+    first, second = tmp_path / "a", tmp_path / "b"
+    (first / ".venv").mkdir(parents=True)
+    (second / ".venv").mkdir(parents=True)
+    monkeypatch.setattr(alla_skill, "PROJECT_DIR", first)
+    monkeypatch.setattr(alla_skill, "VENV_DIR", first / ".venv")
+    monkeypatch.setattr(alla_skill, "_probe_environment", lambda python, entries: ("ok", alla_skill.MIN_VERSION))
+    monkeypatch.setattr(alla_skill, "running_in_venv", lambda: False)
+    monkeypatch.setenv(alla_skill.CHILD_MARKER, str((first / ".venv").resolve()))
+    launched: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(
+        alla_skill.subprocess, "call",
+        lambda command, **kwargs: launched.append((command, kwargs["env"])) or 0,
+    )
+
+    assert alla_skill.main(["check", "--project-root", str(second)]) == 0
+    assert len(launched) == 1
+    assert launched[0][0][0] == str(alla_skill.venv_python(second.resolve() / ".venv"))
+    assert launched[0][1][alla_skill.CHILD_MARKER] == str((second / ".venv").resolve())

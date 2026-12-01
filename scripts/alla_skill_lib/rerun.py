@@ -392,24 +392,10 @@ def git_head_matches(project_root: Path, source: str, data: bytes) -> bool:
             and stored.stdout.strip() == given.stdout.decode("ascii", "replace").strip() != "")
 
 
-def git_head_digest(project_root: Path, source: str) -> str:
-    """Хэш версии файла в ``HEAD`` git; файла нет в git или git недоступен — ``""``."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(project_root), "show", f"HEAD:./{source}"],
-            capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return hashlib.sha256(result.stdout).hexdigest() if result.returncode == 0 else ""
-
-
 def git_clean(project_root: Path, source: PurePath) -> bool:
     """Исходник в git без незакоммиченных изменений; git не ответил — ``False``.
 
-    Строже ``_git_dirty`` (там сбой — «чистый», чтобы не мешать перезапуску): факт проверенной
-    правки без ответа git не пишется (ревью Grok).
+    Факт проверенной правки без ответа git не пишется (ревью Grok).
     """
     try:
         result = subprocess.run(
@@ -420,10 +406,6 @@ def git_clean(project_root: Path, source: PurePath) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and not result.stdout.strip()
-
-
-def _git_dirty(project_root: Path, source: PurePath) -> bool:
-    return _git_status(project_root, source) == "dirty"
 
 
 def _git_status(project_root: Path, source: PurePath) -> str:
@@ -648,10 +630,13 @@ def safe_text(text: str, limit: int = MESSAGE_CHARS) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
-def build_errors(log: Path) -> list[str]:
+def build_errors(log: Path, *, offset: int = 0) -> list[str]:
     """Первые строки ``[ERROR]`` лога Maven (причина, почему сборка не прошла)."""
     try:
-        text = log.read_text(encoding="utf-8", errors="replace")
+        with open(log, "rb") as handle:
+            if offset > 0:
+                handle.seek(offset)
+            text = handle.read().decode("utf-8", errors="replace")
     except OSError:
         return []
     lines: list[str] = []
@@ -757,6 +742,13 @@ def job_state(files: JobFiles) -> JobState:
         return JobState("failed", plan, _read(files.progress), reason=reason)
     if _alive(files, int(plan.get("timeout") or 0)):
         return JobState("running", plan, _read(files.progress))
+    # Воркер мог записать result.json или failed и завершиться между проверками и _alive.
+    result = _read(files.result)
+    if result is not None and result.get("job") == plan.get("job"):
+        return JobState("done", plan, _read(files.progress), result)
+    if files.failed.is_file():
+        reason = files.failed.read_text(encoding="utf-8", errors="replace").strip()
+        return JobState("failed", plan, _read(files.progress), reason=reason)
     return JobState("failed", plan, _read(files.progress),
                     reason="фоновый процесс перезапуска прервался")
 
@@ -812,18 +804,26 @@ def _start(paths: ws.RunPaths, files: JobFiles, plan: Plan, timeout: int, extra:
         "tests": [asdict(test) for test in plan.tests],
         "groups": [asdict(group) for group in plan.groups],
     }
-    ws.write_json(files.plan, data)
-    log = open(files.worker_log, "wb")  # noqa: SIM115 — живёт дольше этого процесса
+    # Публикуем plan.json только после записи pid, чтобы параллельный job_state не увидел
+    # план без pid и не принял старт за оборвавшийся процесс.
+    staging = files.root / f".plan-{job}.json"
+    ws.write_json(staging, data)
     try:
-        process = subprocess.Popen(
-            [sys.executable, "-m", "alla_skill_lib.rerun_worker", str(files.root)],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            env=worker_env(), start_new_session=True,
-        )
+        log = open(files.worker_log, "wb")  # noqa: SIM115 — живёт дольше этого процесса
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "alla_skill_lib.rerun_worker",
+                 str(files.root), str(staging)],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                env=worker_env(), start_new_session=True,
+            )
+        finally:
+            log.close()
+        ws.write_atomic(files.pid, f"{process.pid} {int(time.time())}")
+        os.replace(staging, files.plan)
     finally:
-        log.close()
-    files.pid.write_text(f"{process.pid} {int(time.time())}", encoding="utf-8")
+        staging.unlink(missing_ok=True)
     return job
 
 
@@ -980,9 +980,13 @@ def render_running(state: JobState, waits: int, wait_command: str) -> str:
     else:
         line = f"Перезапуск начинается (Maven запускается); идёт {minutes} мин."
     if waits < MAX_WAITS:
-        return (f"{line}\nПодожди итога: выполни {wait_command} (ждёт до "
-                f"{int(WAIT_BUDGET)} с) — и так, пока ответ не сменится. Пользователю пока "
-                "ничего не пиши.")
+        return "\n".join([
+            line,
+            "Повторяй команду ниже в том же ходе, пока первая строка ответа — STATUS: running "
+            "(текст прогресса меняется, но это ещё не итог). Она ждёт итога до "
+            f"{int(WAIT_BUDGET)} с. Пользователю пока ничего не пиши и ничего не спрашивай:",
+            wait_command,
+        ])
     return (f"{line}\nПерезапуск идёт долго. Скажи пользователю, что он продолжается в фоне, "
             "а ход и итог можно спросить позже: /alla:rerun или «покажи итог перезапуска». Сам "
             "больше не жди и команду не повторяй.")
@@ -1169,11 +1173,6 @@ def _who(file_id: str, name: str) -> str:
 
 def _module(module: str) -> str:
     return f" (модуль {module})" if module else ""
-
-
-def tests_phrase(count: int) -> str:
-    """«1 тест», «2 теста», «5 тестов»."""
-    return _tests(count)
 
 
 def _tests(count: int) -> str:
