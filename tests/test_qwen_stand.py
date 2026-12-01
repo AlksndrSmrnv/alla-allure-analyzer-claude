@@ -1653,3 +1653,81 @@ def test_stand_validates_dependencies_and_ignores_old_marker(
     with pytest.raises(qwen_stand.StandError, match="не соответствует"):
         qwen_stand.ensure_venv()
     assert marker_path.read_text() == marker if marker is not None else not marker_path.exists()
+
+
+def test_model_configuration_sets_and_validates_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    monkeypatch.delenv("OPENAI_REASONING_EFFORT", raising=False)
+
+    default_settings, _ = qwen_stand.model_settings("deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1")
+    assert default_settings["model"] == {"name": "deepseek-v4.1-flash"}
+
+    explicit, _ = qwen_stand.model_settings(
+        "deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1", reasoning_effort="high",
+    )
+    assert explicit["model"] == {"name": "deepseek-v4.1-flash", "reasoningEffort": "high"}
+
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "max")
+    from_env, _ = qwen_stand.model_settings("deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1")
+    assert from_env["model"] == {"name": "deepseek-v4.1-flash", "reasoningEffort": "max"}
+
+    override, _ = qwen_stand.model_settings(
+        "deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1", reasoning_effort="low",
+    )
+    assert override["model"] == {"name": "deepseek-v4.1-flash", "reasoningEffort": "low"}
+
+    with pytest.raises(qwen_stand.StandError, match="reasoning-effort"):
+        qwen_stand.model_settings("deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1",
+                                  reasoning_effort="ultra")
+
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "invalid")
+    with pytest.raises(qwen_stand.StandError, match="reasoning-effort"):
+        qwen_stand.model_settings("deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1")
+
+
+def test_runtime_reads_allows_external_venv_and_uv_python_without_repo_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_node = tmp_path / "node-pkg" / "bin" / "node"
+    fake_node.parent.mkdir(parents=True)
+    fake_node.write_text("#!/bin/sh\n")
+    fake_qwen_dir = tmp_path / "qwen-pkg"
+    fake_qwen_dir.mkdir()
+
+    # uv-managed CPython outside PATH, reached through an alias symlink and pyvenv.cfg home.
+    uv_root = tmp_path / "uv" / "python"
+    real_cpython = uv_root / "cpython-3.11.18-macos-aarch64-none"
+    real_py = real_cpython / "bin" / "python3.11"
+    real_py.parent.mkdir(parents=True)
+    real_py.write_text("#!/bin/sh\n")
+    alias_cpython = uv_root / "cpython-3.11-macos-aarch64-none"
+    alias_cpython.symlink_to(real_cpython, target_is_directory=True)
+
+    # External repo with .venv (like ALLA_STAND_VENV="$PWD/.venv"); repo parent must NOT be allowed.
+    repo = tmp_path / "alla-repo"
+    external_venv = repo / ".venv"
+    (external_venv / "bin").mkdir(parents=True)
+    (external_venv / "bin" / "python").symlink_to(alias_cpython / "bin" / "python3.11")
+    (external_venv / "pyvenv.cfg").write_text(f"home = {alias_cpython / 'bin'}\n", encoding="utf-8")
+
+    project = tmp_path / "stand-project"
+    project.mkdir()
+    (project / ".venv").symlink_to(external_venv, target_is_directory=True)
+
+    monkeypatch.setattr(qwen_stand.shutil, "which", lambda name: str(fake_node) if name == "node" else None)
+    monkeypatch.setattr(qwen_stand, "qwen_package_dir", lambda: fake_qwen_dir)
+    monkeypatch.setattr(qwen_stand, "_linked_runtime_reads", lambda binary: (set(), set()))
+    monkeypatch.setattr(qwen_stand, "CACHE_DIR", tmp_path / "empty-cache")
+    monkeypatch.setattr(qwen_stand.subprocess, "run",
+                        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, "", ""))
+
+    dirs, files = qwen_stand.runtime_reads(project / ".venv")
+
+    assert external_venv.resolve() in dirs
+    assert repo.resolve() not in dirs
+    assert real_cpython.resolve() in dirs
+    assert uv_root.resolve() not in dirs
+    assert alias_cpython in files
+    assert (external_venv.resolve() / "bin" / "python") in files

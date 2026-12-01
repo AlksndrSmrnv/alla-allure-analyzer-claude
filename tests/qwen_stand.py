@@ -794,13 +794,20 @@ def build_sut_repo(source: Path, bare: Path) -> None:
 
 MODEL_RESERVED_ENV = frozenset({"HOME", "QWEN_HOME", "PATH", "TMPDIR", "TMP", "TEMP",
     "SEATBELT_PROFILE", "LANG", "TERM", "PYTHONDONTWRITEBYTECODE", "OPENAI_BASE_URL", "OPENAI_MODEL"})
+REASONING_EFFORT_VALUES = ("none", "low", "medium", "high", "xhigh", "max")
 
 
 def model_settings(model: str | None, base_url: str | None = None,
-                   api_key_env: str = "OPENAI_API_KEY") -> tuple[dict[str, Any], dict[str, str]]:
+                   api_key_env: str = "OPENAI_API_KEY",
+                   reasoning_effort: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """Use explicit arguments/exported credentials; no personal settings discovery."""
     name = model or os.environ.get("OPENAI_MODEL")
     endpoint = base_url or os.environ.get("OPENAI_BASE_URL")
+    raw_effort = reasoning_effort if reasoning_effort is not None else os.environ.get("OPENAI_REASONING_EFFORT")
+    effort = raw_effort.strip() if raw_effort is not None else ""
+    if effort and effort not in REASONING_EFFORT_VALUES:
+        raise StandError("Недопустимый --reasoning-effort / OPENAI_REASONING_EFFORT: "
+                         f"{effort!r}; допустимы: {', '.join(REASONING_EFFORT_VALUES)}")
     if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)
             or api_key_env.startswith(SERVICE_PREFIXES)
             or api_key_env in INJECTION_KEYS | MODEL_RESERVED_ENV):
@@ -818,9 +825,12 @@ def model_settings(model: str | None, base_url: str | None = None,
     if not valid:
         raise StandError("Адрес модели: HTTPS или HTTP loopback, без userinfo")
     provider_entry: dict[str, Any] = {"id": name, "baseUrl": endpoint, "envKey": api_key_env}
+    model_cfg: dict[str, Any] = {"name": name}
+    if effort:
+        model_cfg["reasoningEffort"] = effort
     settings: dict[str, Any] = {
         "modelProviders": {"openai": [provider_entry]},
-        "security": {"auth": {"selectedType": "openai"}}, "model": {"name": name},
+        "security": {"auth": {"selectedType": "openai"}}, "model": model_cfg,
         "telemetry": {"enabled": False}, "ui": {"autoModeAcknowledged": True},
         "general": {"enableAutoUpdate": False},
         "memory": {"enableManagedAutoMemory": False, "enableManagedAutoDream": False,
@@ -955,7 +965,44 @@ def _linked_runtime_reads(binary: Path) -> tuple[set[Path], set[Path]]:
     return dirs, files
 
 
-def runtime_reads() -> tuple[list[Path], list[Path]]:
+def _add_python_reads(python_bin: Path, dirs: set[Path], files: set[Path]) -> None:
+    """Добавить к разрешённому чтению интерпретатор Python, его каталог установки и зависимости."""
+    files.add(python_bin)
+    py_real = Path(os.path.realpath(python_bin))
+    prefix = py_real.parent.parent if py_real.parent.name == "bin" else py_real.parent
+    if prefix != Path("/"):
+        dirs.add(prefix)
+    py_dirs, py_files = _linked_runtime_reads(py_real)
+    dirs.update(py_dirs)
+    files.update(py_files)
+
+
+def _add_venv_reads(venv: Path, dirs: set[Path], files: set[Path]) -> None:
+    """Разрешить чтение самого venv (не его родительского каталога) и базового Python."""
+    venv_real = Path(os.path.realpath(venv))
+    if not venv_real.is_dir() or venv_real == Path("/"):
+        return
+    dirs.add(venv_real)
+    py_bin = venv_real / "bin" / "python"
+    if py_bin.exists():
+        _add_python_reads(py_bin, dirs, files)
+    cfg = venv_real / "pyvenv.cfg"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip().lower() == "home" and value.strip():
+                home_path = Path(value.strip())
+                if home_path.exists():
+                    if home_path.parent.is_symlink():
+                        files.add(home_path.parent)
+                    home_real = Path(os.path.realpath(home_path))
+                    home_root = home_real.parent if home_real.name == "bin" else home_real
+                    if home_root != Path("/"):
+                        dirs.add(home_root)
+                break
+
+
+def runtime_reads(venv: Path | None = None) -> tuple[list[Path], list[Path]]:
     """Каталоги и файлы вне проекта, без которых не запустятся node, qwen и Python скилла."""
     dirs: set[Path] = {Path(d) for d in SYSTEM_READ_DIRS}
     files: set[Path] = set()
@@ -972,13 +1019,10 @@ def runtime_reads() -> tuple[list[Path], list[Path]]:
     for name in PYTHON_CANDIDATES:
         found = shutil.which(name)
         if found:
-            files.add(Path(found))
-            py_real = Path(os.path.realpath(found))
-            dirs.add(py_real.parent.parent)
-            py_dirs, py_files = _linked_runtime_reads(py_real)
-            dirs.update(py_dirs)
-            files.update(py_files)
-    dirs.update(Path(os.path.realpath(venv)) for venv in CACHE_DIR.glob("venv-*"))
+            _add_python_reads(Path(found), dirs, files)
+    dirs.update(Path(os.path.realpath(cached)) for cached in CACHE_DIR.glob("venv-*"))
+    if venv is not None:
+        _add_venv_reads(venv, dirs, files)
     # /usr/bin/python3 и git — заглушки xcrun: они грузят libxcrun из активного каталога
     # разработчика (/Library/Developer/CommandLineTools или Xcode.app/Contents/Developer),
     # а у Xcode ещё и фреймворки из соседних Xcode.app/Contents/*Frameworks.
@@ -989,7 +1033,7 @@ def runtime_reads() -> tuple[list[Path], list[Path]]:
     return sorted(dirs), sorted(files)
 
 
-def write_stand_profile(project: Path) -> Path:
+def write_stand_profile(project: Path, venv: Path | None = None) -> Path:
     """Профиль = штатный restrictive-open установленного Qwen, где «читать всё» заменено
     списком: системные каталоги, установка node/qwen/Python, окружение скилла и параметры
     Qwen (проект, HOME стенда, tmp, cache). Пишется заново перед каждым ходом: агент может
@@ -997,7 +1041,7 @@ def write_stand_profile(project: Path) -> Path:
     base = (qwen_package_dir() / QWEN_BASE_PROFILE).read_text(encoding="utf-8")
     if base.count("(allow file-read*)") != 1:
         raise StandError(f"в {QWEN_BASE_PROFILE} нет одной строки (allow file-read*)")
-    dirs, files = runtime_reads()
+    dirs, files = runtime_reads(venv)
     rules = [f'    (subpath "{d}")' for d in dirs] + [f'    (literal "{f}")' for f in files]
     rules += [f'    (subpath (param "{name}"))' for name in
               ("TARGET_DIR", "TMP_DIR", "CACHE_DIR", "HOME_DIR", "QWEN_DIR", "RUNTIME_DIR")]
@@ -1101,9 +1145,10 @@ def run_turn(project: Path, home: Path, secret_env: dict[str, str], prompt: str,
     }
     (home / "tmp").mkdir(exist_ok=True)
     if sandbox:
-        profile = write_stand_profile(project)
         venv = project / ".venv"
-        check_sandbox(profile, project, home, venv if venv.exists() else None)
+        active_venv = venv if venv.exists() else None
+        profile = write_stand_profile(project, active_venv)
+        check_sandbox(profile, project, home, active_venv)
     with trace.open("w", encoding="utf-8") as out, stderr.open("w", encoding="utf-8") as err:
         process = subprocess.run(cmd, cwd=project, env=env, stdout=out, stderr=err,
                                  check=False, timeout=wall_seconds(max_wall) + 120)
@@ -2490,7 +2535,8 @@ def run_case(case_id: str, output: Path, *, model: str | None, max_wall: str,
              sandbox: bool, attempt: int, api_log: bool = False,
              window: int = PILOT_CONTEXT_WINDOW,
              compact: float = PILOT_COMPACT_THRESHOLD, base_url: str | None = None,
-             api_key_env: str = "OPENAI_API_KEY") -> dict[str, Any]:
+             api_key_env: str = "OPENAI_API_KEY",
+             reasoning_effort: str | None = None) -> dict[str, Any]:
     scenario = SCENARIOS[case_id]
     case_dir = output / (case_id if attempt == 1 else f"{case_id}-{attempt}")
     case_dir.mkdir(parents=True)
@@ -2498,7 +2544,7 @@ def run_case(case_id: str, output: Path, *, model: str | None, max_wall: str,
     # TestOps самого стенда (P04). Рабочие папки остаются в кэше для разбора полётов.
     (CACHE_DIR / "work").mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"{case_id}-", dir=CACHE_DIR / "work")).resolve()
-    settings, secret_env = model_settings(model, base_url, api_key_env)
+    settings, secret_env = model_settings(model, base_url, api_key_env, reasoning_effort)
     settings = with_window(settings, window, compact)
     venv = ensure_venv() if scenario.setup_ready else None
     log = case_dir / "testops-requests.jsonl"
@@ -2696,6 +2742,8 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--model", help="id модели; иначе OPENAI_MODEL")
     runner.add_argument("--base-url", help="URL API модели; иначе OPENAI_BASE_URL")
     runner.add_argument("--api-key-env", default="OPENAI_API_KEY", help="имя экспортированной переменной ключа")
+    runner.add_argument("--reasoning-effort", choices=REASONING_EFFORT_VALUES,
+                        help="уровень рассуждения модели; иначе OPENAI_REASONING_EFFORT")
     runner.add_argument("--repeat", type=int, default=1)
     runner.add_argument("--max-wall-time", default="20m")
     runner.add_argument("--no-sandbox", action="store_true")
@@ -2721,7 +2769,7 @@ def main(argv: list[str] | None = None) -> int:
     unavailable = "qwen не найден в PATH" if shutil.which("qwen") is None else ""
     if not unavailable:
         try:
-            model_settings(args.model, args.base_url, args.api_key_env)
+            model_settings(args.model, args.base_url, args.api_key_env, args.reasoning_effort)
         except ModelUnavailable as exc:
             unavailable = str(exc)
         except StandError as exc:
@@ -2750,7 +2798,8 @@ def main(argv: list[str] | None = None) -> int:
                             sandbox=not args.no_sandbox, attempt=attempt,
                             api_log=args.api_log, window=args.context_window,
                             compact=args.compact_threshold, base_url=args.base_url,
-                            api_key_env=args.api_key_env)
+                            api_key_env=args.api_key_env,
+                            reasoning_effort=args.reasoning_effort)
             report["cases"].append(case)
             report["model"] = case["model"]
             report["qwen_version"] = case["qwen_version"]
