@@ -30,22 +30,25 @@
 
        python3.11 -m venv .venv
        .venv/bin/python -m pip install --require-hashes -r ~/.qwen/extensions/allure-alla-extension/requirements.txt
-3. **Укажите адрес TestOps.** Скопируйте `~/.qwen/extensions/allure-alla-extension/.env.example`
-   в `<project>/.qwen/alla.env`. Для общих настроек используйте `~/.qwen/alla.env`
-   или `$QWEN_HOME/alla.env`, если задан `QWEN_HOME`. На Linux и macOS задайте файлу
-   права `600`. Заполните `ALLURE_ENDPOINT` и остальные несекретные настройки.
+3. **Укажите адрес TestOps.** Адрес берётся только из файлов — переменные окружения для
+   `ALLURE_ENDPOINT` и `ALLURE_MCP_URL` игнорируются. Вы можете задать `[testops].endpoint`
+   в `alla-extensions/config.toml` проекта либо скопировать
+   `~/.qwen/extensions/allure-alla-extension/.env.example` в `<project>/.qwen/alla.env`
+   (для общих настроек — `~/.qwen/alla.env` или `$QWEN_HOME/alla.env`, на Linux и macOS права
+   `600`) и заполнить `ALLURE_ENDPOINT`. Приоритет: `<project>/.qwen/alla.env` >
+   `alla-extensions/config.toml` (`[testops]`) > `<QWEN_HOME>/alla.env`.
    Файл `.env` в папке расширения перезаписывается при обновлении, поэтому настройки
    там не храните.
 
-   В `alla-extensions/config.toml` разрешите origin TestOps.
+   В `alla-extensions/config.toml` разрешите origin TestOps (и при желании задайте адрес там же):
 
        [testops]
+       endpoint = "https://testops.example.com"
        allowed_origins = ["https://testops.example.com"]
 
    Укажите точную схему, хост и порт. Стандартные порты нормализуются. Если у MCP
    отдельный origin, добавьте и его. При пустом или отсутствующем списке доступ закрыт.
-   Переменные окружения могут изменить адрес, но не расширяют список. Переадресация
-   не выполняется.
+   Переадресация не выполняется.
 4. **Сохраните личный API-токен в системном хранилище ОС.** Выполните команду из корня
    проекта и введите токен в скрытом запросе. Токен в `.env`, `alla.env` и чат не пишите.
 
@@ -103,8 +106,7 @@
 корпоративные сборки работают одинаково):
 
 - **Linux:** встроенные системные бэкенды (`SecretService`, `libsecret`, `kwallet` / GNOME Keyring / KWallet);
-  проверить активный бэкенд можно командой `.venv/bin/python -m keyring diagnose`.
-  Если системного хранилища нет (headless-сессия без Secret Service / KWallet), передавайте токен в окружении CI;
+  проверить активный бэкенд можно командой `.venv/bin/python -m keyring diagnose`;
 - **macOS:** macOS Keychain;
 - **Windows:** Windows Credential Manager.
 
@@ -118,19 +120,17 @@
 - `python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py token set` — интерактивный скрытый
   ввод (`getpass`) для текущего проекта (`--scope workspace`, по умолчанию); для общего токена
   во всех проектах добавьте `--scope user`, для передачи по конвейеру из менеджера секретов —
-  `--stdin`. Приоритет: переменная окружения `ALLURE_TOKEN` (CI) > `workspace` > `user`.
+  `--stdin`. Приоритет областей: `workspace` > `user`.
 - `python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py token status` — проверка источника
   токена и бэкенда `keyring` без вывода секрета.
 - `python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py token delete [--scope workspace|user]` —
   удаление сохранённого токена.
 
-После сохранения проверьте доступ командой `check`. В CI передайте `ALLURE_TOKEN` через
-окружение процесса средствами хранилища секретов CI; непустая переменная окружения важнее `keyring`.
+После сохранения проверьте доступ командой `check`.
 
-Непустой `ALLURE_TOKEN` в `.env`, `.qwen/.env`, `.qwen/alla.env` и `~/.qwen/alla.env` отклоняется
-даже при заданном токене окружения. Qwen-метаданные происхождения окружения также проверяются:
-токен, загруженный Qwen из `.env` или `settings.json.env`, не принимается за экспорт CI. При
-переходе со старой версии сохраните токен через `alla_skill.py token set`, удалите открытую
+Переменная окружения `ALLURE_TOKEN` игнорируется и не используется как источник токена.
+Непустой `ALLURE_TOKEN` в `.env`, `.qwen/.env`, `.qwen/alla.env` и `~/.qwen/alla.env` отклоняется.
+При переходе со старой версии сохраните токен через `alla_skill.py token set`, удалите открытую
 копию из `.env` и проверьте `check`. Скрипт не переносит и не удаляет секрет автоматически.
 Агент не читает хранилище ключей, не просит токен в чате и не запускает `token set` / `token delete`.
 
@@ -504,13 +504,19 @@ python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py extension
 - Пушит с правами git инженера (ключ SSH или сохранённый пароль): пароль
   скрипт не спрашивает. Нет remote, файл менялся после `apply`, нет имени
   автора в git — отказ с объяснением, ничего не меняется.
+- Выгрузка разрешена только на адреса remote, явно указанные в
+  `[git-publish].allowed_remotes` проектного `alla-extensions/config.toml` (пустой список
+  запрещает `git push`); сверяются все fetch и push URL выбранного remote. Git запускается с
+  запретом внешних протоколов и HTTP-перенаправлений (`protocol.allow=never`,
+  `protocol.ext.allow=never`, `http.followRedirects=false`, `GIT_ALLOW_PROTOCOL=https:http:ssh`).
 - `revert` правку на сервере не трогает — скилл напомнит о ветке.
 
 ```toml
 enabled = ["git-publish"]
 
 [git-publish]
-remote = "origin"        # куда пушить
+remote = "origin"        # имя remote в git, куда пушить
+allowed_remotes = ["https://git.company.ru/team/autotests.git"]  # разрешённые URL remote (обязательно)
 branch_prefix = "alla/"  # начало имени ветки
 base = "HEAD"            # от какого коммита ветка, например "origin/develop"
 confirm = true           # false — выгружать без вопроса
@@ -636,17 +642,20 @@ default_branch = ""   # основная ветка; пусто — ветка H
 
 ## Настройки
 
-Несекретные `ALLURE_*` берутся из проектного `.qwen/alla.env`, общего `~/.qwen/alla.env`
-(или `$QWEN_HOME/alla.env`) и окружения (окружение важнее проектного файла, проектный важнее
-общего пользовательского; `.env` внутри папки расширения не читается).
-Токен берётся из системного хранилища ключей ОС (`keyring`) или переменной окружения `ALLURE_TOKEN` (она важнее);
-непустой токен в `.env`/`.qwen/alla.env` запрещён. См. «Хранение токена» выше.
+Адрес TestOps (`ALLURE_ENDPOINT`, `ALLURE_MCP_URL`) читается только из файлов:
+проектного `.qwen/alla.env` > `[testops]` в `alla-extensions/config.toml` > общего
+`~/.qwen/alla.env` (`$QWEN_HOME/alla.env`); переменные окружения для адреса игнорируются.
+Остальные несекретные `ALLURE_*` берутся из `.qwen/alla.env`, общего `~/.qwen/alla.env`
+и окружения (окружение важнее проектного файла, проектный важнее общего; `.env` внутри папки
+расширения не читается).
+Токен берётся **только** из системного хранилища ключей ОС (`keyring`): переменная окружения
+`ALLURE_TOKEN` игнорируется, непустой токен в `.env`/`.qwen/alla.env` запрещён. См. «Хранение токена» выше.
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `ALLURE_ENDPOINT` | — | URL Allure TestOps (обязательно) |
-| `ALLURE_TOKEN` | системное хранилище ОС (`keyring`) | Личный API-токен; переменная окружения для CI, в `.env` запрещён |
-| `ALLURE_MCP_URL` | `<ALLURE_ENDPOINT>/api/mcp` | Адрес MCP-сервера TestOps, если он не встроенный по умолчанию |
+| `ALLURE_ENDPOINT` | — | URL Allure TestOps (обязательно; в `alla.env` или `[testops].endpoint` в `config.toml`) |
+| `ALLURE_TOKEN` | системное хранилище ОС (`keyring`) | Личный API-токен; только системное хранилище ОС (в `.env` запрещён, из окружения не читается) |
+| `ALLURE_MCP_URL` | `<ALLURE_ENDPOINT>/api/mcp` | Адрес MCP-сервера TestOps, если он не встроенный по умолчанию (в `alla.env` или `[testops].mcp_url` в `config.toml`) |
 | `ALLURE_PROJECT_ID` | — | Проект TestOps: `5`, список номеров для автоопределения `5,7,12` или по модулям `orders=5,payments/api=7` (см. «Проект TestOps»). Если не задан, Алла спросит проект в чате |
 | `ALLURE_REQUEST_TIMEOUT` | `30` | Таймаут HTTP-запроса, сек |
 | `ALLURE_HTTP_RETRIES` | `3` | Сколько раз повторить запрос к TestOps, если он ответил 429, 502, 503, 504 или не ответил вовсе (пауза 1, 2, 4 с или по `Retry-After`); `0` — без повторов |

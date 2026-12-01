@@ -103,7 +103,7 @@ def fetch_error_hint(exc: BaseException, settings: Settings, env_file: Path) -> 
         )
     if api is not None and api.status_code in (401, 403):
         return (
-            "Проверь ALLURE_TOKEN в системном хранилище ОС (или в окружении CI): токен "
+            "Проверь ALLURE_TOKEN в системном хранилище ОС: токен "
             "неверный, просрочен или у него нет доступа к проекту. "
             f"Обновить: {ws.skill_command('token', 'set')} (или с --scope user)."
         )

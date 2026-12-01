@@ -5,6 +5,11 @@
 правка из отметки ``apply`` — чужие незакоммиченные изменения того же файла и других
 файлов в коммит не уходят. Ветка создаётся локально без checkout и пушится на remote.
 
+Выгрузка разрешена только на адреса remote, явно перечисленные в
+``[git-publish].allowed_remotes`` проектного ``alla-extensions/config.toml`` (пустой список
+запрещает выгрузку). Все команды git запускаются с запретом внешних протоколов
+(``protocol.allow=never``, ``protocol.ext.allow=never``, ``GIT_ALLOW_PROTOCOL``).
+
 Запускает скилл (``alla_skill.py extensions action git-publish publish --context …``):
 контекст события ``after_apply`` — в ``ALLA_CONTEXT``. Сообщение коммита — файл
 ``<stem>.message.txt`` рядом с контекстом (его пишет субагент); результат —
@@ -15,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -23,16 +29,44 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 GIT_TIMEOUT = 30
 NETWORK_TIMEOUT = 90
 MAX_BRANCH_SUFFIX = 20
 MESSAGE_LIMIT = 5000
 URL_RE = re.compile(r"https?://\S+")
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_LOCAL_GIT_OPTIONS = (
+    "-c", "protocol.allow=never",
+    "-c", "protocol.ext.allow=never",
+    "-c", "protocol.file.allow=never",
+    "-c", "http.followRedirects=false",
+    "-c", "submodule.recurse=false",
+)
 
 
 class PublishError(Exception):
     """Выгрузка невозможна; текст — для пользователя."""
+
+
+def remote_git_options(allow_local: bool, remote_urls: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Опции git для сетевых команд: только https/http/ssh (и file при allow_local), без редиректов и субмодулей."""
+    options: list[str] = [
+        "-c", "protocol.allow=never",
+        "-c", "protocol.ext.allow=never",
+        "-c", "protocol.https.allow=always",
+        "-c", "protocol.http.allow=always",
+        "-c", "protocol.ssh.allow=always",
+        "-c", f"protocol.file.allow={'always' if allow_local else 'never'}",
+        "-c", "http.followRedirects=false",
+        "-c", "push.recurseSubmodules=no",
+        "-c", "submodule.recurse=false",
+    ]
+    for url in remote_urls:
+        if url.lower().startswith(("http://", "https://")):
+            options.extend(("-c", f"http.{url}.followRedirects=false"))
+    return tuple(options)
 
 
 def git(
@@ -42,13 +76,30 @@ def git(
     data: bytes | None = None,
     timeout: int = GIT_TIMEOUT,
     check: bool = True,
+    allow_remote: bool = False,
+    allow_local: bool = False,
+    remote_urls: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[bytes]:
+    options = remote_git_options(allow_local, remote_urls) if allow_remote else _LOCAL_GIT_OPTIONS
+    allow_protocol = (
+        ("https:http:ssh:file" if allow_local else "https:http:ssh")
+        if allow_remote
+        else ""
+    )
+    run_env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+        "GIT_ALLOW_PROTOCOL": allow_protocol,
+        **(env or {}),
+    }
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo), *args],
+            ["git", *options, "-C", str(repo), *args],
             input=data,
+            stdin=subprocess.DEVNULL if data is None else None,
             capture_output=True,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
+            env=run_env,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
@@ -73,6 +124,191 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _canonical_host(raw_host: str) -> str:
+    host = raw_host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or host.endswith(".") or "%" in host:
+        raise ValueError
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        ascii_host = host.encode("idna").decode("ascii").lower()
+        if re.fullmatch(r"[0-9.]+", ascii_host) or any(
+            not _HOST_LABEL_RE.fullmatch(label) for label in ascii_host.split(".")
+        ):
+            raise ValueError from None
+        return ascii_host
+    compressed = address.compressed
+    return f"[{compressed}]" if address.version == 6 else compressed
+
+
+def _canonical_repo_path(raw_path: str) -> str:
+    """Точный путь репозитория без ``//``, ``..``, percent-encoding и удаления ``.git``."""
+    if not raw_path or "?" in raw_path or "#" in raw_path or "%" in raw_path:
+        raise ValueError
+    path = raw_path if raw_path.startswith("/") else "/" + raw_path
+    if "//" in path:
+        raise ValueError
+    stripped = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    segments = stripped[1:].split("/")
+    if not segments or any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError
+    return "/" + "/".join(segments)
+
+
+def canonical_remote_url(raw: str, *, allow_local: bool, repo: Path) -> str:
+    """Нормализованный адрес remote git; внешние протоколы и пароли в URL запрещены."""
+    if not isinstance(raw, str):
+        raise PublishError("адрес remote должен быть строкой")
+    url = raw.strip()
+    if not url or any(ord(ch) <= 32 for ch in url) or url.startswith("-") or "\\" in url:
+        raise PublishError(f"недопустимый адрес remote «{raw}»")
+
+    if "://" in url:
+        scheme_prefix = url.split("://", 1)[0]
+        if "::" in scheme_prefix:
+            raise PublishError(f"недопустимый адрес remote «{raw}»")
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            raise PublishError(f"недопустимый адрес remote «{raw}»") from None
+        scheme = parts.scheme.lower()
+        if scheme == "file":
+            if not allow_local:
+                raise PublishError(
+                    f"локальный адрес remote «{raw}» запрещён "
+                    "(поддерживаются https://, http://, ssh:// и git@host:path)"
+                )
+            if parts.netloc not in ("", "localhost") or parts.query or parts.fragment or not parts.path:
+                raise PublishError(f"недопустимый локальный адрес remote «{raw}»")
+            resolved = Path(unquote(parts.path)).resolve()
+            return f"file://{resolved.as_posix()}"
+        if scheme not in ("https", "http", "ssh"):
+            raise PublishError(
+                f"протокол «{scheme}» в адресе remote «{raw}» запрещён "
+                "(поддерживаются только https, http и ssh)"
+            )
+        try:
+            if not parts.netloc or parts.password is not None or parts.query or parts.fragment:
+                raise ValueError
+            if scheme in ("https", "http") and parts.username is not None:
+                raise ValueError
+            if parts.netloc.endswith(":"):
+                raise ValueError
+            host = _canonical_host(parts.hostname or "")
+            port = parts.port
+            if port is None:
+                port = {"https": 443, "http": 80, "ssh": 22}[scheme]
+            if not 1 <= port <= 65535:
+                raise ValueError
+            path = _canonical_repo_path(parts.path)
+            user_part = f"{parts.username}@" if parts.username else ""
+            return f"{scheme}://{user_part}{host}:{port}{path}"
+        except (ValueError, UnicodeError):
+            raise PublishError(f"недопустимый адрес remote «{raw}»") from None
+
+    if "::" in url:
+        raise PublishError(f"недопустимый адрес remote «{raw}»")
+
+    is_windows_drive = len(url) >= 2 and url[0].isalpha() and url[1] == ":"
+    if not url.startswith(("/", ".")) and not is_windows_drive and ":" in url:
+        user = ""
+        rest = url
+        if "@" in url:
+            user, _, rest = url.partition("@")
+            if not user or ":" in user or "/" in user or "@" in rest:
+                raise PublishError(f"в адресе remote «{raw}» нельзя указывать пароль")
+        host_raw, sep, path_raw = rest.partition(":")
+        if not sep or "/" in host_raw or ":" in path_raw:
+            raise PublishError(f"недопустимый адрес remote «{raw}»")
+        try:
+            host = _canonical_host(host_raw)
+            is_abs_scp = path_raw.startswith("/")
+            path = _canonical_repo_path(path_raw)
+        except (ValueError, UnicodeError):
+            raise PublishError(f"недопустимый адрес remote «{raw}»") from None
+        user_part = f"{user}@" if user else ""
+        # SCP и ssh:// держим раздельно (относительный SCP: scp-rel://, абсолютный SCP: scp-abs://),
+        # чтобы формы с разным разбором пути в git никогда не смешивались.
+        scheme = "scp-abs" if is_abs_scp else "scp-rel"
+        return f"{scheme}://{user_part}{host}:22{path}"
+
+    if not allow_local:
+        raise PublishError(
+            f"локальный адрес remote «{raw}» запрещён "
+            "(поддерживаются https://, http://, ssh:// и git@host:path)"
+        )
+    candidate = Path(url)
+    resolved = candidate.resolve() if candidate.is_absolute() else (repo / candidate).resolve()
+    return f"file://{resolved.as_posix()}"
+
+
+def check_remote_name(remote: str) -> str:
+    """Имя remote из настроек: не URL, не флаг и без управляющих символов."""
+    cleaned = remote.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ord(ch) <= 32 for ch in cleaned)
+        or "://" in cleaned
+        or "::" in cleaned
+        or "\\" in cleaned
+    ):
+        raise PublishError(f"недопустимое имя remote «{remote}»")
+    return cleaned
+
+
+def verify_allowed_remote(top: Path, remote: str, settings: dict[str, Any]) -> tuple[bool, tuple[str, ...]]:
+    """Проверить имя remote и то, что все его fetch/push URL входят в allowed_remotes."""
+    allow_local = bool(settings.get("allow_local", False))
+    raw_allowed = settings.get("allowed_remotes")
+    if not isinstance(raw_allowed, list) or not raw_allowed:
+        raise PublishError(
+            "выгрузка запрещена: укажи разрешённые адреса remote в "
+            'alla-extensions/config.toml: [git-publish] allowed_remotes = ["https://..."]'
+        )
+    allowed = {
+        canonical_remote_url(str(entry), allow_local=allow_local, repo=top)
+        for entry in raw_allowed
+    }
+    remote_name = check_remote_name(remote)
+    fetch_res = git(top, "remote", "get-url", "--all", "--", remote_name, check=False)
+    if fetch_res.returncode != 0:
+        raise PublishError(
+            f"в репозитории нет remote «{remote_name}». Укажи нужный в "
+            'alla-extensions/config.toml: [git-publish] remote = "…"'
+        )
+    push_res = git(top, "remote", "get-url", "--push", "--all", "--", remote_name, check=False)
+    if push_res.returncode != 0:
+        raise PublishError(f"не удалось определить push URL для remote «{remote_name}»")
+    fetch_urls = [line.strip() for line in out(fetch_res).splitlines() if line.strip()]
+    push_urls = [line.strip() for line in out(push_res).splitlines() if line.strip()]
+    if not fetch_urls or not push_urls:
+        raise PublishError(f"у remote «{remote_name}» не задан URL")
+    all_urls = tuple(dict.fromkeys((*fetch_urls, *push_urls)))
+    for url in all_urls:
+        canonical = canonical_remote_url(url, allow_local=allow_local, repo=top)
+        if canonical not in allowed:
+            raise PublishError(
+                f"remote «{remote_name}» ({url}) не входит в разрешённые "
+                "[git-publish].allowed_remotes в alla-extensions/config.toml"
+            )
+    # Гарантируем, что http.<url>.followRedirects в .git/config не обходит запрет редиректов.
+    for url in all_urls:
+        if url.lower().startswith(("http://", "https://")):
+            effective = out(git(
+                top, "config", "--get-urlmatch", "http.followRedirects", url,
+                check=False, allow_remote=True, allow_local=allow_local, remote_urls=all_urls,
+            )).lower()
+            if effective != "false":
+                raise PublishError(
+                    f"в настройках git включены HTTP-перенаправления для {url} — "
+                    "удалите http.*.followRedirects"
+                )
+    return allow_local, all_urls
+
+
 def publish(context: dict[str, Any], context_file: Path) -> list[str]:
     problem = context.get("problem") or {}
     record = problem.get("record")
@@ -80,7 +316,7 @@ def publish(context: dict[str, Any], context_file: Path) -> list[str]:
         raise PublishError("правка не применялась командой apply — выгружать нечего")
     settings = context["settings"]
     project = Path(context["project_root"])
-    remote = str(settings["remote"])
+    remote = check_remote_name(str(settings["remote"]))
     stem = context_file.stem
     result_file = context_file.with_name(f"{stem}.result.json")
     message_file = context_file.with_name(f"{stem}.message.txt")
@@ -96,11 +332,7 @@ def publish(context: dict[str, Any], context_file: Path) -> list[str]:
             f"{record['file']} менялся после apply — в ветку ушли бы чужие правки. "
             "Выгрузи правку вручную."
         )
-    if git(top, "remote", "get-url", remote, check=False).returncode != 0:
-        raise PublishError(
-            f"в репозитории нет remote «{remote}». Укажи нужный в "
-            "alla-extensions/config.toml: [git-publish] remote = \"…\""
-        )
+    allow_local, remote_urls = verify_allowed_remote(top, remote, settings)
 
     previous = _load(result_file)
     if previous.get("sha_after") == record["sha_after"] and previous.get("branch"):
@@ -119,13 +351,20 @@ def publish(context: dict[str, Any], context_file: Path) -> list[str]:
         if built is None:
             return [f"Правка уже есть в {settings['base']} — выгружать нечего."]
         commit = built
-        branch = free_branch(top, remote, _branch_name(settings, context, problem))
+        branch = free_branch(
+            top, remote, _branch_name(settings, context, problem),
+            allow_local=allow_local, remote_urls=remote_urls,
+        )
         git(top, "branch", branch, commit)
         _save(result_file, {"branch": branch, "commit": commit, "remote": remote,
                             "sha_after": record["sha_after"], "pushed": False, "url": None})
 
-    push = git(top, "push", "-u", remote, f"refs/heads/{branch}:refs/heads/{branch}",
-               timeout=NETWORK_TIMEOUT, check=False)
+    push = git(
+        top, "push", "--recurse-submodules=no", "-u", "--", remote,
+        f"refs/heads/{branch}:refs/heads/{branch}",
+        timeout=NETWORK_TIMEOUT, check=False, allow_remote=True,
+        allow_local=allow_local, remote_urls=remote_urls,
+    )
     if push.returncode != 0:
         raise PublishError(
             f"push в {remote} не прошёл ({_tail(push.stderr)}). Коммит {commit[:8]} лежит в "
@@ -196,7 +435,14 @@ def build_commit(
     return out(committed)
 
 
-def free_branch(top: Path, remote: str, wanted: str) -> str:
+def free_branch(
+    top: Path,
+    remote: str,
+    wanted: str,
+    *,
+    allow_local: bool = False,
+    remote_urls: tuple[str, ...] = (),
+) -> str:
     """Имя ветки, которой нет ни локально, ни на remote: ``wanted``, ``wanted-2``…"""
     for number in range(1, MAX_BRANCH_SUFFIX + 1):
         name = wanted if number == 1 else f"{wanted}-{number}"
@@ -205,8 +451,11 @@ def free_branch(top: Path, remote: str, wanted: str) -> str:
         local = git(top, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False)
         if local.returncode == 0:
             continue
-        remote_heads = git(top, "ls-remote", "--heads", remote, f"refs/heads/{name}",
-                           timeout=NETWORK_TIMEOUT, check=False)
+        remote_heads = git(
+            top, "ls-remote", "--heads", "--", remote, f"refs/heads/{name}",
+            timeout=NETWORK_TIMEOUT, check=False, allow_remote=True,
+            allow_local=allow_local, remote_urls=remote_urls,
+        )
         if remote_heads.returncode != 0:
             raise PublishError(f"нет связи с {remote}: {_tail(remote_heads.stderr)}")
         if not out(remote_heads):

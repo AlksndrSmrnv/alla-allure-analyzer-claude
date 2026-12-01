@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -29,6 +30,8 @@ from skill_fixtures import (  # noqa: F401
 from test_skill_flow import _run
 from test_skill_review import _fake_qwen, _finished_run, _journal
 
+from alla_core import credentials
+from alla_core.exceptions import ConfigurationError
 from alla_skill_lib import cli, jobs
 from alla_skill_lib import review_model
 from alla_skill_lib import workspace as ws
@@ -46,19 +49,36 @@ def autotests_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                        (java / "auth" / "LoginTest.java", LOGIN_TEST_JAVA)):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-    for name in ("QWEN_CODE_SESSION_ID", "QWEN_CODE_PROJECT_DIR", "QWEN_HOME"):
+    for name in (
+        "QWEN_CODE_SESSION_ID",
+        "QWEN_CODE_PROJECT_DIR",
+        "QWEN_HOME",
+        "ALLURE_TOKEN",
+        "ALLURE_ENDPOINT",
+        "ALLURE_MCP_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("ALLURE_TOKEN", TOKEN)
     monkeypatch.setenv("ALLURE_PROJECT_ID", "5")
     monkeypatch.setattr(cli, "RUN_IN_BACKGROUND", True)
     return root
 
 
 def _server(monkeypatch: pytest.MonkeyPatch, project: Path, *, delay: float = 0.0) -> Iterator[FakeTestOpsServer]:
-    with FakeTestOpsServer(default_launch(), delay=delay) as server:
-        monkeypatch.setenv("ALLURE_ENDPOINT", server.endpoint)
-        allow_testops(project, server.endpoint)
-        yield server
+    try:
+        credentials.store_token(TOKEN, scope="workspace", project_root=project)
+    except ConfigurationError as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise
+        pytest.skip(f"системное хранилище ключей ОС недоступно для фонового subprocess: {exc}")
+    try:
+        with FakeTestOpsServer(default_launch(), delay=delay) as server:
+            allow_testops(project, server.endpoint, endpoint=server.endpoint)
+            yield server
+    finally:
+        try:
+            credentials.delete_token(scope="workspace", project_root=project)
+        except ConfigurationError:
+            pass
 
 
 @pytest.fixture(name="server")

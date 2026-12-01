@@ -87,6 +87,7 @@ CONFIG_HEADER = (
     "# Настройки расширения — таблица с его именем, например:\n"
     "# [git-publish]\n"
     "# remote = \"origin\"\n"
+    "# allowed_remotes = [\"https://git.company.ru/team/autotests.git\"]\n"
 )
 
 

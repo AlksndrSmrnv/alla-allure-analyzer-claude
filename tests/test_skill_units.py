@@ -508,7 +508,8 @@ def test_hint_from_frames_and_unknown_names(code_project: Path) -> None:
 # --- конфигурация ---------------------------------------------------------
 
 
-def test_settings_env_overrides_file(tmp_path: Path) -> None:
+def test_settings_env_overrides_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, "keyring-token")
     env_file = tmp_path / ".env"
     env_file.write_text(
         "# comment\nexport ALLURE_ENDPOINT='https://file.example'\n"
@@ -516,12 +517,20 @@ def test_settings_env_overrides_file(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     skill_fixtures.allow_testops(tmp_path, "https://file.example")
-    settings = Settings.load(env_file, project_root=tmp_path, environ={"ALLURE_TOKEN": "env-token", "ALLURE_PAGE_SIZE": "7"})
+    settings = Settings.load(
+        env_file,
+        project_root=tmp_path,
+        environ={
+            "ALLURE_ENDPOINT": "https://env-ignored.example",
+            "ALLURE_TOKEN": "env-ignored-token",
+            "ALLURE_PAGE_SIZE": "7",
+        },
+    )
     assert settings.endpoint == "https://file.example"
-    assert settings.token == "env-token"
+    assert settings.token == "keyring-token"
     assert settings.http_retries == 5
     assert settings.page_size == 7
-    assert "env-token" not in repr(settings)
+    assert "keyring-token" not in repr(settings)
 
 
 def test_clustering_gate_settings_reach_the_clustering_config(
@@ -553,46 +562,46 @@ def test_clustering_gate_settings_reach_the_clustering_config(
 
 
 @pytest.mark.parametrize(
-    ("environ", "message"),
+    ("endpoint", "has_token", "environ", "message"),
     [
-        ({"ALLURE_TOKEN": "t"}, "ALLURE_ENDPOINT"),
-        ({"ALLURE_ENDPOINT": "allure.example", "ALLURE_TOKEN": "t"}, "http://"),
-        ({"ALLURE_ENDPOINT": "https://a.example"}, "ALLURE_TOKEN"),
-        ({"ALLURE_ENDPOINT": "https://a", "ALLURE_TOKEN": "t", "ALLURE_PAGE_SIZE": "x"}, "число"),
+        ("", True, {}, "ALLURE_ENDPOINT"),
+        ("allure.example", True, {}, "http://"),
+        ("https://a.example", False, {}, "ALLURE_TOKEN"),
+        ("https://a", True, {"ALLURE_PAGE_SIZE": "x"}, "число"),
+        ("https://a", True, {"ALLURE_DETAIL_CONCURRENCY": "0"}, "ALLURE_DETAIL_CONCURRENCY: допустимо от 1"),
+        ("https://a", True, {"ALLURE_LOGS_CONCURRENCY": "0"}, "ALLURE_LOGS_CONCURRENCY: допустимо от 1"),
+        ("https://a", True, {"ALLURE_CLUSTERING_THRESHOLD": "1.5"}, "допустимо от 0.0 до 1.0"),
         (
-            {"ALLURE_ENDPOINT": "https://a", "ALLURE_TOKEN": "t", "ALLURE_DETAIL_CONCURRENCY": "0"},
-            "ALLURE_DETAIL_CONCURRENCY: допустимо от 1",
-        ),
-        (
-            {"ALLURE_ENDPOINT": "https://a", "ALLURE_TOKEN": "t", "ALLURE_LOGS_CONCURRENCY": "0"},
-            "ALLURE_LOGS_CONCURRENCY: допустимо от 1",
-        ),
-        (
-            {"ALLURE_ENDPOINT": "https://a", "ALLURE_TOKEN": "t", "ALLURE_CLUSTERING_THRESHOLD": "1.5"},
-            "допустимо от 0.0 до 1.0",
-        ),
-        (
-            {"ALLURE_ENDPOINT": "https://a", "ALLURE_TOKEN": "t",
-             "ALLURE_CLUSTERING_LOG_SPLIT_THRESHOLD": "-0.1"},
+            "https://a", True, {"ALLURE_CLUSTERING_LOG_SPLIT_THRESHOLD": "-0.1"},
             "ALLURE_CLUSTERING_LOG_SPLIT_THRESHOLD: допустимо от 0.0 до 1.0",
         ),
     ],
 )
-def test_settings_errors(environ: dict[str, str], message: str) -> None:
+def test_settings_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    has_token: bool,
+    environ: dict[str, str],
+    message: str,
+) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, "t" if has_token else None)
+    origins = [endpoint] if endpoint.startswith("https://") else ["https://a.example"]
+    skill_fixtures.allow_testops(tmp_path, *origins, endpoint=endpoint)
     with pytest.raises(ConfigurationError, match=message):
-        Settings.load(None, environ=environ)
+        Settings.load(None, project_root=tmp_path, environ=environ)
 
 
-def test_settings_operation_id_keys(tmp_path: Path) -> None:
-    skill_fixtures.allow_testops(tmp_path, "https://a")
-    base = {"ALLURE_ENDPOINT": "https://a", "ALLURE_TOKEN": "t"}
+def test_settings_operation_id_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, "t")
+    skill_fixtures.allow_testops(tmp_path, "https://a", endpoint="https://a")
 
-    assert Settings.load(None, project_root=tmp_path, environ=base).operation_keys == ()
+    assert Settings.load(None, project_root=tmp_path, environ={}).operation_keys == ()
     settings = Settings.load(None, project_root=tmp_path, environ={
-        **base, "ALLURE_OPERATION_ID_KEYS": " businessId, ,bizRqId,BUSINESSID"})
+        "ALLURE_OPERATION_ID_KEYS": " businessId, ,bizRqId,BUSINESSID"})
     assert settings.operation_keys == ("businessId", "bizRqId")
     with pytest.raises(ConfigurationError, match="ALLURE_OPERATION_ID_KEYS: «biz id»"):
-        Settings.load(None, project_root=tmp_path, environ={**base, "ALLURE_OPERATION_ID_KEYS": "biz id"})
+        Settings.load(None, project_root=tmp_path, environ={"ALLURE_OPERATION_ID_KEYS": "biz id"})
 
 
 @pytest.mark.parametrize("module", ["alla_skill_lib.workspace", "alla_skill"])

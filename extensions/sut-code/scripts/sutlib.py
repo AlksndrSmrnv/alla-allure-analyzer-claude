@@ -198,9 +198,14 @@ def repos(context: dict[str, Any]) -> list[Repo]:
 # ---------------------------------------------------------------------------
 
 
-def git_env() -> dict[str, str]:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
-           "GIT_ASKPASS": os.environ.get("GIT_ASKPASS", "echo")}
+def git_env(allow_local: bool = False) -> dict[str, str]:
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+        "GIT_ASKPASS": os.environ.get("GIT_ASKPASS", "echo"),
+        "GIT_ALLOW_PROTOCOL": "https:http:ssh:file" if allow_local else "https:http:ssh",
+    }
     if "GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env and not _git_config("core.sshCommand"):
         # Пароль ключа ssh спросить некому: без BatchMode ssh ждал бы ввода до таймаута.
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
@@ -209,16 +214,30 @@ def git_env() -> dict[str, str]:
 
 def _git_config(key: str) -> str:
     try:
-        result = subprocess.run(["git", "config", "--get", key], capture_output=True, text=True,
-                                timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL)
+        result = subprocess.run(
+            ["git", "-c", "protocol.allow=never", "-c", "protocol.ext.allow=never",
+             "-c", "protocol.file.allow=never", "config", "--get", key],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""},
+        )
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return result.stdout.strip()
 
 
-def safe_options(allow_local: bool) -> list[str]:
-    return ["-c", "protocol.ext.allow=never",
-            "-c", f"protocol.file.allow={'always' if allow_local else 'never'}"]
+def safe_options(allow_local: bool, remote_url: str = "") -> list[str]:
+    options = [
+        "-c", "protocol.allow=never",
+        "-c", "protocol.ext.allow=never",
+        "-c", "protocol.https.allow=always",
+        "-c", "protocol.http.allow=always",
+        "-c", "protocol.ssh.allow=always",
+        "-c", f"protocol.file.allow={'always' if allow_local else 'never'}",
+        "-c", "http.followRedirects=false",
+    ]
+    if remote_url.lower().startswith(("http://", "https://")):
+        options.extend(["-c", f"http.{remote_url}.followRedirects=false"])
+    return options
 
 
 def git(
@@ -227,12 +246,13 @@ def git(
     timeout: int = GIT_TIMEOUT,
     check: bool = True,
     allow_local: bool = False,
+    remote_url: str = "",
 ) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
-            ["git", *safe_options(allow_local), "-C", str(cwd), *args],
+            ["git", *safe_options(allow_local, remote_url), "-C", str(cwd), *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=git_env(), timeout=timeout, stdin=subprocess.DEVNULL,
+            env=git_env(allow_local), timeout=timeout, stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         raise SutError(f"git {args[0]} не ответил за {timeout} с") from exc
@@ -316,7 +336,8 @@ def start_job(job: Job, allow_local: bool) -> subprocess.Popen[bytes]:
                   | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
     process = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "job", str(job.folder)],
-        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=git_env(), **kwargs,
+        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        env=git_env(allow_local), **kwargs,
     )
     log.close()
     job.pid_file.write_text(f"{process.pid} {int(time.time())}", encoding="utf-8")
@@ -395,11 +416,16 @@ def run_job(folder: Path) -> int:
     for step in spec["steps"]:
         result = subprocess.run(["git", *safe_options(allow_local), *step],
                                 capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", stdin=subprocess.DEVNULL)
+                                errors="replace", stdin=subprocess.DEVNULL,
+                                env=git_env(allow_local))
         sys.stdout.write(result.stdout + result.stderr)
         if result.returncode != 0:
             for undo in spec.get("on_fail", []):
-                subprocess.run(["git", *undo], capture_output=True, stdin=subprocess.DEVNULL)
+                subprocess.run(
+                    ["git", *safe_options(False), *undo],
+                    capture_output=True, stdin=subprocess.DEVNULL,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""},
+                )
             command = next((part for part in step if not part.startswith("-") and "/" not in part), "?")
             job.failed.write_text(tail(result.stderr) or f"git {command}: код {result.returncode}",
                                   encoding="utf-8")
@@ -424,8 +450,11 @@ def ensure_clone(repo: Repo, deadline: float, allow_local: bool) -> bool:
         shutil.rmtree(tmp, ignore_errors=True)
         repo.folder.mkdir(parents=True, exist_ok=True)
         (repo.folder / "url").write_text(repo.url + "\n", encoding="utf-8")
+        clone_step = ["clone", "--quiet", "--bare", "--filter=blob:none", "--", repo.url, str(tmp)]
+        if repo.url.lower().startswith(("http://", "https://")):
+            clone_step = ["-c", f"http.{repo.url}.followRedirects=false", *clone_step]
         job.steps = [
-            ["clone", "--quiet", "--bare", "--filter=blob:none", "--", repo.url, str(tmp)],
+            clone_step,
             # Ветки — как на сервере (refs/heads/*); деревья создаются с --detach, поэтому
             # fetch в refs/heads не мешает.
             ["-C", str(tmp), "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
@@ -450,7 +479,8 @@ def fetch(repo: Repo, allow_local: bool) -> str | None:
             return None
     try:
         result = git(repo.git_dir, "fetch", "--quiet", "--prune", "--tags", "origin",
-                     timeout=NETWORK_TIMEOUT, check=False, allow_local=allow_local)
+                     timeout=NETWORK_TIMEOUT, check=False, allow_local=allow_local,
+                     remote_url=repo.url)
         failure = "" if result.returncode == 0 else tail(result.stderr) or "нет связи"
     except SutError as exc:  # git не ответил за таймаут: копия на диске есть, работаем по ней
         failure = str(exc)

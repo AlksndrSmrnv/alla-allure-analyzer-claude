@@ -65,17 +65,62 @@ def _write(path: Path, text: str = "") -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def allow_testops(root: Path, *origins: str) -> Path:
+def allow_testops(
+    root: Path,
+    *origins: str,
+    endpoint: str = "",
+    mcp_url: str = "",
+) -> Path:
     """Explicit policy for a synthetic project; never grants production origins."""
     import json
 
-    _write(root / "alla-extensions" / "config.toml",
-           "[testops]\nallowed_origins = " + json.dumps(list(origins)) + "\n")
+    lines = [
+        "[testops]",
+        "allowed_origins = " + json.dumps(list(origins)),
+    ]
+    if endpoint:
+        lines.append("endpoint = " + json.dumps(endpoint))
+    if mcp_url:
+        lines.append("mcp_url = " + json.dumps(mcp_url))
+    _write(root / "alla-extensions" / "config.toml", "\n".join(lines) + "\n")
     return root
 
 
+def use_memory_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+    token: str | None = TOKEN,
+) -> dict[tuple[str, str], str]:
+    """In-memory instance of a vetted OS keyring backend (never touches host OS store)."""
+    import keyring
+    import keyring.backends.SecretService as secret_service_mod
+    import keyring.errors as kr_errors
+    from alla_core import credentials
+
+    items: dict[tuple[str, str], str] = {}
+    if token is not None:
+        items[(credentials.KEYRING_SERVICE, "user")] = token
+    backend = object.__new__(secret_service_mod.Keyring)
+
+    def get_password(service: str, username: str) -> str | None:
+        return items.get((service, username))
+
+    def set_password(service: str, username: str, password: str) -> None:
+        items[(service, username)] = password
+
+    def delete_password(service: str, username: str) -> None:
+        if (service, username) not in items:
+            raise kr_errors.PasswordDeleteError("missing")
+        del items[(service, username)]
+
+    backend.get_password = get_password  # type: ignore[method-assign]
+    backend.set_password = set_password  # type: ignore[method-assign]
+    backend.delete_password = delete_password  # type: ignore[method-assign]
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    return items
+
+
 def _isolate_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Изолированная папка скилла и настройки TestOps из окружения."""
+    """Изолированная папка скилла, in-memory keyring и несекретные настройки."""
     from alla_skill_lib import cli, workspace
 
     skill_dir = tmp_path / "skill"
@@ -84,8 +129,9 @@ def _isolate_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Подмены (папка скилла, фейковый TestOps) живут в памяти процесса: фоновое задание
     # prepare/review их не увидело бы. Задания проверяет test_skill_jobs.py.
     monkeypatch.setattr(cli, "RUN_IN_BACKGROUND", False)
-    monkeypatch.setenv("ALLURE_ENDPOINT", "https://testops.example")
-    monkeypatch.setenv("ALLURE_TOKEN", TOKEN)
+    for name in ("ALLURE_ENDPOINT", "ALLURE_MCP_URL", "ALLURE_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    use_memory_keyring(monkeypatch, TOKEN)
     monkeypatch.setenv("ALLURE_PROJECT_ID", "5")
     monkeypatch.setenv("ALLURE_PAGE_SIZE", "3")
     # Сеанс Qwen того, кто запускает тесты, в папки разборов тестов не пишется.
@@ -105,7 +151,7 @@ def project_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _write(java / "orders" / "OrderTest.java", ORDER_TEST_JAVA)
     _write(java / "auth" / "LoginTest.java", LOGIN_TEST_JAVA)
     _isolate_skill(tmp_path, monkeypatch)
-    allow_testops(root, "https://testops.example")
+    allow_testops(root, "https://testops.example", endpoint="https://testops.example")
     return root
 
 
@@ -119,7 +165,7 @@ def nested_project_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     _write(java / "orders" / "OrderTest.java", ORDER_TEST_JAVA)
     _write(java / "auth" / "LoginTest.java", LOGIN_TEST_JAVA)
     _isolate_skill(tmp_path, monkeypatch)
-    allow_testops(root, "https://testops.example")
+    allow_testops(root, "https://testops.example", endpoint="https://testops.example")
     return root
 
 
@@ -135,7 +181,7 @@ def multimodule_project_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     _write(root / "orders" / java / "orders" / "OrderTest.java", ORDER_TEST_JAVA)
     _write(root / "auth" / java / "auth" / "LoginTest.java", LOGIN_TEST_JAVA)
     _isolate_skill(tmp_path, monkeypatch)
-    allow_testops(root, "https://testops.example")
+    allow_testops(root, "https://testops.example", endpoint="https://testops.example")
     return root
 
 

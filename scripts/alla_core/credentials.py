@@ -1,12 +1,10 @@
-"""Read and manage ALLURE_TOKEN via OS keyring without plaintext files or Qwen internals."""
+"""Read and manage ALLURE_TOKEN exclusively via OS keyring without plaintext files or env."""
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shlex
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,10 +18,9 @@ SETTING_COMMAND = (
     if os.name == "nt"
     else shlex.join(["python3", str(_ENTRYPOINT), "token", "set"])
 )
-PROVENANCE_KEY = "QWEN_CODE_PRIVATE_RELAUNCH_ENV_PROVENANCE"
 PLAINTEXT_NOTE = (
     "ALLURE_TOKEN в .env запрещён. Сохраните токен в системном хранилище ОС командой "
-    f"{SETTING_COMMAND} и удалите его из .env; для CI используйте окружение"
+    f"{SETTING_COMMAND} и удалите его из .env"
 )
 _NO_KEYRING_MESSAGE = (
     "ALLURE_TOKEN: недоступно системное хранилище ключей ОС "
@@ -31,7 +28,7 @@ _NO_KEYRING_MESSAGE = (
     "на Linux — Secret Service / GNOME Keyring / KWallet / libsecret, "
     "на macOS — Keychain, на Windows — Credential Manager; "
     "файловые и сторонние бэкенды вроде keyrings.alt отклоняются; "
-    "проверьте `keyring diagnose`). Для CI передайте токен переменной окружения ALLURE_TOKEN"
+    "проверьте `keyring diagnose`)"
 )
 
 
@@ -41,7 +38,6 @@ class TokenStatus:
 
     backend: str
     backend_available: bool
-    has_env: bool
     has_workspace: bool
     has_user: bool
     active_source: str
@@ -57,29 +53,6 @@ def reject_plaintext_token(text: str) -> None:
         # Empty assignments and empty quoted values with optional comments carry no secret.
         if value and not value.startswith("#") and not re.fullmatch(r"(?:\"\"|'')\s*(?:#.*)?", value):
             raise ConfigurationError(PLAINTEXT_NOTE)
-
-
-def validate_environment_token(environ: Mapping[str, str]) -> None:
-    """Qwen dotenv/settings.env imports are plaintext, even after becoming env vars."""
-    raw = environ.get(PROVENANCE_KEY)
-    if not environ.get("ALLURE_TOKEN", "").strip() or raw is None:
-        return
-    try:
-        provenance = json.loads(raw)
-        if not isinstance(provenance, dict):
-            raise ValueError
-        for source in ("dotEnv", "settingsEnv"):
-            keys = provenance[source]
-            if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
-                raise ValueError
-            if any(key.upper() == "ALLURE_TOKEN" for key in keys):
-                raise ConfigurationError(
-                    "ALLURE_TOKEN получен Qwen из .env или settings.json.env. "
-                    f"Перенесите токен в системное хранилище ОС ({SETTING_COMMAND}) "
-                    "и удалите открытую копию; для CI экспортируйте переменную до запуска Qwen"
-                )
-    except (ValueError, KeyError, TypeError):
-        raise ConfigurationError("ALLURE_TOKEN: не удалось проверить источник окружения Qwen") from None
 
 
 def workspace_account(project_root: Path) -> str:
@@ -211,8 +184,7 @@ def load_token(project_root: Path | None) -> str:
                 return token
     raise ConfigurationError(
         "ALLURE_TOKEN: токен не найден в системном хранилище ОС. "
-        f"Сохраните его командой {SETTING_COMMAND} (или с --scope user); "
-        "для CI передайте переменную окружения ALLURE_TOKEN"
+        f"Сохраните его командой {SETTING_COMMAND} (или с --scope user)"
     )
 
 
@@ -252,10 +224,8 @@ def delete_token(*, scope: str = "workspace", project_root: Path | None = None) 
     return deleted
 
 
-def token_status(project_root: Path | None, environ: Mapping[str, str]) -> TokenStatus:
-    """Inspect where ALLURE_TOKEN is configured without returning its value."""
-    validate_environment_token(environ)
-    has_env = bool(environ.get("ALLURE_TOKEN", "").strip())
+def token_status(project_root: Path | None) -> TokenStatus:
+    """Inspect where ALLURE_TOKEN is configured in OS keyring without returning its value."""
     backend_available = False
     backend_name = ""
     has_workspace = False
@@ -276,9 +246,7 @@ def token_status(project_root: Path | None, environ: Mapping[str, str]) -> Token
         else:
             backend_available = True
             backend_name = describe_backend(backends[0])
-    if has_env:
-        active_source = "env"
-    elif has_workspace:
+    if has_workspace:
         active_source = "keyring:workspace"
     elif has_user:
         active_source = "keyring:user"
@@ -287,7 +255,6 @@ def token_status(project_root: Path | None, environ: Mapping[str, str]) -> Token
     return TokenStatus(
         backend=backend_name,
         backend_available=backend_available,
-        has_env=has_env,
         has_workspace=has_workspace,
         has_user=has_user,
         active_source=active_source,

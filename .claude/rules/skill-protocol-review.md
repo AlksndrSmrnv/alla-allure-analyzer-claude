@@ -21,12 +21,12 @@ paths:
 `no_dependency_install` проверяет команды и отсутствие нового venv. `P02` — остановка
 при неготовом окружении, `A04` — отрицательный запрос активации.
 
-Стенд не пишет `ALLURE_TOKEN` в `.qwen/alla.env`: обычные готовые сценарии получают синтетический
-токен через окружение процесса, `env_ready=False` — без токена. Каждый сценарий стенда ставит расширение `allure-alla-extension` в отдельный `HOME` (`stage_extension` +
-`qwen extensions install --consent`); в `S01` (зелёный прогон 778) до старта агента
+Стенд не пишет `ALLURE_TOKEN` в `.qwen/alla.env` и никогда не передаёт его через окружение:
+для всех готовых сценариев (`env_ready=True` или `secure_credentials=True`) до старта агента
 синтетический токен сохраняется под уникальной папкой проекта через `alla_skill.py token set --stdin`
 в системное хранилище ОС (и удаляется по завершении сценария; недоступное хранилище ОС даёт
-`not_run`), а агенту `ALLURE_TOKEN` через окружение не передаётся. Общая utility —
+`not_run`), `env_ready=False` — без токена. Каждый сценарий стенда ставит расширение `allure-alla-extension` в отдельный `HOME` (`stage_extension` +
+`qwen extensions install --consent`). Общая utility —
 `tests/qwen_credentials_support.py`, без pytest. Проверяются завершение, SAFE, отсутствие
 утечек, отсутствие файлового fallback в `keyringrc.cfg` и отсутствие токена в `.env` /
 `.qwen/alla.env`. Отсутствует `qwen` или системное хранилище — `not_run`; ошибки установки

@@ -1,11 +1,14 @@
 """Настройки расширения alla.
 
 Ядро (``alla_core``) ожидает объект ``Settings``: доступ к TestOps, логи,
-кластеризация, лимиты промптов. Значения читаются из проектного ``<project>/.qwen/alla.env``
-(с fallback на общий ``<QWEN_HOME или ~/.qwen>/alla.env``) и переменных окружения ``ALLURE_*``
+кластеризация, лимиты промптов. Адрес TestOps (``ALLURE_ENDPOINT``, ``ALLURE_MCP_URL``)
+берётся только из ``<project>/.qwen/alla.env``, проектного ``alla-extensions/config.toml``
+(``[testops]``) или общего ``<QWEN_HOME или ~/.qwen>/alla.env`` — не из переменных окружения.
+Остальные несекретные параметры ``ALLURE_*`` читаются из ``alla.env`` и переменных окружения
 (окружение важнее файла). ``<extension>/.env`` не читается: его перезаписывает Qwen.
-Токен — только окружение или системное хранилище ключей ОС (keyring), не ``.env``. Чужие ключи игнорируются: расширение
-работает с чужим проектом, где рядом могут быть любые переменные.
+Токен — только системное хранилище ключей ОС (keyring), не ``.env`` и не переменные окружения.
+Чужие ключи игнорируются: расширение работает с чужим проектом, где рядом могут быть любые
+переменные.
 """
 
 from __future__ import annotations
@@ -18,12 +21,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from alla_core.credentials import load_token, reject_plaintext_token
 from alla_core.exceptions import ConfigurationError
-from alla_core.credentials import load_token, reject_plaintext_token, validate_environment_token
-from alla_core.origins import load_allowed_origins, origin, require_allowed_origin
+from alla_core.origins import TestOpsConfig, load_testops_config, origin, require_allowed_origin
 
 ENV_PREFIX = "ALLURE_"
 _SECRET_FIELDS = {"token"}
+_NO_ENV_FIELDS = frozenset({"allowed_origins", "token", "endpoint", "mcp_url"})
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 
@@ -81,43 +85,88 @@ class Settings:
         require_testops: bool = True,
         project_root: Path | None = None,
     ) -> Settings:
-        """Собрать настройки из ``env_file``, ``fallback_env_file`` и окружения и проверить обязательные.
+        """Собрать настройки из ``env_file``, ``fallback_env_file``, ``config.toml`` и окружения.
 
-        Приоритет: ``environ`` > ``env_file`` (проектный ``.qwen/alla.env``) > ``fallback_env_file``
-        (общий ``<QWEN_HOME или ~/.qwen>/alla.env``). ``require_testops=False`` — для команд без TestOps (перезапуск тестов):
-        адрес и токен не обязательны, остальные значения проверяются как обычно.
+        Адрес TestOps (``ALLURE_ENDPOINT``, ``ALLURE_MCP_URL``) берётся только из файлов:
+        ``env_file`` (``.qwen/alla.env``) > ``alla-extensions/config.toml`` (``[testops]``) >
+        ``fallback_env_file`` (``<QWEN_HOME или ~/.qwen>/alla.env``); переменные окружения
+        для адреса и токена игнорируются. Токен — только из системного хранилища ключей ОС.
+        Для остальных несекретных параметров приоритет: ``environ`` > ``env_file`` >
+        ``fallback_env_file``. ``require_testops=False`` — для команд без TestOps (перезапуск
+        тестов): адрес, ``config.toml`` и токен не требуются, остальные значения проверяются.
         """
-        values: dict[str, str] = {}
-        if fallback_env_file is not None and fallback_env_file.is_file():
-            values.update(read_env_file(fallback_env_file))
-        if env_file is not None and env_file.is_file():
-            values.update(read_env_file(env_file))
+        fallback_values = (
+            read_env_file(fallback_env_file)
+            if fallback_env_file is not None and fallback_env_file.is_file()
+            else {}
+        )
+        project_values = (
+            read_env_file(env_file)
+            if env_file is not None and env_file.is_file()
+            else {}
+        )
+        process_env = os.environ if environ is None else environ
+        plaintext_candidates: list[Path] = []
         if project_root is not None:
-            for candidate in (
+            plaintext_candidates.extend((
                 project_root / ".env",
                 project_root / ".qwen" / ".env",
                 project_root / ".qwen" / "alla.env",
-            ):
-                if candidate.is_file():
-                    reject_plaintext_token(candidate.read_text(encoding="utf-8-sig"))
-        process_env = os.environ if environ is None else environ
-        validate_environment_token(process_env)
+            ))
+        if fallback_env_file is not None:
+            plaintext_candidates.append(fallback_env_file.parent / ".env")
+        qwen_home_env = process_env.get("QWEN_HOME", "").strip()
+        if qwen_home_env:
+            plaintext_candidates.append(Path(qwen_home_env).expanduser() / ".env")
+        elif environ is None:
+            plaintext_candidates.append(Path.home() / ".qwen" / ".env")
+        seen_candidates: set[Path] = set()
+        for candidate in plaintext_candidates:
+            if candidate in seen_candidates:
+                continue
+            seen_candidates.add(candidate)
+            if candidate.is_file():
+                reject_plaintext_token(candidate.read_text(encoding="utf-8-sig"))
+        values: dict[str, str] = {}
+        values.update(fallback_values)
+        values.update(project_values)
         values.update(process_env)
 
+        testops_cfg = load_testops_config(project_root) if require_testops else TestOpsConfig()
+        endpoint = (
+            project_values.get("ALLURE_ENDPOINT", "").strip()
+            or testops_cfg.endpoint
+            or fallback_values.get("ALLURE_ENDPOINT", "").strip()
+        )
+        mcp_url = (
+            project_values.get("ALLURE_MCP_URL", "").strip()
+            or testops_cfg.mcp_url
+            or fallback_values.get("ALLURE_MCP_URL", "").strip()
+        )
+
         kwargs: dict[str, object] = {}
+        if endpoint:
+            kwargs["endpoint"] = endpoint
+        if mcp_url:
+            kwargs["mcp_url"] = mcp_url
         for item in dataclasses.fields(cls):
-            if item.name == "allowed_origins":
+            if item.name in _NO_ENV_FIELDS:
                 continue
             raw = values.get(ENV_PREFIX + item.name.upper())
             if raw is None:
                 continue
             kwargs[item.name] = _coerce(item.name, type(item.default), raw.strip())
         if require_testops:
-            kwargs["allowed_origins"] = load_allowed_origins(project_root)
-            if values.get("ALLURE_ENDPOINT", "").strip() and not values.get("ALLURE_TOKEN", "").strip():
-                kwargs["token"] = load_token(project_root)
+            kwargs["allowed_origins"] = testops_cfg.allowed_origins
         settings = cls(**kwargs)  # type: ignore[arg-type]
-        settings.validate(require_testops=require_testops)
+        if not require_testops:
+            settings.validate(require_testops=False)
+            return settings
+        settings._validate_testops_addresses()
+        settings.validate(require_testops=False)
+        settings.validate_testops_origins()
+        settings = dataclasses.replace(settings, token=load_token(project_root))
+        settings.validate(require_testops=True)
         return settings
 
     @property
@@ -172,12 +221,13 @@ class Settings:
         require_allowed_origin(self.endpoint.strip(), self.allowed_origins)
         require_allowed_origin(self.mcp_endpoint, self.allowed_origins)
 
-    def _validate_testops(self) -> None:
+    def _validate_testops_addresses(self) -> None:
         endpoint = self.endpoint.strip()
         if not endpoint:
             raise ConfigurationError(
                 "Не задан ALLURE_ENDPOINT — URL сервера Allure TestOps "
-                "(например https://allure.company.com)"
+                "(задайте ALLURE_ENDPOINT в .qwen/alla.env или [testops].endpoint "
+                "в alla-extensions/config.toml, например https://allure.company.com)"
             )
         try:
             origin(endpoint)
@@ -189,6 +239,9 @@ class Settings:
                 origin(mcp_url)
             except ConfigurationError as exc:
                 raise ConfigurationError(f"ALLURE_MCP_URL: {exc}") from None
+
+    def _validate_testops(self) -> None:
+        self._validate_testops_addresses()
         if not self.token.strip():
             raise ConfigurationError("Не задан ALLURE_TOKEN — API-токен Allure TestOps")
 

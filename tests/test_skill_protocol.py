@@ -9,7 +9,12 @@ from pathlib import Path
 import httpx
 import pytest
 from skill_fake_testops import TOKEN, FakeTestOps, LaunchFixture, default_launch, green_launch
-from skill_fixtures import project_fixture, testops_fixture  # noqa: F401
+from skill_fixtures import (  # noqa: F401
+    allow_testops,
+    project_fixture,
+    testops_fixture,
+    use_memory_keyring,
+)
 from test_skill_flow import (
     MARKDOWN_ANALYSIS,
     PROPOSAL,
@@ -460,7 +465,7 @@ def test_check_reports_missing_config_and_bad_token(project: Path, monkeypatch, 
     code, out = _run(["check", "--project-root", str(project)], capsys)
     assert code == 1 and out.startswith("STATUS: error") and "Проверь ALLURE_TOKEN" in out
 
-    monkeypatch.delenv("ALLURE_TOKEN")
+    use_memory_keyring(monkeypatch, None)
     code, out = _run(["check", "--project-root", str(project)], capsys)
     assert code == 2 and "ALLURE_TOKEN" in out
 
@@ -471,7 +476,7 @@ def test_shared_settings_live_outside_the_extension_folder(
     """Общие настройки — <QWEN_HOME>/alla.env; <extension>/.env (его перезаписывает Qwen) не читается."""
     from alla_skill_lib import workspace
 
-    monkeypatch.delenv("ALLURE_ENDPOINT")
+    allow_testops(project, "https://testops.example")
     legacy = workspace.SKILL_DIR / ".env"
     legacy.write_text("ALLURE_ENDPOINT=https://testops.example\nALLURE_PROJECT_ID=5\n", encoding="utf-8")
     code, out = _run(["check", "--project-root", str(project)], capsys)

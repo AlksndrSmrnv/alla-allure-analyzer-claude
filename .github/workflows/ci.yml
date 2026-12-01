@@ -35,9 +35,16 @@ jobs:
       - name: pytest (without loopback)
         id: offline
         run: python -m pytest -m 'not loopback'
+      - name: Install Secret Service for loopback keyring tests
+        if: ${{ !cancelled() && (success() || steps.offline.outcome == 'failure') }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus gnome-keyring
       - name: pytest (real loopback HTTP)
         if: ${{ !cancelled() && (success() || steps.offline.outcome == 'failure') }}
-        run: python -m pytest -m loopback
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets)"
+            python -m pytest -m loopback
+          '
       - name: ruff
         run: ruff check scripts extensions tests
       # Версия — из матрицы: на 3.12 ставится numpy без поддержки 3.11, и его заглушки
@@ -60,7 +67,13 @@ jobs:
         run: >-
           python -m pip download --require-hashes --only-binary=:all:
           -r requirements.txt --dest /tmp/alla-wheelhouse
+      - name: Install Secret Service for keyring smoke check
+        run: apt-get update && apt-get install -y --no-install-recommends dbus gnome-keyring
       - name: Manual environment, read-only instructions, check and prepare
         env:
           ALLA_WHEELHOUSE: /tmp/alla-wheelhouse
-        run: bash .github/scripts/skill_setup_smoke.sh
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets)"
+            bash .github/scripts/skill_setup_smoke.sh
+          '

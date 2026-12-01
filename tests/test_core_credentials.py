@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import subprocess
 import sys
@@ -111,7 +110,7 @@ def test_commented_empty_file_token_never_bypasses_keyring_store(
     assert calls == [tmp_path]
 
 
-@pytest.mark.parametrize("relative", [".env", ".qwen/.env", ".qwen/alla.env", "extension/.env"])
+@pytest.mark.parametrize("relative", [".env", ".qwen/.env", ".qwen/alla.env", "extension/.env", "qwen-home/.env"])
 @pytest.mark.parametrize("declaration", ["ALLURE_TOKEN=secret\nALLURE_TOKEN=", "export ALLURE_TOKEN: secret"])
 def test_all_plaintext_declarations_rejected(tmp_path: Path, relative: str, declaration: str) -> None:
     file = tmp_path / relative
@@ -120,10 +119,12 @@ def test_all_plaintext_declarations_rejected(tmp_path: Path, relative: str, decl
     with pytest.raises(ConfigurationError, match="ALLURE_TOKEN в .env запрещён"):
         Settings.load(tmp_path / ".qwen/alla.env", project_root=tmp_path,
                       fallback_env_file=tmp_path / "extension/.env",
-                      require_testops=False, environ={"ALLURE_TOKEN": "ci-token"})
+                      require_testops=False, environ={"QWEN_HOME": str(tmp_path / "qwen-home"), "ALLURE_TOKEN": "ci-token"})
 
 
-def test_fallback_env_file_precedence(tmp_path: Path) -> None:
+def test_fallback_env_file_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_memory_os_keyring(monkeypatch)
+    credentials.store_token(SYNTHETIC_TOKEN, scope="workspace", project_root=tmp_path)
     project_env = tmp_path / ".qwen" / "alla.env"
     project_env.parent.mkdir(parents=True)
     ext_env = tmp_path / "extension" / ".env"
@@ -139,63 +140,62 @@ def test_fallback_env_file_precedence(tmp_path: Path) -> None:
         env_file=project_env,
         fallback_env_file=ext_env,
         project_root=tmp_path,
-        environ={"ALLURE_TOKEN": "ci-token", "ALLURE_PROJECT_ID": "7"},
+        environ={"ALLURE_TOKEN": "ignored-env-token", "ALLURE_PROJECT_ID": "7"},
     )
     assert settings.endpoint == "https://fallback.example"
     assert settings.project_id == "7"
+    assert settings.token == SYNTHETIC_TOKEN
 
     settings_from_files = Settings.load(
         env_file=project_env,
         fallback_env_file=ext_env,
         project_root=tmp_path,
-        environ={"ALLURE_TOKEN": "ci-token"},
+        environ={},
     )
     assert settings_from_files.endpoint == "https://fallback.example"
     assert settings_from_files.project_id == "42"
+    assert settings_from_files.token == SYNTHETIC_TOKEN
 
 
-@pytest.mark.parametrize("source", ["dotEnv", "settingsEnv"])
-def test_qwen_file_sourced_env_is_not_accepted_as_ci(source: str) -> None:
-    origin = {"dotEnv": [], "settingsEnv": []}
-    origin[source] = ["ALLURE_TOKEN"]
-    with pytest.raises(ConfigurationError, match="получен Qwen"):
-        Settings.load(require_testops=False, environ={
-            "ALLURE_TOKEN": SYNTHETIC_TOKEN,
-            credentials.PROVENANCE_KEY: json.dumps(origin)})
+def test_environment_token_is_ignored_and_never_satisfies_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _use_memory_os_keyring(monkeypatch)
+    skill_fixtures.allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example")
+    with pytest.raises(ConfigurationError, match="токен не найден в системном хранилище"):
+        Settings.load(project_root=tmp_path, environ={"ALLURE_TOKEN": SYNTHETIC_TOKEN})
+    assert Settings.load(require_testops=False, environ={"ALLURE_TOKEN": SYNTHETIC_TOKEN}).token == ""
 
 
-def test_invalid_qwen_environment_provenance_fails_closed() -> None:
-    with pytest.raises(ConfigurationError, match="источник окружения") as error:
-        Settings.load(require_testops=False, environ={
-            "ALLURE_TOKEN": SYNTHETIC_TOKEN, credentials.PROVENANCE_KEY: SYNTHETIC_TOKEN})
-    assert SYNTHETIC_TOKEN not in str(error.value)
-
-
-def test_environment_token_and_offline_commands_never_open_keyring_store(
+def test_offline_commands_and_invalid_endpoints_never_open_keyring_store(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     def forbidden(*args: object) -> str:
         pytest.fail("keyring opened unnecessarily")
 
     monkeypatch.setattr("alla_core.config.load_token", forbidden)
-    skill_fixtures.allow_testops(tmp_path, "https://testops.example")
-    settings = Settings.load(project_root=tmp_path, environ={
-        "ALLURE_ENDPOINT": "https://testops.example", "ALLURE_TOKEN": "ci-token"})
-    assert settings.token == "ci-token"
-    assert "ci-token" not in repr(settings)
     assert Settings.load(require_testops=False, environ={}).token == ""
     with pytest.raises(ConfigurationError, match="ALLURE_ENDPOINT"):
         Settings.load(environ={})
+    env_file = tmp_path / "alla.env"
+    env_file.write_text("ALLURE_ENDPOINT=https://testops.example\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="allowed_origins"):
+        Settings.load(
+            env_file=env_file,
+            project_root=tmp_path,
+            environ={},
+        )
 
 
-def test_settings_use_keyring_only_when_no_environment_secret(
+def test_settings_always_load_token_from_keyring_even_with_env_var(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     calls: list[Path | None] = []
     monkeypatch.setattr("alla_core.config.load_token", lambda root: calls.append(root) or SYNTHETIC_TOKEN)
-    skill_fixtures.allow_testops(tmp_path, "https://testops.example")
-    env = {"ALLURE_ENDPOINT": "https://testops.example"}
-    assert Settings.load(project_root=tmp_path, environ=env).token == SYNTHETIC_TOKEN
+    skill_fixtures.allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example")
+    settings = Settings.load(project_root=tmp_path, environ={"ALLURE_TOKEN": "ignored-env-token"})
+    assert settings.token == SYNTHETIC_TOKEN
+    assert SYNTHETIC_TOKEN not in repr(settings)
     assert calls == [tmp_path]
 
 
@@ -221,16 +221,11 @@ def test_keyring_scope_precedence_project_isolation_and_delete(
     assert credentials.load_token(project_a) == ws_token
     assert credentials.load_token(project_b) == user_token
 
-    status_a = credentials.token_status(project_a, {})
+    status_a = credentials.token_status(project_a)
     assert status_a.backend_available is True
     assert status_a.has_workspace is True
     assert status_a.has_user is True
-    assert status_a.has_env is False
     assert status_a.active_source == "keyring:workspace"
-
-    status_env = credentials.token_status(project_a, {"ALLURE_TOKEN": "ci-token"})
-    assert status_env.has_env is True
-    assert status_env.active_source == "env"
 
     assert credentials.delete_token(scope="workspace", project_root=project_a) is True
     assert credentials.delete_token(scope="workspace", project_root=project_a) is False
@@ -276,7 +271,7 @@ def test_file_and_spoofed_backends_are_rejected_without_calling_them(
             credentials.load_token(tmp_path)
         with pytest.raises(ConfigurationError, match="недоступно системное хранилище"):
             credentials.delete_token(scope="user", project_root=tmp_path)
-        status = credentials.token_status(tmp_path, {})
+        status = credentials.token_status(tmp_path)
         assert status.backend_available is False
         assert status.active_source == ""
 
@@ -316,7 +311,7 @@ def test_chainer_backend_filters_out_file_fallback_before_any_secret_op(
     os_items.clear()
     with pytest.raises(ConfigurationError, match="токен не найден"):
         credentials.load_token(tmp_path)
-    status = credentials.token_status(tmp_path, {})
+    status = credentials.token_status(tmp_path)
     assert status.backend_available is True
     assert status.has_user is False
     assert status.active_source == ""
@@ -537,7 +532,7 @@ def test_subprocess_rejects_file_keyring_via_keyringrc_and_env_override(tmp_path
 def test_token_status_degrades_gracefully_when_keyring_read_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Заблокированный или недоступный keyring не роняет token_status, особенно при env-токене."""
+    """Заблокированный или недоступный keyring не роняет token_status."""
     class LockedSecretService(secret_service_mod.Keyring):
         def get_password(self, service: str, username: str) -> str | None:
             raise kr_errors.KeyringError("keyring locked")
@@ -547,13 +542,8 @@ def test_token_status_degrades_gracefully_when_keyring_read_fails(
     monkeypatch.setattr(keyring, "get_keyring", lambda: locked)
     monkeypatch.setattr(credentials, "_allowed_backend_types", lambda: frozenset({LockedSecretService}))
 
-    status_env = credentials.token_status(tmp_path, {"ALLURE_TOKEN": "ci-token"})
-    assert status_env.backend_available is False
-    assert status_env.has_env is True
-    assert status_env.has_workspace is False
-    assert status_env.has_user is False
-    assert status_env.active_source == "env"
-
-    status_empty = credentials.token_status(tmp_path, {})
+    status_empty = credentials.token_status(tmp_path)
     assert status_empty.backend_available is False
+    assert status_empty.has_workspace is False
+    assert status_empty.has_user is False
     assert status_empty.active_source == ""

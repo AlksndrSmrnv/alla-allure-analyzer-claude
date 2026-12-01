@@ -573,6 +573,8 @@ def test_run_case_keeps_project_outside_results(tmp_path: Path,
     monkeypatch.setattr(qwen_stand, "model_settings", lambda *args: ({}, {}))
     monkeypatch.setattr(qwen_stand, "ensure_venv", lambda: None)
     monkeypatch.setattr(qwen_stand, "install_stand_extension", fake_install)
+    monkeypatch.setattr(qwen_stand, "store_stand_token", lambda *args: None)
+    monkeypatch.setattr(qwen_stand, "delete_stand_token", lambda *args: None)
     monkeypatch.setattr(qwen_stand, "run_turn", fake_turn)
     output = tmp_path / "out"
     case = qwen_stand.run_case("A04", output, model=None, max_wall="1m", sandbox=False,
@@ -589,10 +591,15 @@ def test_run_case_keeps_project_outside_results(tmp_path: Path,
                                "subagent_compressions": 0}
 
 
-@pytest.mark.parametrize("case_id,environment_token", [("A04", True), ("I01", False), ("S01", False)])
+@pytest.mark.parametrize("case_id,uses_keyring", [
+    ("A04", True),
+    ("I01", False),
+    ("P02", False),
+    ("S01", True),
+])
 @skill_fixtures.loopback_test
 def test_run_case_selects_synthetic_secret_channel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str, environment_token: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str, uses_keyring: bool,
 ) -> None:
     received: list[dict[str, str]] = []
     installed: list[Path] = []
@@ -631,9 +638,9 @@ def test_run_case_selects_synthetic_secret_channel(
     qwen_stand.run_case(case_id, tmp_path / "out", model=None, max_wall="1m", sandbox=False,
                        attempt=1)
     assert received and all(env["MODEL_KEY"] == "model-key" for env in received)
-    assert all((env.get("ALLURE_TOKEN") == TOKEN) == environment_token for env in received)
+    assert all("ALLURE_TOKEN" not in env for env in received)
     assert len(installed) == 1
-    if case_id == "S01":
+    if uses_keyring:
         assert stored == [(installed[0], TOKEN)]
         assert deleted == [installed[0]]
     else:

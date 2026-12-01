@@ -97,9 +97,18 @@ def venv_needs_ignore(root: Path) -> bool:
     path = ".venv" if os.path.lexists(str(root / ".venv")) else ".venv/"
     try:
         code = subprocess.call(
-            ["git", "-C", str(root), "check-ignore", "-q", path],
+            [
+                "git",
+                "-c", "protocol.allow=never",
+                "-c", "protocol.ext.allow=never",
+                "-c", "protocol.file.allow=never",
+                "-C", str(root),
+                "check-ignore", "-q", path,
+            ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""},
         )
     except OSError:
         return False
@@ -425,14 +434,14 @@ def engineer_instructions(ready: bool = False) -> None:
         print(command("mkdir", "-p", str(project_env.parent)))
         print(command("cp", str(SKILL_DIR / ".env.example"), str(project_env)))
         print(command("chmod", "600", str(project_env)))
-    print("   Укажите ALLURE_ENDPOINT в выбранном файле. Не используйте .env в папке расширения "
-          "и не пишите токен в .env или чат.")
+    print("   Укажите ALLURE_ENDPOINT в выбранном файле или [testops].endpoint в {}. "
+          "Не используйте .env в папке расширения и не пишите токен в .env или чат.".format(
+              PROJECT_DIR / "alla-extensions" / "config.toml"))
     print("   Разрешите адрес TestOps в [testops].allowed_origins файла {}.".format(
         PROJECT_DIR / "alla-extensions" / "config.toml"))
     print("   Сохраните личный API-токен в системном хранилище ОС. Выполните команду из корня проекта.")
     print(self_command("token", "set"))
-    print("   Ввод токена скрыт. Для всех проектов используйте --scope user. "
-          "В CI передайте токен через переменную окружения ALLURE_TOKEN.")
+    print("   Ввод токена скрыт. Для всех проектов используйте --scope user.")
     print("{}. Проверьте настройку.".format(access_step + 1))
     print(self_command("check"))
 

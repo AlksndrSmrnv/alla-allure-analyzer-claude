@@ -16,16 +16,25 @@ from eval.cassette import load_cassette, replay
 from eval.record import record
 
 ENVIRON = {
-    "ALLURE_ENDPOINT": "https://testops.example",
-    "ALLURE_TOKEN": TOKEN,
     "ALLURE_PAGE_SIZE": "3",
     "ALLURE_PROJECT_ID": "5",
 }
 
 
-def _record(fixture: LaunchFixture, out_dir: Path, **environ: str) -> FakeTestOps:
+@pytest.fixture(autouse=True)
+def _keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, TOKEN)
+
+
+def _record(
+    fixture: LaunchFixture,
+    out_dir: Path,
+    *,
+    endpoint: str = "https://testops.example",
+    **environ: str,
+) -> FakeTestOps:
     fake = FakeTestOps(fixture)
-    skill_fixtures.allow_testops(out_dir.parent, "https://testops.example")
+    skill_fixtures.allow_testops(out_dir.parent, "https://testops.example", endpoint=endpoint)
     settings = Settings.load(project_root=out_dir.parent, environ={**ENVIRON, **environ})
     record(fixture.launch["id"], out_dir, settings,
            inner=lambda verify: httpx.MockTransport(fake.handle))
@@ -35,7 +44,10 @@ def _record(fixture: LaunchFixture, out_dir: Path, **environ: str) -> FakeTestOp
 def test_recorded_cassette_replays_the_same_triage(tmp_path: Path) -> None:
     fixture = default_launch()
     fake = _record(fixture, tmp_path / "cassette")
-    settings = Settings.load(project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example"), environ=ENVIRON)
+    settings = Settings.load(
+        project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example"),
+        environ=ENVIRON,
+    )
 
     cassette = load_cassette(tmp_path / "cassette")
     with replay(cassette):
@@ -72,7 +84,12 @@ def test_record_under_an_endpoint_prefix(tmp_path: Path) -> None:
         return fake.handle(httpx.Request(request.method, request.url.copy_with(path=path),
                                          headers=request.headers, content=request.content))
 
-    settings = Settings.load(project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example"), environ={**ENVIRON, "ALLURE_ENDPOINT": "https://testops.example/testops"})
+    settings = Settings.load(
+        project_root=skill_fixtures.allow_testops(
+            tmp_path, "https://testops.example", endpoint="https://testops.example/testops",
+        ),
+        environ=ENVIRON,
+    )
     record(777, tmp_path / "cassette", settings,
            inner=lambda verify: httpx.MockTransport(behind_proxy))
     cassette = load_cassette(tmp_path / "cassette")
@@ -96,7 +113,10 @@ def test_repeated_last_page_without_totals_is_not_recorded(tmp_path: Path) -> No
         return original(arguments)
 
     fake._find = find  # type: ignore[method-assign]
-    settings = Settings.load(project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example"), environ=ENVIRON)
+    settings = Settings.load(
+        project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example"),
+        environ=ENVIRON,
+    )
     record(777, tmp_path / "cassette", settings,
            inner=lambda verify: httpx.MockTransport(fake.handle))
 
@@ -110,7 +130,13 @@ def test_record_refuses_a_non_empty_directory(tmp_path: Path) -> None:
     fake = FakeTestOps(default_launch())
 
     with pytest.raises(FileExistsError):
-        record(777, tmp_path / "cassette", Settings.load(project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example"), environ=ENVIRON),
+        settings = Settings.load(
+            project_root=skill_fixtures.allow_testops(
+                tmp_path, "https://testops.example", endpoint="https://testops.example",
+            ),
+            environ=ENVIRON,
+        )
+        record(777, tmp_path / "cassette", settings,
                inner=lambda verify: httpx.MockTransport(fake.handle))
     assert fake.requests == []  # отказ до обращения к TestOps
 

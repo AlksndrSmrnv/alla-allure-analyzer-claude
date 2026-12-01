@@ -2,6 +2,20 @@
 
 ## 1 декабря 2026
 
+- Усилены ограничения безопасности для токена TestOps, адреса сервера и git:
+  - `ALLURE_TOKEN` больше не читается из переменных окружения — токен берётся исключительно из
+    системного хранилища ключей ОС (`alla_skill.py token set`); если ранее токен передавался через
+    окружение, сохраните его в системном хранилище ОС;
+  - адрес TestOps (`ALLURE_ENDPOINT` и `ALLURE_MCP_URL`) больше не читается из переменных окружения
+    и задаётся только в `.qwen/alla.env`, `[testops]` проектного `alla-extensions/config.toml`
+    (`endpoint` / `mcp_url`) или общем `~/.qwen/alla.env` (проверка `[testops].allowed_origins`
+    сохраняется);
+  - выгрузка правок `git-publish` теперь требует явного списка разрешённых URL в
+    `[git-publish].allowed_remotes` файла `alla-extensions/config.toml` (пустой список запрещает
+    `git push`; проверяются все fetch и push URL выбранного remote);
+  - все запуски `git` выполняются с запретом внешних протоколов (`protocol.allow=never`,
+    `protocol.ext.allow=never`, `GIT_ALLOW_PROTOCOL`);
+  - версия расширения в `qwen-extension.json` поднята до `1.0.3`.
 - Автоопределение проекта TestOps по MCP и разбор без правки `.qwen/alla.env`:
   - в `ALLURE_PROJECT_ID` можно указать просто список номеров проектов (`5,7,12`) или прежние пары
     `модуль=номер` (`orders=5,payments/api=7`) — при нескольких проектах Алла сама находит нужный

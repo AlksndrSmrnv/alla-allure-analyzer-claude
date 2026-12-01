@@ -374,17 +374,28 @@ def fix_file(paths: ws.RunPaths, file_id: str) -> str:
         return ""
 
 
+_SAFE_LOCAL_GIT = (
+    "-c", "protocol.allow=never",
+    "-c", "protocol.ext.allow=never",
+    "-c", "protocol.file.allow=never",
+)
+
+
+def _safe_git_env() -> dict[str, str]:
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""}
+
+
 def git_head_matches(project_root: Path, source: str, data: bytes) -> bool:
     """Содержимое ``data`` — то же, что версия файла в ``HEAD`` git, с фильтрами и концами строк
     git (``hash-object --path`` применяет autocrlf и clean-фильтры пути — ревью Grok); git не
     ответил — ``False``."""
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = _safe_git_env()
     try:
         stored = subprocess.run(
-            ["git", "-C", str(project_root), "rev-parse", "--verify", "-q", f"HEAD:./{source}"],
+            ["git", *_SAFE_LOCAL_GIT, "-C", str(project_root), "rev-parse", "--verify", "-q", f"HEAD:./{source}"],
             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL, env=env)
         given = subprocess.run(
-            ["git", "-C", str(project_root), "hash-object", f"--path={source}", "--stdin"],
+            ["git", *_SAFE_LOCAL_GIT, "-C", str(project_root), "hash-object", f"--path={source}", "--stdin"],
             input=data, capture_output=True, timeout=10, env=env)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -399,9 +410,9 @@ def git_clean(project_root: Path, source: PurePath) -> bool:
     """
     try:
         result = subprocess.run(
-            ["git", "-C", str(project_root), "status", "--porcelain", "--", source.as_posix()],
+            ["git", *_SAFE_LOCAL_GIT, "-C", str(project_root), "status", "--porcelain", "--", source.as_posix()],
             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env=_safe_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -412,9 +423,9 @@ def _git_status(project_root: Path, source: PurePath) -> str:
     """``clean`` | ``dirty`` | ``none`` (проект не в git) | ``unknown`` (git не ответил)."""
     try:
         result = subprocess.run(
-            ["git", "-C", str(project_root), "status", "--porcelain", "--", source.as_posix()],
+            ["git", *_SAFE_LOCAL_GIT, "-C", str(project_root), "status", "--porcelain", "--", source.as_posix()],
             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env=_safe_git_env(),
         )
     except FileNotFoundError:
         return "none"  # git не установлен — сверять не с чем

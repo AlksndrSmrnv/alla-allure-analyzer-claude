@@ -218,8 +218,14 @@ def test_bundled_git_publish_manifest_is_valid() -> None:
     assert extension.agent_name == "alla-git-publish"
     assert [hook.event for hook in extension.hooks] == ["after_apply", "after_revert"]
     assert set(extension.actions) == {"publish"}
-    assert extension.settings == {"remote": "origin", "branch_prefix": "alla/", "base": "HEAD",
-                                  "confirm": True}  # push — только после «да»
+    assert extension.settings == {
+        "remote": "origin",
+        "allowed_remotes": [],
+        "branch_prefix": "alla/",
+        "base": "HEAD",
+        "confirm": True,  # push — только после «да»
+        "allow_local": False,
+    }
 
 
 @pytest.mark.parametrize(("change", "error"), [

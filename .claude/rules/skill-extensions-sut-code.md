@@ -35,7 +35,8 @@ paths:
   обрывает команду на 120 с (`SHELL_COMMAND_TIMEOUT_MS`, исходники Qwen Code 0.25).
 - Ссылки (`check_url`): https/http/ssh и `git@host:path`; без пароля в URL, без `::`, без
   ведущего «-»; локальный путь — только `allow_local` (тесты, стенд). git — с
-  `protocol.ext.allow=never`, `GIT_TERMINAL_PROMPT=0`, ssh `BatchMode=yes`, если в процессе
+  `protocol.allow=never`, `protocol.ext.allow=never`, `GIT_ALLOW_PROTOCOL`,
+  `GIT_TERMINAL_PROMPT=0`, ssh `BatchMode=yes`, если в процессе
   скрипта не задан `GIT_SSH_COMMAND` и в git нет `core.sshCommand`. Родительский
   `GIT_SSH_COMMAND` через `run_script` не наследуется; `SSH_AUTH_SOCK` сохраняется.
 - Ревизия (`prepare.choose_revision`): `--param ref=X` (или `имя=X` для одного репозитория) →

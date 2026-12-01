@@ -826,9 +826,10 @@ def _prepare_settings(project_root: Path) -> Settings | int:
         print("STATUS: error")
         print(f"Ошибка конфигурации: {exc}")
         print(
-            f"Пользователю нужно проверить несекретные настройки {shown} по образцу .env.example, "
-            f"сохранить токен в системном хранилище ОС командой {ws.skill_command('token', 'set')} "
-            "или задать переменные окружения ALLURE_ENDPOINT и ALLURE_TOKEN (для CI). "
+            f"Пользователю нужно проверить несекретные настройки {shown} по образцу .env.example "
+            "(адрес TestOps можно задать в alla.env или [testops].endpoint в "
+            "alla-extensions/config.toml) и сохранить токен в системном хранилище ОС командой "
+            f"{ws.skill_command('token', 'set')}. "
             + USER_ACTION_NOTE
         )
         return 2
@@ -2980,7 +2981,10 @@ def cmd_check(project_root: Path, reports_dir: Path) -> int:
     elif fallback.is_file():
         env_status = f"Файл настроек: {fallback} — есть (общий для пользователя; проектного {env_file} нет)"
     else:
-        env_status = f"Файл настроек: {env_file} — нет (значения берутся из переменных окружения)"
+        env_status = (
+            f"Файл настроек: {env_file} — нет "
+            "(адрес TestOps задаётся в alla.env или alla-extensions/config.toml)"
+        )
     lines = [
         f"Python: {sys.version.split()[0]} ({sys.executable})",
         f"Проект автотестов: {project_root}",
@@ -2995,9 +2999,9 @@ def cmd_check(project_root: Path, reports_dir: Path) -> int:
         print("STATUS: error")
         print(*lines, sep="\n")
         print(f"Ошибка конфигурации: {exc}")
-        print(f"Несекретные настройки — в {env_file}; токен сохраняется командой "
-              f"{ws.skill_command('token', 'set')} (или --scope user) "
-              "или передаётся окружением CI. " + USER_ACTION_NOTE)
+        print(f"Несекретные настройки — в {env_file} (адрес TestOps также можно задать в "
+              "alla-extensions/config.toml в [testops]); токен сохраняется командой "
+              f"{ws.skill_command('token', 'set')} (или --scope user). " + USER_ACTION_NOTE)
         return 2
     lines += [
         f"ALLURE_ENDPOINT: {settings.endpoint}",
@@ -3077,6 +3081,7 @@ def cmd_token(args: argparse.Namespace, project_root: Path) -> int:
             project_root / ".env",
             project_root / ".qwen" / ".env",
             ws.project_env_file(project_root),
+            ws.qwen_home() / ".env",
             ws.user_env_file(),
         ):
             if path not in candidates:
@@ -3085,13 +3090,12 @@ def cmd_token(args: argparse.Namespace, project_root: Path) -> int:
             for candidate in candidates:
                 if candidate.is_file():
                     reject_plaintext_token(candidate.read_text(encoding="utf-8-sig"))
-            status = token_status(project_root, os.environ)
+            status = token_status(project_root)
         except ConfigurationError as exc:
             print("STATUS: error")
             print(exc)
             return 2
         source_labels = {
-            "env": "переменная окружения ALLURE_TOKEN (CI)",
             "keyring:workspace": "системное хранилище ОС (workspace)",
             "keyring:user": "системное хранилище ОС (user)",
             "": "не задан",
@@ -3102,10 +3106,9 @@ def cmd_token(args: argparse.Namespace, project_root: Path) -> int:
         if status.backend_available:
             print(f"Хранилище ОС (keyring): {status.backend}")
         else:
-            print("Хранилище ОС (keyring): недоступно (можно передать ALLURE_TOKEN через окружение CI)")
+            print("Хранилище ОС (keyring): недоступно")
         print(f"Запись workspace: {'есть' if status.has_workspace else 'нет'}")
         print(f"Запись user: {'есть' if status.has_user else 'нет'}")
-        print(f"Переменная окружения ALLURE_TOKEN: {'задана' if status.has_env else 'нет'}")
         return 0
 
     if args.token_command == "delete":

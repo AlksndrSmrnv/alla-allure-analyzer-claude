@@ -710,6 +710,12 @@ def build_project(work: Path, endpoint: str, venv: Path | None, knowledge: str =
     # команды и субагенты расширений поставляются самим расширением Qwen Code.
     if extensions:
         config = "enabled = [" + ", ".join(f'"{name}"' for name in extensions) + "]\n"
+        if "git-publish" in extensions:
+            config += (
+                "\n[git-publish]\n"
+                f"allowed_remotes = [{json.dumps(str(project / STAND_REMOTE))}]\n"
+                "allow_local = true\n"
+            )
         if sut_repo:
             config += (f'\n[sut-code]\nrepos = ["orders={project / STAND_SUT}"]\n'
                        "allow_local = true\n")
@@ -2601,14 +2607,12 @@ def run_case(case_id: str, output: Path, *, model: str | None, max_wall: str,
         used_skill = fingerprint(ext_dir, skill_files(ext_dir))
         stored_token = False
         try:
-            if scenario.secure_credentials:
+            if scenario.secure_credentials or (scenario.env_ready and scenario.setup_ready):
                 try:
                     store_stand_token(work, project, ext_dir, venv, TOKEN)
                 except QwenCredentialUnavailable as error:
                     return not_run_case(case_id, attempt, str(error))
                 stored_token = True
-            elif scenario.env_ready:
-                secret_env = {**secret_env, "ALLURE_TOKEN": TOKEN}
             session: str | None = None
             for number, prompt in enumerate(turns, start=1):
                 trace_path = case_dir / f"trace-{number}.jsonl"

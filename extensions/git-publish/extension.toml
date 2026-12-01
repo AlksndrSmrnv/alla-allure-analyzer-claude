@@ -9,10 +9,12 @@ api = 1
 timeout = 300
 
 [settings]
-remote = "origin"         # куда пушить
+remote = "origin"         # имя remote в git, куда пушить
+allowed_remotes = []      # разрешённые URL remote для push (пусто — выгрузка запрещена)
 branch_prefix = "alla/"   # ветка: <prefix><прогон>-problem-<N>
 base = "HEAD"             # от какого коммита ветка: HEAD — текущий коммит инженера
 confirm = true            # false — выгружать без вопроса пользователю
+allow_local = false       # локальные пути remote — только для тестов и стенда
 
 [[hooks]]
 event = "after_apply"

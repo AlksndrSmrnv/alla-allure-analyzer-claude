@@ -18,6 +18,9 @@ port=8777
 server_pid=""
 cleanup() {
   if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; fi
+  if [ -n "${entry:-}" ] && [ -d "${project:-}" ]; then
+    python3 "$entry" token delete --project-root "$project" >/dev/null 2>&1 || true
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -138,8 +141,9 @@ done
 token=$(.venv/bin/python -c "import sys; sys.path.insert(0, sys.argv[1]); import skill_fake_testops as f; print(f.TOKEN)" \
   "$repo/tests")
 printf 'ALLURE_ENDPOINT=http://127.0.0.1:%s\nALLURE_PROJECT_ID=5\n' "$port" > ".qwen/alla.env"
-export ALLURE_TOKEN="$token"
 printf '[testops]\nallowed_origins = ["http://127.0.0.1:%s"]\n' "$port" > alla-extensions/config.toml
+printf '%s' "$token" | python3 "$entry" token set --stdin | tee "$work/token-set.log"
+expect_status saved "$work/token-set.log"
 python3 "$entry" check | tee "$work/check.log"
 expect_status ready "$work/check.log"
 

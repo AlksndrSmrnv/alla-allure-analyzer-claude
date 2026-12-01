@@ -1175,14 +1175,29 @@ def test_attachment_decoding(content: str, mime: str | None, expected: bytes) ->
 # --- настройки -----------------------------------------------------------------------------
 
 
-def test_mcp_url_setting(tmp_path: Path) -> None:
-    skill_fixtures.allow_testops(tmp_path, "https://testops.example", "https://mcp.example")
-    base = {"ALLURE_ENDPOINT": "https://testops.example/", "ALLURE_TOKEN": "t"}
-    assert Settings.load(project_root=tmp_path, environ=base).mcp_endpoint == "https://testops.example/api/mcp"
-    own = Settings.load(project_root=tmp_path, environ={**base, "ALLURE_MCP_URL": "https://mcp.example/x"})
+def test_mcp_url_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, "t")
+    skill_fixtures.allow_testops(
+        tmp_path, "https://testops.example", "https://mcp.example",
+        endpoint="https://testops.example/",
+    )
+    assert Settings.load(project_root=tmp_path, environ={}).mcp_endpoint == "https://testops.example/api/mcp"
+    # Env ALLURE_MCP_URL is ignored.
+    ignored = Settings.load(project_root=tmp_path, environ={"ALLURE_MCP_URL": "https://mcp.example/env"})
+    assert ignored.mcp_endpoint == "https://testops.example/api/mcp"
+    # File / config.toml MCP URL is accepted.
+    skill_fixtures.allow_testops(
+        tmp_path, "https://testops.example", "https://mcp.example",
+        endpoint="https://testops.example/", mcp_url="https://mcp.example/x",
+    )
+    own = Settings.load(project_root=tmp_path, environ={})
     assert own.mcp_endpoint == "https://mcp.example/x"
+    skill_fixtures.allow_testops(
+        tmp_path, "https://testops.example", "https://mcp.example",
+        endpoint="https://testops.example/", mcp_url="mcp.example",
+    )
     with pytest.raises(ConfigurationError, match="ALLURE_MCP_URL"):
-        Settings.load(project_root=tmp_path, environ={**base, "ALLURE_MCP_URL": "mcp.example"})
+        Settings.load(project_root=tmp_path, environ={})
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -1193,18 +1208,23 @@ def test_mcp_url_setting(tmp_path: Path) -> None:
     ("orders=5, payments/api=7,", (ProjectRef("orders", 5), ProjectRef("payments/api", 7))),
     ("\\services\\orders\\=5,smoke=5", (ProjectRef("services/orders", 5), ProjectRef("smoke", 5))),
 ])
-def test_project_id_setting(raw: str, expected: tuple[ProjectRef, ...], tmp_path: Path) -> None:
-    skill_fixtures.allow_testops(tmp_path, "https://testops.example")
-    base = {"ALLURE_ENDPOINT": "https://testops.example", "ALLURE_TOKEN": "t"}
-    assert Settings.load(project_root=tmp_path, environ={**base, "ALLURE_PROJECT_ID": raw}).projects == expected
+def test_project_id_setting(
+    raw: str, expected: tuple[ProjectRef, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, "t")
+    skill_fixtures.allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example")
+    assert Settings.load(project_root=tmp_path, environ={"ALLURE_PROJECT_ID": raw}).projects == expected
 
 
 @pytest.mark.parametrize("raw", ["x", "0", "orders=", "=5", "orders=x", "a=1,a=2", "../x=1",
                                  "a/../b=1", "5,orders=6", "²", ","])
-def test_wrong_project_id_setting_is_named(raw: str, tmp_path: Path) -> None:
-    base = {"ALLURE_ENDPOINT": "https://testops.example", "ALLURE_TOKEN": "t"}
+def test_wrong_project_id_setting_is_named(
+    raw: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    skill_fixtures.use_memory_keyring(monkeypatch, "t")
+    skill_fixtures.allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example")
     with pytest.raises(ConfigurationError, match="ALLURE_PROJECT_ID"):
-        Settings.load(project_root=tmp_path, environ={**base, "ALLURE_PROJECT_ID": raw})
+        Settings.load(project_root=tmp_path, environ={"ALLURE_PROJECT_ID": raw})
 
 
 # --- проект TestOps --------------------------------------------------------------------------

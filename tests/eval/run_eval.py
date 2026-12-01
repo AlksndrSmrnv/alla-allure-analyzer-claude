@@ -99,8 +99,12 @@ def run_prepare(fixture: LaunchFixture, workdir: Path) -> PreparedRun:
     (project / ".git").mkdir(parents=True)
     policy = project / "alla-extensions" / "config.toml"
     policy.parent.mkdir()
-    policy.write_text('[testops]\nallowed_origins = ["https://testops.example"]\n',
-                      encoding="utf-8")
+    policy.write_text(
+        '[testops]\n'
+        'endpoint = "https://testops.example"\n'
+        'allowed_origins = ["https://testops.example"]\n',
+        encoding="utf-8",
+    )
     skill_dir = workdir / "skill"
     skill_dir.mkdir()
     reports = project / workspace.REPORTS_DIRNAME
@@ -113,11 +117,12 @@ def run_prepare(fixture: LaunchFixture, workdir: Path) -> PreparedRun:
         return data
 
     with pytest.MonkeyPatch.context() as monkeypatch:
+        import skill_fixtures
+
         for key in list(os.environ):
             if key.startswith("ALLURE_"):
                 monkeypatch.delenv(key)
-        monkeypatch.setenv("ALLURE_ENDPOINT", "https://testops.example")
-        monkeypatch.setenv("ALLURE_TOKEN", TOKEN)
+        skill_fixtures.use_memory_keyring(monkeypatch, TOKEN)
         # Проект кассеты; не записан — любой: фейк сверяет проект, только если знает свой.
         monkeypatch.setenv("ALLURE_PROJECT_ID", str(fixture.launch.get("projectId") or 1))
         monkeypatch.setattr(workspace, "SKILL_DIR", skill_dir)

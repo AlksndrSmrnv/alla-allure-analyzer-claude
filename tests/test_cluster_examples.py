@@ -31,7 +31,7 @@ def _roles(failures: list[FailedTestSummary]) -> list[tuple[str, int]]:
     return [(example.role, example.test_result_id) for example in cluster.examples]
 
 
-def test_same_assertion_with_different_server_errors_gets_both_shown(tmp_path) -> None:
+def test_same_assertion_with_different_server_errors_gets_both_shown(tmp_path, monkeypatch) -> None:
     import asyncio
 
     from alla_core.config import Settings
@@ -41,10 +41,13 @@ def test_same_assertion_with_different_server_errors_gets_both_shown(tmp_path) -
 
     case = same_assertion_two_npes()
     group = {test: g["id"] for g in case.labels["groups"] for test in g["tests"]}
-    from skill_fixtures import allow_testops
+    from skill_fixtures import allow_testops, use_memory_keyring
 
-    settings = Settings.load(project_root=allow_testops(tmp_path, "https://testops.example"), environ={"ALLURE_ENDPOINT": "https://testops.example",
-                                      "ALLURE_TOKEN": "token", "ALLURE_PROJECT_ID": "5"})
+    use_memory_keyring(monkeypatch, "token")
+    settings = Settings.load(
+        project_root=allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example"),
+        environ={"ALLURE_PROJECT_ID": "5"},
+    )
     with replay(case.fixture):
         data = asyncio.run(collect_launch(case.fixture.launch["id"], settings))
     assert data.clustering is not None

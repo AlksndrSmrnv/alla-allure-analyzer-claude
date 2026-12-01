@@ -12,6 +12,7 @@ from skill_fixtures import (  # noqa: F401
     nested_project_fixture,
     project_fixture,
     testops_fixture,
+    use_memory_keyring,
 )
 from skill_fake_testops import FULL_EXPAND, TOKEN, FakeTestOps, default_launch, green_launch
 
@@ -259,7 +260,7 @@ def test_auth_failure_reports_error(project: Path, monkeypatch, capsys) -> None:
 
 
 def test_missing_config_reports_error(project: Path, monkeypatch, capsys) -> None:
-    monkeypatch.delenv("ALLURE_TOKEN")
+    use_memory_keyring(monkeypatch, None)
     code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
     assert code == 2
     assert out.startswith("STATUS: error") and "ALLURE_TOKEN" in out

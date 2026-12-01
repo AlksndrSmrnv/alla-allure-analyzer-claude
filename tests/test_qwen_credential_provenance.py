@@ -64,15 +64,15 @@ def test_native_qwen_environment_provenance_reaches_settings(
     # Python receives precisely the environment created by real Qwen. It emits
     # observations only; neither the token nor environment contents reach logs.
     python_code = (
-        "import json, os, sys\n"
+        "import json, sys\n"
         f"sys.path.insert(0, {str(scripts)!r})\n"
         "from alla_core.config import Settings\n"
         "from alla_core.exceptions import ConfigurationError\n"
         "try:\n"
         "    settings = Settings.load(require_testops=False)\n"
-        "    outcome = {'accepted': bool(settings.token), 'source_rejected': False}\n"
+        "    outcome = {'accepted': bool(settings.token), 'plaintext_rejected': False}\n"
         "except ConfigurationError as error:\n"
-        "    outcome = {'accepted': False, 'source_rejected': 'получен Qwen' in str(error)}\n"
+        "    outcome = {'accepted': False, 'plaintext_rejected': 'ALLURE_TOKEN в .env запрещён' in str(error)}\n"
         "print(json.dumps(outcome))\n"
     )
     javascript = (
@@ -91,4 +91,4 @@ def test_native_qwen_environment_provenance_reaches_settings(
     assert result.returncode == 0
     assert SYNTHETIC_TOKEN not in result.stdout + result.stderr
     observed = json.loads(result.stdout)
-    assert observed == {"accepted": source == "exported", "source_rejected": source != "exported"}
+    assert observed == {"accepted": False, "plaintext_rejected": source == "home_dotenv"}

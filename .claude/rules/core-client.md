@@ -121,13 +121,17 @@ REST API TestOps у пользователей закрыт (решение по
 
 ## Настройки (`config.py`)
 
-`Settings` читает `<project>/.qwen/alla.env` (fallback — `<QWEN_HOME или ~/.qwen>/alla.env`, приоритет:
-переменные окружения > `.qwen/alla.env` > `<QWEN_HOME>/alla.env`), чужие ключи игнорирует.
-Непустой `ALLURE_TOKEN` в `.env`, `.qwen/.env`, `.qwen/alla.env` и `alla.env` запрещён
-даже при токене окружения. Токен берётся из непустой переменной окружения (CI), иначе — из
-системного хранилища ключей ОС через `keyring` (область `workspace` важнее `user`).
+`Settings` читает несекретные параметры из `<project>/.qwen/alla.env`, `<QWEN_HOME или ~/.qwen>/alla.env`
+и переменных окружения (`environ` > `.qwen/alla.env` > `<QWEN_HOME>/alla.env`), чужие ключи игнорирует.
+Адрес TestOps (`ALLURE_ENDPOINT`, `ALLURE_MCP_URL`) читается **только из файлов**:
+`<project>/.qwen/alla.env` > `[testops]` в `<project>/alla-extensions/config.toml` (`endpoint`, `mcp_url`) >
+`<QWEN_HOME или ~/.qwen>/alla.env` — переменные окружения для адреса игнорируются.
+Непустой `ALLURE_TOKEN` в `.env`, `.qwen/.env`, `.qwen/alla.env`, `$QWEN_HOME/.env` и `alla.env` запрещён.
+Переменная окружения `ALLURE_TOKEN` игнорируется: токен берётся **только** из
+системного хранилища ключей ОС через `keyring` (область `workspace` важнее `user`), и только после
+проверки адреса и политики `allowed_origins`.
 Границы значений — `BOUNDS` (ge/le). `load(require_testops=False)` — для команд без TestOps
-(`rerun`): адрес и токен не обязательны, хранилище не читается; запрет открытого токена
+(`rerun`): адрес, `config.toml` и токен не требуются, хранилище не читается; запрет открытого токена
 в `.env` остаётся.
 
 `credentials.py` хранит и читает `ALLURE_TOKEN` через Python-библиотеку `keyring`
@@ -140,17 +144,16 @@ REST API TestOps у пользователей закрыт (решение по
 системных бэкендов отклоняются с `ConfigurationError`. `ChainerBackend` распаковывается и
 фильтруется до обращения к методам хранилища, а вызовы идут напрямую к проверенным бэкендам
 (без fallback в файловые звенья). Токен без `\r`, `\n`, `\x00` и непустой; значение токена и
-сырые ошибки бэкенда не попадают в сообщения и логи. Происхождение `ALLURE_TOKEN` из
-`.env`/`settings.env` проверяется по служебной provenance Qwen; это не CI export. Проверка
+сырые ошибки бэкенда не попадают в сообщения и логи. Проверка
 raw деклараций не даёт скрыть токен пустым повтором ключа. Загрузчик `.env` вообще не добавляет
 `ALLURE_TOKEN` в результат. В `child_env.py` `PYTHON_KEYRING_BACKEND` исключается из
 наследуемого окружения дочерних процессов.
 
 | Переменная | Обязательная | По умолчанию | Описание |
 |---|:---:|---|---|
-| `ALLURE_ENDPOINT` | да | — | URL Allure TestOps без `/api` |
-| `ALLURE_TOKEN` | да | системное хранилище (`keyring`) | API token; env CI важнее `keyring`, в `.env` запрещён |
-| `ALLURE_MCP_URL` | нет | `""` | Адрес MCP-сервера TestOps; пусто — `<ALLURE_ENDPOINT>/api/mcp`; иначе `http(s)://` |
+| `ALLURE_ENDPOINT` | да | — | URL Allure TestOps без `/api`; только из `alla.env` или `[testops].endpoint` в `config.toml` (env игнорируется) |
+| `ALLURE_TOKEN` | да | системное хранилище (`keyring`) | API token; только системное хранилище ОС (`keyring`), в `.env` запрещён, env игнорируется |
+| `ALLURE_MCP_URL` | нет | `""` | Адрес MCP-сервера TestOps; пусто — `<ALLURE_ENDPOINT>/api/mcp`; иначе `http(s)://`; только из `alla.env` или `[testops].mcp_url` в `config.toml` |
 | `ALLURE_PROJECT_ID` | нет | `""` | Проект TestOps поиска результатов: `5`, список номеров для автоопределения `5,7,12` или по модулям `orders=5,payments/api=7` (`Settings.projects` → `ProjectRef`; номер > 0, модуль — папка без `..`, `\` → `/`, не повторяется; смешение чисел и пар — `ConfigurationError`) |
 | `ALLURE_REQUEST_TIMEOUT` | нет | `30` | HTTP timeout к TestOps |
 | `ALLURE_HTTP_RETRIES` | нет | `3` | Повторы вызовов MCP при 429/502/503/504 и сбоях сети (0–10) |
@@ -179,9 +182,9 @@ raw деклараций не даёт скрыть токен пустым по
 
 ## Политика адресов TestOps
 
-`Settings.load(project_root=...)` читает `[testops].allowed_origins` только из проектного
-`alla-extensions/config.toml`. Exact scheme+IDNA/lowercase host+effective port; IP canonical.
-Missing/empty/malformed deny. Env не расширяет policy. REST/MCP/auth проверяют origin на
-границе клиента даже для direct Settings, follow_redirects=False, 3xx — ошибка.
-`require_testops=False` (локальный rerun) policy не требует. Расширения сохраняют [testops]
-при изменении enabled. Recorder принимает --project-root для той же политики.
+`Settings.load(project_root=...)` читает `[testops]` (`allowed_origins`, опционально `endpoint`,
+`mcp_url`) только из проектного `alla-extensions/config.toml`. Exact scheme+IDNA/lowercase
+host+effective port; IP canonical. Missing/empty/malformed deny. Env не задаёт адрес и не
+расширяет policy. REST/MCP/auth проверяют origin на границе клиента даже для direct Settings,
+follow_redirects=False, 3xx — ошибка. `require_testops=False` (локальный rerun) policy не требует.
+Расширения сохраняют [testops] при изменении enabled. Recorder принимает --project-root для той же политики.

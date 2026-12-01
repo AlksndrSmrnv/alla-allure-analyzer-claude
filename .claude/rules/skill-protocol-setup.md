@@ -47,9 +47,10 @@ paths:
   Python-кэши в `.qwen/`. Окружение, `.qwen/alla.env` из образца и `.gitignore` готовит инженер.
 - `<project>/.qwen/alla.env` (fallback — `<QWEN_HOME или ~/.qwen>/alla.env`) содержит только несекретные настройки:
   непустой `ALLURE_TOKEN` запрещён в обоих файлах и в `.env` / `.qwen/.env`. `<extension>/.env` не читается (его перезаписывает `qwen extensions update`), при обнаружении там `ALLURE_*` `check` печатает предупреждение о переносе.
-  Токен хранится в системном хранилище ключей ОС через `keyring`: инженер сохраняет его
+  Адрес TestOps (`ALLURE_ENDPOINT`, `ALLURE_MCP_URL`) читается только из `alla.env` или `[testops]` в `alla-extensions/config.toml` (не из окружения).
+  Токен хранится исключительно в системном хранилище ключей ОС через `keyring`: инженер сохраняет его
   командой `python3 <extension>/scripts/alla_skill.py token set` (скрытый ввод или `--stdin`)
-  из корня проекта. Для общего токена — `--scope user`, для CI — окружение `ALLURE_TOKEN`.
+  из корня проекта (для общего токена — `--scope user`); переменная окружения `ALLURE_TOKEN` игнорируется.
   `setup` только показывает эти шаги, не устанавливает расширение и не спрашивает токен.
   `alla_skill.py` поддерживает универсальные PEP-508 маркеры `requirements.txt` (ограниченный
   разбор без `eval`: `python_full_version`, `python_version`, `sys_platform`, `os_name`,
