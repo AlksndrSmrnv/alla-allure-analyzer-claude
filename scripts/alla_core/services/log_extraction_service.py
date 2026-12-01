@@ -783,6 +783,8 @@ class LogExtractionService:
                     return
                 if att.id is not None:
                     await process(att, None)
+            if abort is not None:
+                return
             # Второй проход: общий лог скачивается заново (байты первого прохода не
             # держим) и отбирается по своим id; своих id нет — из него ничего.
             own_values = operation_values(own_ids)
@@ -790,6 +792,8 @@ class LogExtractionService:
                 if abort is not None:
                     return
                 await process(att, own_values)
+            if abort is not None:
+                return
             summary.operation_ids = sorted(f"{key}={value}" for key, value in own_ids)
             summary.operation_logs = [labels.get(att.id or -1, _attachment_label(att))
                                       for att in operation_logs]

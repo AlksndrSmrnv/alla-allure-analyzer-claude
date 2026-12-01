@@ -100,7 +100,8 @@ async def collect_launch(
             say(f"Скачиваю скриншоты тестов-примеров: {len(plan)}…")
             images = await fetch_images(client, plan, images_dir,
                                         max_bytes=settings.images_max_bytes,
-                                        concurrency=settings.logs_concurrency)
+                                        concurrency=settings.logs_concurrency,
+                                        warnings=warnings)
     return LaunchData(triage=triage, clustering=clustering, warnings=warnings, images=images)
 
 

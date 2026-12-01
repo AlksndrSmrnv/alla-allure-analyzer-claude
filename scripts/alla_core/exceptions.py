@@ -28,7 +28,8 @@ class McpError(AllaError):
     ``reason``: ``not_found`` — по адресу нет MCP (404); ``transport`` — сервер не принимает
     Streamable HTTP (405, старый SSE); ``no_tool`` — нет нужного инструмента; ``no_project`` —
     инструмент требует проект, а ``ALLURE_PROJECT_ID`` не задан; ``tool`` — инструмент вернул
-    ошибку; ``protocol`` — ответ не разобрать.
+    ошибку; ``response`` — некорректный или оборванный ответ отдельного вызова инструмента;
+    ``protocol`` — системная ошибка протокола или сеанса MCP.
     """
 
     def __init__(self, reason: str, message: str) -> None:
@@ -40,10 +41,12 @@ FATAL_MCP_REASONS = frozenset({"not_found", "transport", "no_tool", "no_project"
 
 
 def is_fatal_testops_error(exc: BaseException) -> bool:
-    """Системная ошибка доступа или протокола/сеанса TestOps: продолжать цикл запросов бессмысленно."""
+    """Системная ошибка доступа, политики или сеанса TestOps: продолжать цикл бессмысленно."""
     if isinstance(exc, AuthenticationError):
         return True
-    if isinstance(exc, AllureApiError) and exc.status_code in (401, 403):
+    if isinstance(exc, AllureApiError) and (
+        exc.status_code in (401, 403) or 300 <= exc.status_code < 400
+    ):
         return True
     if isinstance(exc, McpError) and exc.reason in FATAL_MCP_REASONS:
         return True

@@ -34,11 +34,14 @@ paths:
   страниц (`max_pages`) проверяется по первой странице: `PaginationLimitError` с
   `pages_needed`, подсказка `errors.py` называет нужное значение `ALLURE_MAX_PAGES`.
 - **Системные ошибки TestOps** (`is_fatal_testops_error`) прерывают пакетную выгрузку в
-  `TriageService`, `LogExtractionService`, `fetch_images` и `collect_launch`. При
-  `AuthenticationError`, HTTP 401/403 или `McpError` с причиной `not_found`, `transport`,
-  `no_tool`, `no_project` или `protocol` новые запросы для оставшихся тестов и вложений
-  не запускаются. Единичные ошибки HTTP 404, 5xx, сети (`0`) и `McpError(tool)` обрабатываются
-  с пропуском затронутого запроса в пакетных циклах.
+  `TriageService`, `LogExtractionService`, `fetch_images` и `collect_launch` (для триажа и
+  логов). При `AuthenticationError`, HTTP 3xx/401/403 или `McpError` с причиной `not_found`,
+  `transport`, `no_tool`, `no_project` или `protocol` новые запросы для оставшихся тестов и
+  вложений не запускаются. В `collect_launch` системная ошибка при необязательном
+  `fetch_images` (после готовой кластеризации) останавливает оставшиеся загрузки,
+  возвращает уже скачанные скриншоты и добавляет предупреждение без сброса прогона.
+  Единичные ошибки HTTP 404, 5xx, сети (`0`), `McpError(tool)` и `McpError(response)`
+  обрабатываются с пропуском затронутого запроса в пакетных циклах.
 - `hidden` results исключаются из статистики и анализа как retry/non-final, но до фильтрации
   связываются с финальными (`services/retry_linking.py`, шаг 5). Ключ — свой у каждой
   попытки (`attempt_key`), первое поле, значение которого у неё есть: `historyId`, затем

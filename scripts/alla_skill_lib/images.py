@@ -99,11 +99,14 @@ async def fetch_images(
     *,
     max_bytes: int,
     concurrency: int,
+    warnings: list[str] | None = None,
 ) -> dict[int, StagedImage]:
     """Скачать скриншоты во временную папку; id результата теста → файл.
 
     Пропускает слишком большие файлы, файлы другого формата и единичные сбои
-    скачивания или записи. Системная ошибка TestOps прерывает выгрузку.
+    скачивания или записи. Системная ошибка TestOps прерывает оставшиеся загрузки:
+    если передан ``warnings``, добавляет предупреждение и возвращает уже скачанные
+    изображения, иначе пробрасывает ошибку.
     """
     semaphore = asyncio.Semaphore(max(1, concurrency))
     staged: dict[int, StagedImage] = {}
@@ -150,7 +153,11 @@ async def fetch_images(
 
     await asyncio.gather(*(fetch(test, ref) for test, ref in plan))
     if abort is not None:
-        raise abort
+        if warnings is None:
+            raise abort
+        logger.warning("Скриншоты: загрузка прервана из-за ошибки TestOps: %s", abort)
+        prefix = "Скриншоты получены не полностью" if staged else "Скриншоты не получены"
+        warnings.append(f"{prefix}: {abort}")
     return staged
 
 

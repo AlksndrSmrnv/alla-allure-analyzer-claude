@@ -11,7 +11,8 @@ import httpx
 import pytest
 
 from skill_fixtures import project_fixture  # noqa: F401
-from skill_fake_testops import FakeTestOps, default_launch
+from skill_fake_testops import FakeTestOps, LaunchFixture, default_launch
+from alla_core.clients import mcp_client
 from alla_core.clients.mcp_client import TestOpsMcpClient
 from alla_core.config import Settings
 from alla_core.exceptions import AllureApiError, PaginationLimitError
@@ -97,6 +98,80 @@ def test_collect_launch_propagates_access_error_from_log_extraction(
         asyncio.run(collect_launch(LAUNCH, settings, project_id=5))
 
     assert error.value is denied
+
+
+def test_collect_launch_keeps_results_when_image_fetch_hits_fatal_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    fixture = LaunchFixture(
+        launch={"id": LAUNCH, "name": "images-partial", "projectId": 5},
+        results=[
+            {"id": 101, "name": "t1", "status": "failed",
+             "statusDetails": {"message": "AlphaFailure: database", "trace": "t1"}},
+            {"id": 102, "name": "t2", "status": "failed",
+             "statusDetails": {"message": "BetaFailure: payments", "trace": "t2"}},
+            {"id": 103, "name": "t3", "status": "failed",
+             "statusDetails": {"message": "GammaFailure: inventory", "trace": "t3"}},
+            {"id": 104, "name": "t4", "status": "failed",
+             "statusDetails": {"message": "DeltaFailure: shipping", "trace": "t4"}},
+        ],
+        attachments={
+            101: [{"id": 9901, "name": "screen-1.png", "contentType": "image/png"}],
+            102: [{"id": 9902, "name": "screen-2.png", "contentType": "image/png"}],
+            103: [{"id": 9903, "name": "screen-3.png", "contentType": "image/png"}],
+            104: [{"id": 9904, "name": "evict.log", "contentType": "text/plain"}],
+        },
+        contents={9901: png, 9902: png, 9903: png, 9904: b"x" * len(png)},
+    )
+
+    class _DropSessionOnSecondImageRefetch(FakeTestOps):
+        def __init__(self) -> None:
+            super().__init__(fixture)
+            self.seen_expand: set[str] = set()
+            self.image_refetches: list[str] = []
+            self.failed_aql: str | None = None
+
+        def handle(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/mcp":
+                message = json.loads(request.content)
+                if message.get("method") == "tools/call":
+                    args = message["params"]["arguments"]
+                    aql = str(args.get("aql", ""))
+                    if aql.startswith("id = ") and args.get("expand"):
+                        if aql in self.seen_expand:
+                            self.image_refetches.append(aql)
+                            if len(self.image_refetches) >= 2:
+                                if self.failed_aql is None:
+                                    self.failed_aql = aql
+                                return httpx.Response(404)
+                        else:
+                            self.seen_expand.add(aql)
+            return super().handle(request)
+
+    fake = _DropSessionOnSecondImageRefetch()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(mcp_client, "CONTENT_BUDGET_BYTES", len(png))
+    settings = Settings(
+        endpoint="https://testops.example",
+        token="t",
+        allowed_origins=("https://testops.example",),
+        detail_concurrency=1,
+        logs_concurrency=1,
+    )
+
+    data = asyncio.run(collect_launch(LAUNCH, settings, images_dir=tmp_path, project_id=5))
+
+    assert len(data.triage.failed_tests) == 4
+    assert data.clustering is not None and len(data.clustering.clusters) == 4
+    assert len(fake.image_refetches) == 3
+    first_id = int(fake.image_refetches[0].removeprefix("id = "))
+    assert fake.failed_aql is not None
+    assert fake.image_refetches == [f"id = {first_id}", fake.failed_aql, fake.failed_aql]
+    assert list(data.images) == [first_id]
+    assert data.images[first_id].path.read_bytes() == png
+    assert any("Скриншоты получены не полностью" in warning and "HTTP 404" in warning
+               for warning in data.warnings)
 
 
 class _UnstableTestOps(FakeTestOps):

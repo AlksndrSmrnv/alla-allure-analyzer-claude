@@ -392,7 +392,6 @@ class TestOpsMcpClient:
         metas: dict[int, AttachmentMeta] = {}
         contents: dict[int, bytes] = {}
         missing: set[int] = set()
-        cache_updates: list[tuple[int, bytes | None]] = []
         attachments = raw.get("attachments")
         entries = (
             [(key, value) for key, value in attachments.items()] if isinstance(attachments, dict)
@@ -405,12 +404,13 @@ class TestOpsMcpClient:
                 continue
             attachment_id, meta, data = parsed
             metas[attachment_id] = meta
-            cache_updates.append((attachment_id, data))
             if data is None:
                 contents.pop(attachment_id, None)
                 missing.add(attachment_id)
             else:
                 missing.discard(attachment_id)
+                # При повторе id сохраняем порядок последнего вхождения для LRU.
+                contents.pop(attachment_id, None)
                 contents[attachment_id] = data
         steps = [_step(item, metas) for item in _scenario_steps(raw.get("scenario"))]
         before, after = _fixtures(raw.get("fixtures"))
@@ -420,17 +420,27 @@ class TestOpsMcpClient:
                 if key not in ("scenario", "fixtures", "attachments")}
         full = _FullResult(_result(body), steps, list(metas.values()))
 
+        previous = self._full.get(test_result_id)
+        removed = (
+            {
+                att.id for att in previous.attachments
+                if att.id is not None and att.id not in metas
+                and self._owner.get(att.id) == test_result_id
+            }
+            if previous is not None else set()
+        )
         self._owner.update(dict.fromkeys(metas, test_result_id))
         self._missing_content.difference_update(metas)
         self._missing_content.update(missing)
-        # Порядок записей и удалений влияет на LRU, в том числе при повторе id.
-        for attachment_id, data in cache_updates:
-            if data is None:
-                old = self._contents.pop(attachment_id, None)
-                if old is not None:
-                    self._contents_size -= len(old)
-            else:
-                self._remember_content(attachment_id, data)
+        self._missing_content.update(removed)
+        # Сначала удаляем отсутствующие/исчезнувшие, затем пишем финальные байты в порядке LRU:
+        # промежуточный дубликат без итогового содержимого не вытеснит чужие записи кеша.
+        for attachment_id in missing | removed:
+            old = self._contents.pop(attachment_id, None)
+            if old is not None:
+                self._contents_size -= len(old)
+        for attachment_id, data in contents.items():
+            self._remember_content(attachment_id, data)
         self._full[test_result_id] = full
         return full, contents
 
@@ -574,11 +584,14 @@ class TestOpsMcpClient:
                 if resp.status_code < 300 and request_id is not None and text.strip():
                     reply = _json_reply(text, request_id)
                 return _Exchange(resp.status_code, resp.headers, text, reply)
-            reply = await self._read_sse(resp, request_id, headers)
+            reply = await self._read_sse(
+                resp, request_id, headers, per_call=message.get("method") == "tools/call",
+            )
             return _Exchange(resp.status_code, resp.headers, "", reply)
 
     async def _read_sse(
         self, resp: httpx.Response, request_id: int | None, headers: dict[str, str],
+        *, per_call: bool = False,
     ) -> dict[str, Any] | None:
         data: list[str] = []
 
@@ -611,7 +624,8 @@ class TestOpsMcpClient:
         found = await event_done()
         if found is not None or request_id is None:
             return found
-        raise McpError("protocol", f"в потоке SSE нет ответа на запрос {request_id}")
+        reason = "response" if per_call else "protocol"
+        raise McpError(reason, f"в потоке SSE нет ответа на запрос {request_id}")
 
     async def _answer_server(self, message: dict[str, Any], headers: dict[str, str]) -> None:
         """Ответ на запрос сервера в потоке: ``ping`` — пустой результат, прочее — нет метода."""
@@ -674,10 +688,11 @@ def _json_reply(text: str, request_id: int) -> dict[str, Any]:
 def tool_payload(result: object, label: str = FIND_RESULTS_TOOL) -> Any:
     """Данные из результата ``tools/call``: ``structuredContent``, иначе JSON текста.
 
-    ``isError`` — ``McpError(tool)`` с текстом сервера, не JSON — ``McpError(protocol)``.
+    ``isError`` — ``McpError(tool)`` с текстом сервера, не JSON или не словарь —
+    ``McpError(response)``.
     """
     if not isinstance(result, dict):
-        raise McpError("protocol", f"{label}: ответ без result")
+        raise McpError("response", f"{label}: ответ без result")
     text = "\n".join(
         str(item.get("text", "")) for item in result.get("content") or []
         if isinstance(item, dict) and item.get("type") == "text"
@@ -690,7 +705,7 @@ def tool_payload(result: object, label: str = FIND_RESULTS_TOOL) -> Any:
     try:
         return json.loads(text)
     except ValueError:
-        raise McpError("protocol", f"{label}: ответ не JSON: {text[:200]}") from None
+        raise McpError("response", f"{label}: ответ не JSON: {text[:200]}") from None
 
 
 def tool_items(result: object) -> list[dict[str, Any]]:

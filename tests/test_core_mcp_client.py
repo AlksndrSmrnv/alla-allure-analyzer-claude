@@ -259,15 +259,93 @@ def test_bad_token_is_a_token_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(("error", "fatal"), [
     (AuthenticationError("denied"), True),
-    *((AllureApiError(status, "error", "mcp"), True) for status in (401, 403)),
+    *((AllureApiError(status, "error", "mcp"), True) for status in (302, 307, 401, 403)),
     *((AllureApiError(status, "error", "mcp"), False) for status in (0, 404, 503)),
     *((McpError(reason, "error"), True)
       for reason in ("not_found", "transport", "no_tool", "no_project", "protocol")),
-    (McpError("tool", "error"), False),
+    *((McpError(reason, "error"), False) for reason in ("tool", "response")),
     (RuntimeError("error"), False),
 ])
 def test_is_fatal_testops_error(error: BaseException, fatal: bool) -> None:
     assert exceptions.is_fatal_testops_error(error) is fatal
+
+
+def test_triage_stops_queued_results_after_redirect_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = default_launch()
+    fixture.results = [{"id": result_id, "status": "failed"} for result_id in (201, 202, 203)]
+    fake = FakeTestOps(fixture)
+    redirected: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        if message.get("method") == "tools/call":
+            aql = message["params"]["arguments"]["aql"]
+            if aql.startswith("id = "):
+                redirected.append(aql)
+                return httpx.Response(302, headers={"Location": "https://sso.example/login"})
+        return fake.handle(request)
+
+    _install(monkeypatch, handle)
+    settings = _settings(detail_concurrency=1)
+
+    with pytest.raises(AllureApiError, match="перенаправление") as error:
+        _run(settings, lambda client: TriageService(client, settings).analyze_launch(777))
+
+    assert error.value.status_code == 302
+    assert redirected == ["id = 201"]
+
+
+@pytest.mark.parametrize("kind", ["truncated_sse", "non_json_tool"])
+def test_triage_skips_single_bad_tool_response_and_keeps_others(
+    monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    fixture = default_launch()
+    fixture.results = [{"id": 201, "status": "failed"}, {"id": 202, "status": "failed"}]
+    fixture.details[202] = {
+        "id": 202,
+        "status": "failed",
+        "scenario": {"steps": [{"name": "Step 202", "status": "failed",
+                                "statusDetails": {"message": "boom", "trace": "trace-202"}}]},
+    }
+    fake = FakeTestOps(fixture)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        if message.get("method") == "tools/call":
+            args = message["params"]["arguments"]
+            if args["aql"] == "id = 201" and args.get("expand"):
+                if kind == "truncated_sse":
+                    return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                          content=b": keep-alive\n\n")
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"content": [{"type": "text", "text": "not-json"}]},
+                })
+        return fake.handle(request)
+
+    _install(monkeypatch, handle)
+    settings = _settings(detail_concurrency=1)
+    report = _run(settings, lambda client: TriageService(client, settings).analyze_launch(777))
+
+    assert report.fetch.execution_failed == 1
+    by_id = {item.test_result_id: item for item in report.failed_tests}
+    assert by_id[202].status_message == "boom" and by_id[202].status_trace == "trace-202"
+
+
+def test_truncated_sse_during_initialize_is_protocol_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, lambda request: httpx.Response(
+        200, headers={"Content-Type": "text/event-stream"}, content=b": empty\n\n",
+    ))
+
+    with pytest.raises(McpError, match="SSE") as error:
+        _run(_settings(), lambda client: client.connect())
+
+    assert error.value.reason == "protocol"
 
 
 def test_triage_stops_queued_results_after_session_recovery_fails(
@@ -762,6 +840,7 @@ def test_full_refetch_updates_missing_content_and_cache_size(monkeypatch: pytest
         "1": {"name": "evicted.log", "contentType": "text/plain", "content": "a" * 10},
         "2": {"name": "cached.log", "contentType": "text/plain", "content": "b" * 10},
         "4": {"name": "empty.log", "contentType": "text/plain", "content": None},
+        "5": {"name": "vanished.log", "contentType": "text/plain", "content": "d" * 10},
     }
     fixture = _full_fixture({"attachments": attachments})
     fixture.details[102] = {"id": 102, "attachments": {
@@ -771,19 +850,22 @@ def test_full_refetch_updates_missing_content_and_cache_size(monkeypatch: pytest
     fake.install(monkeypatch)
 
     async def action(client: TestOpsMcpClient) -> None:
-        client.content_budget = 20
+        client.content_budget = 30
         await client.get_attachments_for_test_result(101)
         await client.get_attachments_for_test_result(102)
         assert await client.get_attachment_content(2) == b"b" * 10
+        assert await client.get_attachment_content(5) == b"d" * 10
 
         del attachments["1"]
+        del attachments["5"]
         attachments["2"]["content"] = None
         attachments["4"]["content"] = ""
-        for attachment_id in (1, 2, 1):
+        for attachment_id in (1, 2, 5, 1, 5):
             with pytest.raises(AllureApiError) as error:
                 await client.get_attachment_content(attachment_id)
             assert error.value.status_code == 404
         assert await client.get_attachment_content(4) == b""
+        assert 5 not in client._contents and 5 in client._missing_content
         assert client._contents_size == 10
 
     _run(_settings(), action)
@@ -795,17 +877,18 @@ def test_duplicate_attachment_content_on_refetch(
     monkeypatch: pytest.MonkeyPatch, missing_last: bool,
 ) -> None:
     meta = {"id": 1, "name": "duplicate.log", "contentType": "text/plain"}
-    fixture = _full_fixture({"attachments": [
-        {**meta, "content": "first"},
-        {"id": 2, "name": "other.log", "contentType": "text/plain", "content": "other"},
-    ]})
+    fixture = _full_fixture({"attachments": [{**meta, "content": "first"}]})
+    fixture.details[102] = {"id": 102, "attachments": {
+        "2": {"name": "other.log", "contentType": "text/plain", "content": "other"},
+    }}
     fake = FakeTestOps(fixture)
     fake.install(monkeypatch)
 
     async def action(client: TestOpsMcpClient) -> None:
         client.content_budget = 5
         await client.get_attachments_for_test_result(101)
-        assert 1 not in client._contents  # вытеснено вторым вложением
+        await client.get_attachments_for_test_result(102)
+        assert 1 not in client._contents  # вытеснено вложением другого результата
 
         with_content = {**meta, "content": "final"}
         fixture.details[101]["attachments"] = (
@@ -820,9 +903,12 @@ def test_duplicate_attachment_content_on_refetch(
                 assert await client.get_attachment_content(1) == b"final"
         assert (1 in client._missing_content) is missing_last
         assert client._contents.get(1) == (None if missing_last else b"final")
+        # Промежуточный дубликат с content не должен вытеснять чужой кеш при missing-last.
+        assert client._contents.get(2) == (b"other" if missing_last else None)
+        assert client._contents_size == 5
 
     _run(_settings(), action)
-    assert [call["aql"] for call in fake.calls] == ["id = 101"] * 2
+    assert [call["aql"] for call in fake.calls] == ["id = 101", "id = 102", "id = 101"]
 
 
 @pytest.mark.parametrize("refetch", [False, True], ids=["initial-fetch", "evicted-refetch"])
@@ -923,6 +1009,9 @@ def test_log_extraction_stops_after_session_recovery_fails(
 
     _install(monkeypatch, handle)
 
+    summaries = [_failed_summary(result_id) for result_id in result_ids]
+    summaries[0].status_message = "operUID=op-123"
+
     async def action(client: TestOpsMcpClient) -> None:
         nonlocal unavailable
         if attachment_name is not None:
@@ -931,7 +1020,7 @@ def test_log_extraction_stops_after_session_recovery_fails(
                 await client.get_attachments_for_test_result(result_id)
         unavailable = True
         service = LogExtractionService(client, LogExtractionConfig(concurrency=1))
-        await service.enrich_with_logs([_failed_summary(result_id) for result_id in result_ids])
+        await service.enrich_with_logs(summaries)
 
     with pytest.raises(McpError, match="HTTP 404") as error:
         _run(_settings(), action)
@@ -939,6 +1028,59 @@ def test_log_extraction_stops_after_session_recovery_fails(
     assert error.value.reason == "protocol"
     assert rejected == ["id = 101"] * 2
     assert "аттачмент" not in caplog.text
+    assert summaries[0].operation_ids == []
+    assert summaries[0].correlation_hint is None
+
+
+def test_log_extraction_stops_on_second_pass_operation_log_fatal_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    fixture = default_launch()
+    fixture.details[101] = {"id": 101, "attachments": {
+        "1": {"name": "service.log", "contentType": "text/plain",
+              "content": "2026-09-01 10:00:01 [ERROR] Service: failed [operUID=op-999]\n"},
+        "2": {"name": "tail.txt", "contentType": "text/plain", "content": "x" * 20},
+    }}
+    fixture.details[102] = {"id": 102, "attachments": {
+        "3": {"name": "other.log", "contentType": "text/plain", "content": "other"},
+    }}
+    fake = FakeTestOps(fixture)
+    rejected: list[str] = []
+    reject = _reject_result_calls(fake, rejected)
+    fetches_101 = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal fetches_101
+        message = json.loads(request.content)
+        if message.get("method") == "tools/call":
+            aql = message["params"]["arguments"]["aql"]
+            if aql == "id = 101":
+                fetches_101 += 1
+                if fetches_101 >= 3:
+                    return await reject(request)
+            elif fetches_101 >= 3:
+                return await reject(request)
+        return fake.handle(request)
+
+    _install(monkeypatch, handle)
+    summaries = [_failed_summary(101), _failed_summary(102)]
+    summaries[0].status_message = "operUID=op-123"
+
+    async def action(client: TestOpsMcpClient) -> None:
+        client.content_budget = 20
+        service = LogExtractionService(client, LogExtractionConfig(concurrency=1))
+        await service.enrich_with_logs(summaries)
+
+    with pytest.raises(McpError, match="HTTP 404") as error:
+        _run(_settings(), action)
+
+    assert error.value.reason == "protocol"
+    assert rejected == ["id = 101"] * 2
+    assert "аттачмент" not in caplog.text
+    assert summaries[0].operation_ids == []
+    assert summaries[0].operation_logs == []
+    assert summaries[0].correlation_hint is None
+    assert summaries[0].log_snippet is None
 
 
 def test_log_extraction_keeps_other_attachments_after_item_404(
