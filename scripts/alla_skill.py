@@ -499,8 +499,11 @@ def main(argv: Sequence[str]) -> int:
         print("STATUS: " + status)
         print(message)
         engineer_instructions(ready=False)
-        print("После самостоятельной настройки повторите команду:")
-        print(self_command(*argv))
+        if venv_needs_ignore(PROJECT_DIR):
+            print("Git не игнорирует .venv. Добавьте /.venv в .gitignore проекта.")
+        if argv and list(argv) not in (["check"], ["token", "set"]):
+            print("После самостоятельной настройки повторите команду:")
+            print(self_command(*argv))
         return 2 if status == "error" else 0
 
     if running_in_venv() or os.environ.get(CHILD_MARKER):

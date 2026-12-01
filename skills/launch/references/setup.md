@@ -22,15 +22,14 @@
 
    `--scope project` включает расширение только в текущем проекте. Файлы расширения лежат
    в `~/.qwen/extensions/allure-alla-extension` (или `$QWEN_HOME/extensions/allure-alla-extension`).
+   Если расширение уже установлено на этой машине, в другом проекте автотестов вместо
+   повторного `install` включите его из корня этого проекта:
+
+       qwen extensions enable --scope workspace allure-alla-extension
 2. **Создайте `.venv` и установите зависимости.** Выполните команды из корня проекта.
 
        python3.11 -m venv .venv
        .venv/bin/python -m pip install --require-hashes -r ~/.qwen/extensions/allure-alla-extension/requirements.txt
-
-   `setup` проверяет Python 3.11+ и версии зависимостей из lock-файла. Первая строка
-   показывает статус: `setup_required`, если окружения нет или версии не совпадают,
-   `error`, если Python устарел или не запускается, `ready`, если окружение готово.
-   При `ready` инструкция содержит только настройку доступа к TestOps и `check`.
 3. **Укажите адрес TestOps.** Скопируйте `~/.qwen/extensions/allure-alla-extension/.env.example`
    в `<project>/.qwen/alla.env`. Для общих настроек используйте `~/.qwen/alla.env`
    или `$QWEN_HOME/alla.env`, если задан `QWEN_HOME`. На Linux и macOS задайте файлу
@@ -57,9 +56,13 @@
 
    Добавьте `/.venv` и `.qwen/alla.env` в `.gitignore` проекта, если они ещё не игнорируются.
 
-`/allure-alla-extension:launch установи` и `/alla:setup` проверяют окружение, показывают
-пошаговую инструкцию и предлагают выполнить настройку самостоятельно. Алла ничего не
-устанавливает, не меняет файлы и не запускает установку даже после «да».
+`/allure-alla-extension:launch установи` и `/alla:setup` вызывают `alla_skill.py setup`:
+команда проверяет Python 3.11+ и версии зависимостей из lock-файла, показывает пошаговую
+инструкцию и предлагает выполнить настройку самостоятельно. Первая строка показывает статус:
+`setup_required`, если окружения нет или версии не совпадают, `error`, если Python устарел
+или не запускается, `ready`, если окружение готово (при `ready` инструкция содержит только
+настройку доступа к TestOps и `check`). Алла ничего не устанавливает, не меняет файлы и не
+запускает установку даже после «да».
 
 Скилл вызывается командой `/allure-alla-extension:launch 12345`, `/alla:run 12345` (можно вставить ссылку на
 запуск) или фразой «разбери прогон 12345».
@@ -765,7 +768,11 @@ Qwen Code 0.26; в старых версиях таких записей мож�
     qwen extensions update allure-alla-extension
 
 Qwen Code 0.28.4 обновляет локальную копию, когда в клоне изменяется версия
-в `qwen-extension.json`.
+в `qwen-extension.json`. Если версия не менялась и команда отвечает `already up to date`,
+переустановите расширение из локального клона (`qwen extensions uninstall allure-alla-extension`,
+затем `qwen extensions install --scope project /путь/к/alla-allure-analyzer-claude`; в остальных
+проектах при необходимости снова включите его через
+`qwen extensions enable --scope workspace allure-alla-extension`).
 
 Если изменился `requirements.txt`, выполните из корня проекта автотестов
 `.venv/bin/python -m pip install --require-hashes -r ~/.qwen/extensions/allure-alla-extension/requirements.txt`.

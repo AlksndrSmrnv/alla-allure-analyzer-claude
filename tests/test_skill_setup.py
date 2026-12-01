@@ -346,6 +346,36 @@ def test_bootstrap_setup_required_prints_full_manual_instructions(tmp_path: Path
     assert _snapshot(tmp_path) == before
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="нужен git")
+def test_bootstrap_setup_required_warns_about_unignored_venv_in_git_repo(tmp_path: Path) -> None:
+    project, entry = _project(tmp_path)
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    before = _snapshot(tmp_path)
+
+    result = _run(entry, "prepare", "12345", cwd=project)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("STATUS: setup_required\n")
+    assert "Git не игнорирует .venv." in result.stdout
+    assert result.stdout.splitlines()[-2] == "После самостоятельной настройки повторите команду:"
+    assert result.stdout.splitlines()[-1].endswith(" prepare 12345")
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("args", [("check",), ("token", "set"), ()])
+def test_bootstrap_setup_required_avoids_redundant_repeat_line(tmp_path: Path, args: tuple[str, ...]) -> None:
+    project, entry = _project(tmp_path)
+    before = _snapshot(tmp_path)
+
+    result = _run(entry, *args, cwd=project)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("STATUS: setup_required\n")
+    assert "После самостоятельной настройки повторите команду:" not in result.stdout
+    assert sum(line.endswith(" check") for line in result.stdout.splitlines()) == 1
+    assert _snapshot(tmp_path) == before
+
+
 def test_setup_uses_real_venv_metadata_without_pip_or_marker(tmp_path: Path) -> None:
     """A real pyvenv.cfg isolates target metadata from the invoking interpreter."""
     import json

@@ -109,6 +109,8 @@ def test_native_qwen_cli_install(tmp_path: Path) -> None:
 
     project = tmp_path / "project"
     project.mkdir(parents=True)
+    second_project = tmp_path / "second-project"
+    second_project.mkdir(parents=True)
     env = isolated_qwen_env(tmp_path)
     staged = stage_extension(tmp_path / "staged-alla-extension")
 
@@ -122,6 +124,10 @@ def test_native_qwen_cli_install(tmp_path: Path) -> None:
     )
     assert install.returncode == 0, install.stderr
 
+    installed_dir = Path(env["QWEN_HOME"]) / "extensions" / "allure-alla-extension"
+    assert (installed_dir / "qwen-extension.json").is_file()
+    assert not (project / ".qwen").exists()
+
     ext_list = subprocess.run(
         [qwen, "extensions", "list"],
         cwd=project,
@@ -132,3 +138,67 @@ def test_native_qwen_cli_install(tmp_path: Path) -> None:
     )
     assert ext_list.returncode == 0, ext_list.stderr
     assert "allure-alla-extension" in ext_list.stdout
+    assert "Enabled (User): false" in ext_list.stdout
+    assert "Enabled (Workspace): true" in ext_list.stdout
+
+    other_list = subprocess.run(
+        [qwen, "extensions", "list"],
+        cwd=second_project,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert other_list.returncode == 0, other_list.stderr
+    assert "Enabled (User): false" in other_list.stdout
+    assert "Enabled (Workspace): false" in other_list.stdout
+
+    enable_second = subprocess.run(
+        [qwen, "extensions", "enable", "--scope", "workspace", "allure-alla-extension"],
+        cwd=second_project,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert enable_second.returncode == 0, enable_second.stderr
+
+    other_list_after = subprocess.run(
+        [qwen, "extensions", "list"],
+        cwd=second_project,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert other_list_after.returncode == 0, other_list_after.stderr
+    assert "Enabled (User): false" in other_list_after.stdout
+    assert "Enabled (Workspace): true" in other_list_after.stdout
+
+    staged_manifest = staged / "qwen-extension.json"
+    bumped = json.loads(staged_manifest.read_text(encoding="utf-8"))
+    bumped["version"] = "99.0.0"
+    staged_manifest.write_text(json.dumps(bumped, indent=2) + "\n", encoding="utf-8")
+
+    update = subprocess.run(
+        [qwen, "extensions", "update", "allure-alla-extension"],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert update.returncode == 0, update.stderr
+    installed_manifest = json.loads((installed_dir / "qwen-extension.json").read_text(encoding="utf-8"))
+    assert installed_manifest["version"] == "99.0.0"
+
+    other_list_updated = subprocess.run(
+        [qwen, "extensions", "list"],
+        cwd=second_project,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert other_list_updated.returncode == 0, other_list_updated.stderr
+    assert "Enabled (Workspace): true" in other_list_updated.stdout

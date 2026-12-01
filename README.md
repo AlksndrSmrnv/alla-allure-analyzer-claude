@@ -122,8 +122,14 @@ qwen extensions install --scope project /путь/к/alla-allure-analyzer-claude
 
 `--scope project` включает Аллу только в текущем проекте. Файлы расширения лежат в
 `~/.qwen/extensions/allure-alla-extension` (или в `$QWEN_HOME/extensions/allure-alla-extension`).
-Копировать их в `.qwen/` проекта не нужно. Если раньше стояла версия в
-`.qwen/skills/alla-launch/`, выполните переход по инструкции ниже.
+Копировать их в `.qwen/` проекта не нужно. Если расширение уже установлено на этой машине,
+в другом проекте автотестов вместо повторного `install` включите его из корня этого проекта:
+
+```bash
+qwen extensions enable --scope workspace allure-alla-extension
+```
+
+Если раньше стояла версия в `.qwen/skills/alla-launch/`, выполните переход по инструкции ниже.
 
 **2. Создайте `.venv` и установите зависимости из корня проекта автотестов.**
 
@@ -173,6 +179,13 @@ python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py check
 ```bash
 qwen extensions update allure-alla-extension
 ```
+
+Qwen Code 0.28.4 обновляет установленную копию, когда в клоне меняется `version` в
+`qwen-extension.json`. Если команда отвечает `already up to date`, переустановите расширение
+из локального клона (`qwen extensions uninstall allure-alla-extension`, затем
+`qwen extensions install --scope project /путь/к/alla-allure-analyzer-claude`; в остальных
+проектах при необходимости снова включите его командой
+`qwen extensions enable --scope workspace allure-alla-extension`).
 
 Если зависимости изменились, повторите установку из шага 2 командой
 `.venv/bin/python -m pip install --require-hashes -r ~/.qwen/extensions/allure-alla-extension/requirements.txt`.

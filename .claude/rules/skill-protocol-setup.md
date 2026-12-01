@@ -19,14 +19,21 @@ paths:
 
 - Корень репозитория является корнем нативного расширения Qwen Code CLI (`qwen-extension.json`, `name = "allure-alla-extension"`, `contextFileName = "QWENCODE.md"`, `mcpServers` с `httpUrl: "undefined"` и `includeTools`/`excludeTools`). Скилл лежит в `skills/launch/SKILL.md` (`name: launch` → `/allure-alla-extension:launch`), команды — в `commands/alla/*.md` (`/alla:*`), встроенные субагенты — в `agents/alla-*.md`.
 - Штатная установка: клонируйте репозиторий локально и из корня проекта автотестов
-  выполните `qwen extensions install --scope project <путь-к-клону>`. Прямая установка
-  по URL может не работать. `qwen extensions link` не является способом установки.
+  выполните `qwen extensions install --scope project <путь-к-клону>` (файлы копируются в
+  `~/.qwen/extensions/allure-alla-extension` или `$QWEN_HOME/extensions/allure-alla-extension`,
+  а включение ограничивается текущим проектом). Если расширение уже установлено на машине,
+  в другом проекте его включают командой `qwen extensions enable --scope workspace allure-alla-extension`
+  (повторный `install` завершается `already installed`, а `enable` принимает `user`/`workspace`,
+  не `project`). Прямая установка по URL может не работать. `qwen extensions link` не является
+  способом установки.
 - Bootstrap `alla_skill.py` — stdlib, Python 3.8+; основная логика — 3.11+. `project_root()` определяет проект от текущей рабочей папки (`Path.cwd().resolve()`). `venv_python()` читает актуальный `VENV_DIR` при каждом вызове, чтобы `--project-root` переключал и проверяемую `.venv`, и запускаемый Python.
 - `setup` только проверяет существующую `.venv` проекта, Python и точные версии всех применимых
   записей lock-файла. Нет окружения или зависимости не совпадают — `setup_required`.
   Сломанный или старый Python — `error`. Готовое окружение — `ready`. STATUS — первая строка.
   При неготовом окружении `setup` и bootstrap сразу печатают пошаговую инструкцию для
-  самостоятельной настройки. Bootstrap также печатает команду для повтора после настройки.
+  самостоятельной настройки и предупреждение про `.gitignore`, если git не игнорирует `.venv`.
+  Bootstrap также печатает команду для повтора после настройки (если `argv` не пуст и не
+  дублирует уже напечатанные `check` / `token set`).
   При `ready` команда `setup` показывает только настройку доступа к TestOps и `check`,
   без создания `.venv` и `pip install`. Обе проверки ничего не записывают.
   Параметров установки нет. Прежние `--wheelhouse` и
@@ -48,7 +55,11 @@ paths:
   разбор без `eval`: `python_full_version`, `python_version`, `sys_platform`, `os_name`,
   `platform_python_implementation`, `implementation_name`, `and`/`or`).
 - Для обновления сначала выполните `git pull` в локальном клоне, затем
-  `qwen extensions update allure-alla-extension`. Для удаления используйте
+  `qwen extensions update allure-alla-extension`. Qwen Code 0.28.4 обновляет локальную копию
+  только при изменении `version` в `qwen-extension.json`, поэтому при изменении runtime-файлов
+  расширения нужно поднимать `version` (иначе `update` отвечает `already up to date`, и для
+  доставки изменений требуется переустановка `uninstall` + `install --scope project` с
+  повторным `enable --scope workspace` в остальных проектах). Для удаления используйте
   `qwen extensions uninstall allure-alla-extension`. Прежние `update`
   (`alla_release.py`) и `install-files` (`qwen_files.py`) удалены.
 - CI smoke готовит окружение, расширение и конфигурацию явными командами инженера;

@@ -83,8 +83,11 @@ def test_install_docs_use_local_clone_with_project_scope(path: Path) -> None:
     assert command in install
     assert "git clone" in install
     assert install.index("git clone") < install.index(command)
+    assert "qwen extensions enable --scope workspace allure-alla-extension" in install
     assert re.search(r"установка напрямую по URL репозитория[^\n]*может не работать", install, re.IGNORECASE)
     assert re.search(r"сначала склонируйте\s+репозиторий", install, re.IGNORECASE)
+    assert "already up to date" in text
+    assert "qwen extensions uninstall allure-alla-extension" in text
 
 
 def test_skill_md_has_front_matter() -> None:

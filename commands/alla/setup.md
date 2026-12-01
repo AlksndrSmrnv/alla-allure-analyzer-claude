@@ -1,5 +1,5 @@
 ---
-description: Проверить окружение расширения alla и показать инструкцию инженеру
+description: Проверить окружение расширения allure-alla-extension и показать инструкцию для самостоятельной настройки
 disable-model-invocation: true
 ---
 Вызови скилл allure-alla-extension:launch (инструмент skill): пользователь просит установить и настроить
