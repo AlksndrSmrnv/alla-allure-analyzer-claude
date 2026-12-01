@@ -968,7 +968,9 @@ def render_nothing(plan: Plan) -> str:
     return "\n".join(lines)
 
 
-def render_running(state: JobState, waits: int, wait_command: str) -> str:
+def render_running(
+    state: JobState, waits: int, wait_command: str, *, already_running: bool = False,
+) -> str:
     progress = state.progress or {}
     plan = state.plan or {}
     minutes = max(0, round((time.time() - float(plan.get("started") or time.time())) / 60))
@@ -979,6 +981,10 @@ def render_running(state: JobState, waits: int, wait_command: str) -> str:
                 f"{progress.get('passed')}); идёт {minutes} мин.")
     else:
         line = f"Перезапуск начинается (Maven запускается); идёт {minutes} мин."
+    if already_running:
+        return (f"{line}\nПрежний перезапуск продолжается в фоне; его ход и итог можно спросить "
+                "позже: /alla:rerun или «покажи итог перезапуска». Сам не жди и команду не "
+                "повторяй.")
     if waits < MAX_WAITS:
         return "\n".join([
             line,

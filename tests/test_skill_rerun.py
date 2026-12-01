@@ -1437,3 +1437,28 @@ def test_render_running_polls_on_status_running_not_text_change() -> None:
     assert "STATUS: running" in text
     assert "пока ответ не сменится" not in text
     assert text.splitlines()[-1] == wait_cmd
+
+
+def test_new_rerun_while_previous_is_running_under_max_waits_has_no_silence_conflict(
+    nested_project: Path, testops: FakeTestOps, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    skill_fake_maven.install(nested_project / "autotests", {
+        f"{ORDER}#createOrder": ["passed"], f"{ORDER}#updateOrder": ["passed"]}, sleep=3)
+    run_dir, run, _ = _prepare(nested_project, capsys)
+    monkeypatch.setattr(rerun, "WAIT_BUDGET", 0.0)
+
+    out = _start(run_dir, capsys, _problem_of(run, 101))
+    assert out.startswith("STATUS: running\n")
+    waits_before = rerun.job_files(ws.RunPaths(run_dir)).waits.read_text(encoding="utf-8")
+
+    again = _rerun(run_dir, capsys, "2")
+    assert again.startswith("STATUS: running\nНовый перезапуск не начат")
+    assert "Скажи это пользователю" in again
+    assert "Пользователю пока ничего не пиши" not in again
+    assert "--wait" not in again
+    assert "ход и итог можно спросить позже: /alla:rerun" in again
+    assert rerun.job_files(ws.RunPaths(run_dir)).waits.read_text(encoding="utf-8") == waits_before
+
+    monkeypatch.setattr(rerun, "WAIT_BUDGET", 30.0)
+    assert _rerun(run_dir, capsys, "--wait").startswith("STATUS: rerun_done")

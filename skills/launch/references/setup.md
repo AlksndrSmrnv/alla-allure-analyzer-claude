@@ -3,8 +3,8 @@
 ## Что нужно
 
 - Уже установленный Qwen Code, запущенный в корне проекта автотестов. Устанавливать
-  другую или конкретную версию для Аллы не нужно: адаптер проверяет доступность
-  интерфейса хранилища, а не номер версии.
+  другую или конкретную версию для Аллы не нужно: расширение не привязано к конкретной
+  версии CLI, а личный токен хранит в системном хранилище ключей ОС через Python-пакет `keyring`.
 - Python 3.11+ для `.venv` в корне проекта автотестов (работу на 3.10 мы не проверяли). Сам
   скрипт запуска работает на любом `python3` ≥ 3.8 и перезапускает себя в этом `.venv`.
 - Allure TestOps 26.2.1.8 или новее с включённым MCP и личный API-токен.
@@ -80,16 +80,21 @@
 2. Перенесите несекретные настройки из `.qwen/skills/alla-launch/.env` (и, если ранее
    использовался общий файл в папке расширения, из `~/.qwen/extensions/allure-alla-extension/.env`) в
    `<project>/.qwen/alla.env` или в общий `~/.qwen/alla.env` (права `600`, без `ALLURE_TOKEN`).
-3. Перенесите токен в системное хранилище ключей ОС и при наличии удалите прежнее расширение секретов:
+3. Разрешите origin вашего TestOps в `alla-extensions/config.toml` (при пустом или отсутствующем
+   списке доступ закрыт; если у MCP отдельный origin, добавьте и его):
+
+       [testops]
+       allowed_origins = ["https://testops.example.com"]
+4. Перенесите токен в системное хранилище ключей ОС и при наличии удалите прежнее расширение секретов:
 
        python3 ~/.qwen/extensions/allure-alla-extension/scripts/alla_skill.py token set
        qwen extensions uninstall alla-launch-credentials
-4. Удалите `.qwen/skills/alla-launch/`, встроенные команды в `.qwen/commands/alla/` (`run.md`,
+5. Удалите `.qwen/skills/alla-launch/`, встроенные команды в `.qwen/commands/alla/` (`run.md`,
    `continue.md`, `apply.md`, `revert.md`, `remember.md`, `reject.md`, `rerun.md`, `review.md`,
    `extensions.md`, `setup.md`, `update.md`, `code.md`, `ticket.md` — или всю папку, если нет
    своих команд) и встроенных субагентов в `.qwen/agents/` (`alla-batch.md`, `alla-git-publish.md`,
    `alla-sut-code.md`, `alla-tickets.md`). Если файлы были в git — закоммитьте удаление.
-5. Перезапустите Qwen Code и выполните `check` / `/alla:setup`.
+6. Перезапустите Qwen Code и выполните `check` / `/alla:setup`.
 
 ### Хранение токена
 

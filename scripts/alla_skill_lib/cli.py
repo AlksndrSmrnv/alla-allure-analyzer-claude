@@ -2089,7 +2089,7 @@ def _rerun(
             state = rerun.wait_job(files, rerun.WAIT_BUDGET - (time.monotonic() - started))
         return _rerun_state(paths, run, state)
     if state.state == "running":
-        status, body = _rerun_state(paths, run, state)
+        status, body = _rerun_state(paths, run, state, already_running=True)
         return status, ("Новый перезапуск не начат: в этом разборе ещё идёт прежний. Скажи это "
                         "пользователю; повторить его просьбу можно после итога.\n" + body)
     entries = [find_entry(run, cluster) for cluster in args.clusters]
@@ -2134,8 +2134,12 @@ def _rerun(
         return "ok", ("В проекте уже идёт перезапуск тестов другого разбора — ничего не запущено. "
                       "Скажи пользователю, что повторить можно после его итога.")
     if rerun.start_job(paths, plan, settings.rerun_timeout, extra) is None:
-        status, body = _rerun_state(paths, run, rerun.job_state(files))
-        return status, "Новый перезапуск не начат: в этом разборе он уже идёт.\n" + body
+        status, body = _rerun_state(paths, run, rerun.job_state(files), already_running=True)
+        prefix = ("Новый перезапуск не начат: в этом разборе он уже идёт. Скажи это "
+                  "пользователю; повторить его просьбу можно после итога.\n"
+                  if status == "running" else
+                  "Новый перезапуск не начат: в этом разборе он уже выполнялся.\n")
+        return status, prefix + body
     state = rerun.wait_job(files, rerun.WAIT_BUDGET - (time.monotonic() - started))
     return _rerun_state(paths, run, state)
 
@@ -2242,11 +2246,13 @@ def _rerun_after_apply(paths: ws.RunPaths, run: dict[str, Any], entry: dict[str,
 
 def _rerun_state(
     paths: ws.RunPaths, run: dict[str, Any], state: rerun.JobState,
+    *, already_running: bool = False,
 ) -> tuple[str, str]:
     files = rerun.job_files(paths)
     if state.state == "running":
         wait = ws.skill_command("rerun", "--run", str(paths.root), "--wait")
-        return "running", rerun.render_running(state, rerun.count_wait(files), wait)
+        waits = 0 if already_running else rerun.count_wait(files)
+        return "running", rerun.render_running(state, waits, wait, already_running=already_running)
     view = rerun.RerunView.of(state)
     if view is None:
         retry = ws.skill_command("rerun", *rerun.plan_problems(state), "--run", str(paths.root))

@@ -395,3 +395,17 @@ def test_main_ticket_workflow_is_allowed_by_general_executor_rules() -> None:
     ticket_rule = " ".join(text.split("**Тикеты команде.", 1)[1].split("\n##", 1)[0].split())
     assert "`submit --run <папка разбора>`" in ticket_rule
     assert "UUID и хеш — из ответа `show`" in ticket_rule
+
+
+def test_log_not_found_task_does_not_contradict_required_missing_log() -> None:
+    task = " ".join(build_task_text(
+        has_symptom=True, has_log=False, low_evidence=False, has_kb=False, log_not_found=True,
+    ).split())
+    assert "причина видна из данных — «нет»" not in task
+    assert "«нет» тут не подходит" in task
+
+
+def test_symptom_and_log_task_preserves_502_503_504_environment_rule() -> None:
+    task = " ".join(_task("symptom+log").split())
+    assert "502, 503 и 504 — «окружение»" in task
+    assert "500 и другие коды — «неизвестно»" in task

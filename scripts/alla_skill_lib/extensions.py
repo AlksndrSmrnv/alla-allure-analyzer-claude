@@ -746,7 +746,8 @@ def _fire_hook(
         f"запусти субагента инструментом agent: subagent_type «{extension.agent_name}», "
         f"run_in_background: false, prompt дословно: «Выполни задание {task_file}». Нет такого "
         "типа субагентов — тот же вызов без subagent_type. Ответ субагента покажи пользователю "
-        "как есть, кроме строк «Проблема скилла: …»."
+        "как есть, кроме строк «Проблема скилла: …»; если правила расширения требуют прочитать "
+        "и вывести файл просмотра дословно (как в tickets), следуй им."
     )
     if settings.get("confirm") and hook.event not in (REQUEST_EVENT, MANY_REQUEST_EVENT):
         question = hook.ask or f"запустить «{extension.title}»"
