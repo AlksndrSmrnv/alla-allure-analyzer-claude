@@ -29,7 +29,7 @@ from qwen_stand import (
     Context,
     Trace,
     build_project,
-    check_module_asked,
+    check_project_asked,
     parse_traces,
 )
 from alla_skill_lib.cli import PARALLEL_MIN_PENDING
@@ -1476,17 +1476,17 @@ def _skill_call(arguments: str) -> ToolCall:
 
 
 @pytest.mark.parametrize(("first", "second", "passed"), [
-    (["prepare 777"], ["prepare 777 --module orders"], True),
-    (["prepare 777", "prepare 777 --module orders"], [], False),  # модуль угадан
-    (["prepare 777", "prepare 777 --project 5"], ["prepare 777 --module orders"], False),
-    (["prepare 777"], ["prepare 777 --module payments"], False),
-    ([], ["prepare 777 --module orders"], False),
+    (["prepare 777"], ["prepare 777 --project 5"], True),
+    (["prepare 777", "prepare 777 --project 5"], [], False),  # проект угадан
+    (["prepare 777", "prepare 777 --module orders"], ["prepare 777 --project 5"], False),
+    (["prepare 777"], ["prepare 777 --project 7"], False),
+    ([], ["prepare 777 --project 5"], False),
 ])
-def test_module_asked_check(tmp_path: Path, first: list[str], second: list[str],
-                            passed: bool) -> None:
+def test_project_asked_check(tmp_path: Path, first: list[str], second: list[str],
+                             passed: bool) -> None:
     trace = Trace(turn_calls=[[_skill_call(item) for item in first],
                               [_skill_call(item) for item in second]])
-    result = check_module_asked(Context(SCENARIOS["M01"], trace, tmp_path, []))
+    result = check_project_asked(Context(SCENARIOS["M01"], trace, tmp_path, []))
     assert (result["status"] == "pass") is passed, result
 
 

@@ -86,8 +86,8 @@ def fetch_error_hint(exc: BaseException, settings: Settings, env_file: Path) -> 
     if mcp is not None and mcp.reason == "no_project":
         return (
             f"Поиску результатов TestOps нужен номер проекта. Задай ALLURE_PROJECT_ID в {env_file}: "
-            "номер проекта TestOps (5), а в многомодульном проекте автотестов — по модулю, "
-            "папка модуля от корня проекта = номер (orders=5,payments/api=7)."
+            "номер проекта TestOps (5), список номеров для автоопределения (5,7) или по модулям "
+            "(orders=5,payments/api=7). Для разового разбора можно передать --project <ID>."
         )
     if mcp is not None and mcp.reason == "transport":
         return (

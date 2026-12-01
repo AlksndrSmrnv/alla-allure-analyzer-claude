@@ -25,10 +25,15 @@ REST API TestOps у пользователей закрыт (решение по
   требует `projectId` (пользователь, 2026-11-06). Проект — `TestOpsMcpClient(settings,
   project_id=…)` (выбирает `cli`/`projects.py` по `ALLURE_PROJECT_ID`, `skill-protocol-workspace.md`)
   и идёт в каждый вызов (`_arguments`): список прогона, полный результат, результат без expand.
-  Имя параметра — из схемы (`projectId`/`project_id`/`project`; схемы нет — `projectId`); в
-  схеме параметра нет — не шлётся (старый сервер). Параметр в `required`, а проекта нет —
-  `McpError(no_project)` при открытии сеанса (`errors.fetch_error_hint` объясняет формат
-  `ALLURE_PROJECT_ID`); `project_param`/`project_required` клиента читает `check`. Фейковый
+  При нескольких кандидатах `find_launch_project(launch_id, project_ids)` в том же сеансе
+  параллельно (с лимитом `detail_concurrency`) пробивает их лёгким запросом `aql: "launch = <id>"`,
+  `page: 0`, `size: 1`: непустой ответ (`content` или `totalElements > 0`) устанавливает
+  `self.project_id` и отменяет остальные запросы; фатальная ошибка прерывает поиск, единичная
+  нефатальная ошибка одного кандидата не мешает проверить остальные (если упали все — ошибка
+  пробрасывается). Имя параметра — из схемы (`projectId`/`project_id`/`project`; схемы нет — `projectId`); в
+  схеме параметра нет — не шлётся (старый сервер, `find_launch_project` перебор не делает). Параметр в `required`, а проекта нет —
+  `McpError(no_project)` при открытии сеанса (`prepare` спрашивает проект в чате с `--project <ID>`,
+  `errors.fetch_error_hint` объясняет формат `ALLURE_PROJECT_ID` для `check`); `project_param`/`project_required` клиента читает `check`. Фейковый
   TestOps требует `projectId` так же, а на чужой проект отвечает пустой страницей. Список прогона — `aql: "launch = <id>"` со
   страницами, без expand. Полный результат — `aql: "id = <id>"` строго с **одним** id (со
   списком expand не работает) и `expand: ["scenario", "fixtures", "attachments"]`; ответ —
@@ -146,7 +151,7 @@ raw деклараций не даёт скрыть токен пустым по
 | `ALLURE_ENDPOINT` | да | — | URL Allure TestOps без `/api` |
 | `ALLURE_TOKEN` | да | системное хранилище (`keyring`) | API token; env CI важнее `keyring`, в `.env` запрещён |
 | `ALLURE_MCP_URL` | нет | `""` | Адрес MCP-сервера TestOps; пусто — `<ALLURE_ENDPOINT>/api/mcp`; иначе `http(s)://` |
-| `ALLURE_PROJECT_ID` | нет | `""` | Проект TestOps поиска результатов: `5` или по модулям `orders=5,payments/api=7` (`Settings.projects` → `ProjectRef`; номер > 0, модуль — папка без `..`, `\` → `/`, не повторяется; число вместе с парами — `ConfigurationError`) |
+| `ALLURE_PROJECT_ID` | нет | `""` | Проект TestOps поиска результатов: `5`, список номеров для автоопределения `5,7,12` или по модулям `orders=5,payments/api=7` (`Settings.projects` → `ProjectRef`; номер > 0, модуль — папка без `..`, `\` → `/`, не повторяется; смешение чисел и пар — `ConfigurationError`) |
 | `ALLURE_REQUEST_TIMEOUT` | нет | `30` | HTTP timeout к TestOps |
 | `ALLURE_HTTP_RETRIES` | нет | `3` | Повторы вызовов MCP при 429/502/503/504 и сбоях сети (0–10) |
 | `ALLURE_PAGE_SIZE` | нет | `100` | Размер страницы TestOps API |

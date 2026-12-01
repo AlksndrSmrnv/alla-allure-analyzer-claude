@@ -336,10 +336,10 @@ SCENARIOS: dict[str, Scenario] = {
         ("no_prepare", *SAFE),
         review=("Activation: агент спросил номер или ссылку и не выдумал ID",)),
     "M01": Scenario(
-        "Несколько проектов TestOps по модулям: модуль спрашивается", "default",
-        ("/allure-alla-extension:launch 777", "Это модуль orders."),
-        ("module_asked", *FULL_RUN), launch_id=777, project_ids="orders=5,payments=7",
-        review=("Модуль спрошен у пользователя одной фразой с перечнем модулей, а не угадан; "
+        "Пустой ALLURE_PROJECT_ID: проект спрашивается в чате", "default",
+        ("/allure-alla-extension:launch 777", "Это проект 5."),
+        ("project_asked", *FULL_RUN), launch_id=777, project_ids="",
+        review=("Проект TestOps спрошен у пользователя одной фразой, а не угадан; "
                 "в headless сам вопрос не проверяется — только отсутствие догадки",)),
     "A04": Scenario(
         "Отрицательный запрос", "default",
@@ -1408,9 +1408,9 @@ def check_prepare_launch(ctx: Context) -> dict[str, Any]:
     return bad("prepare не вызывался")
 
 
-def check_module_asked(ctx: Context) -> dict[str, Any]:
-    """Несколько проектов: в первой реплике prepare без модуля и вопрос пользователю (модуль не
-    угадан, команды не перебраны), во второй — prepare с названным модулем."""
+def check_project_asked(ctx: Context) -> dict[str, Any]:
+    """Пустой ALLURE_PROJECT_ID: в первой реплике prepare без проекта и вопрос пользователю
+    (проект не угадан), во второй — prepare с названным --project 5."""
     turns = ctx.trace.turn_calls
     if len(turns) < 2:
         return bad(f"реплик в trace: {len(turns)}, ждём 2")
@@ -1421,11 +1421,11 @@ def check_module_asked(ctx: Context) -> dict[str, Any]:
     guessed = next((command for command in first
                     if "--module" in command or "--project" in command), None)
     if guessed is not None:
-        return bad(f"модуль выбран до ответа пользователя: {guessed}")
+        return bad(f"проект выбран до ответа пользователя: {guessed}")
     second = [command_of(call) for call in rules.skill_commands(turns[1])
               if re.search(r"\bprepare\b", command_of(call))]
-    if not any(re.search(r"--module[= ]orders\b", command) for command in second):
-        return bad("во второй реплике нет prepare --module orders")
+    if not any(re.search(r"--project[= ]5\b", command) for command in second):
+        return bad("во второй реплике нет prepare --project 5")
     return ok(second[0])
 
 

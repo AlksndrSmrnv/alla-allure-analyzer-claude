@@ -1188,6 +1188,8 @@ def test_mcp_url_setting(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("raw", "expected"), [
     ("", ()),
     (" 5 ", (ProjectRef("", 5),)),
+    ("5, 7, 12", (ProjectRef("", 5), ProjectRef("", 7), ProjectRef("", 12))),
+    ("5, 7, 5,", (ProjectRef("", 5), ProjectRef("", 7))),
     ("orders=5, payments/api=7,", (ProjectRef("orders", 5), ProjectRef("payments/api", 7))),
     ("\\services\\orders\\=5,smoke=5", (ProjectRef("services/orders", 5), ProjectRef("smoke", 5))),
 ])
@@ -1260,6 +1262,117 @@ def test_other_project_has_no_such_launch(monkeypatch: pytest.MonkeyPatch) -> No
     results = _run(_settings(), lambda client: client.get_all_test_results_for_launch(777),
                    project_id=7)
     assert results == []
+
+
+def test_find_launch_project_detects_project_in_one_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeTestOps(default_launch())
+    fake.install(monkeypatch)
+
+    async def action(client: TestOpsMcpClient) -> tuple[int | None, int | None, int | None]:
+        found = await client.find_launch_project(777, [7, 9, 5])
+        launch = await client.get_launch(777)
+        return found, client.project_id, launch.project_id
+
+    found, client_pid, launch_pid = _run(_settings(), action, project_id=None)
+    assert (found, client_pid, launch_pid) == (5, 5, 5)
+    probes = [call for call in fake.calls if call.get("size") == 1]
+    assert any(call.get("projectId") == 5 and call.get("page") == 0 for call in probes)
+    assert any(call.get("projectId") == 5 and call.get("size") == 3 for call in fake.calls)
+
+
+def test_find_launch_project_returns_none_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeTestOps(default_launch())
+    fake.install(monkeypatch)
+
+    found = _run(
+        _settings(),
+        lambda client: client.find_launch_project(777, [7, 9]),
+        project_id=None,
+    )
+    assert found is None
+    assert {call.get("projectId") for call in fake.calls} == {7, 9}
+
+
+def test_find_launch_project_tolerates_single_candidate_tool_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeTestOps(default_launch())
+    original = fake._find
+
+    def find(arguments: dict[str, Any]) -> Any:
+        if arguments.get("projectId") == 7:
+            raise ValueError("access denied to project 7")
+        return original(arguments)
+
+    fake._find = find  # type: ignore[method-assign]
+    fake.install(monkeypatch)
+
+    found = _run(
+        _settings(),
+        lambda client: client.find_launch_project(777, [7, 5]),
+        project_id=None,
+    )
+    assert found == 5
+
+
+def test_find_launch_project_raises_when_all_candidates_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeTestOps(default_launch())
+
+    def find(arguments: dict[str, Any]) -> Any:
+        raise ValueError(f"boom {arguments.get('projectId')}")
+
+    fake._find = find  # type: ignore[method-assign]
+    fake.install(monkeypatch)
+
+    with pytest.raises(McpError) as exc_info:
+        _run(
+            _settings(),
+            lambda client: client.find_launch_project(777, [7, 9]),
+            project_id=None,
+        )
+    assert exc_info.value.reason == "tool"
+
+
+def test_find_launch_project_aborts_on_fatal_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeTestOps(default_launch())
+    original_handle = fake.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("method") == "tools/call":
+            return httpx.Response(401, text="unauthorized")
+        return original_handle(request)
+
+    fake.handle = handle  # type: ignore[method-assign]
+    fake.install(monkeypatch)
+
+    with pytest.raises(AllureApiError) as exc_info:
+        _run(
+            _settings(),
+            lambda client: client.find_launch_project(777, [7, 5]),
+            project_id=None,
+        )
+    assert exc_info.value.status_code == 401
+
+
+def test_find_launch_project_skips_when_tool_has_no_project_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeTestOps(default_launch())
+    fake.tools = [{**FIND_TOOL_SCHEMA, "inputSchema": {"type": "object",
+                                                       "properties": {"aql": {}}}}]
+    fake.install(monkeypatch)
+
+    found = _run(
+        _settings(),
+        lambda client: client.find_launch_project(777, [7, 5]),
+        project_id=None,
+    )
+    assert found is None and fake.calls == []
 
 
 @pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf", "+Infinity"])

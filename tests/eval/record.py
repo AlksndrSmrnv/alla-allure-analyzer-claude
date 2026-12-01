@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,10 +51,16 @@ class Recording:
                     if isinstance(value, str) and value.strip()), "")
         items = tool_items({"structuredContent": payload})
         if match := _LAUNCH_AQL.match(aql):
+            size = next((value for key, value in arguments.items()
+                         if key in ("size", "pageSize", "limit") and isinstance(value, int)), None)
+            # Пробный запрос автоопределения проекта (size=1) на чужой проект кассету не портит.
+            if not items and size == 1:
+                return
             self.launch_id = int(match[1])
-            self.project_id = next((value for key, value in arguments.items()
-                                    if key in ("projectId", "project_id", "project")
-                                    and isinstance(value, int)), self.project_id)
+            if items or self.project_id is None:
+                self.project_id = next((value for key, value in arguments.items()
+                                        if key in ("projectId", "project_id", "project")
+                                        and isinstance(value, int)), self.project_id)
             page = next((value for key, value in arguments.items()
                          if key in ("page", "pageNumber") and isinstance(value, int)), 0)
             totals = isinstance(payload, dict) and any(
@@ -127,6 +133,7 @@ def record(
     settings: Any,
     inner: Callable[[bool], httpx.AsyncBaseTransport] | None = None,
     project_id: int | None = None,
+    candidate_project_ids: Sequence[int] = (),
 ) -> Any:
     """Получить прогон обычным сбором скилла и сохранить кассету; вернуть ``LaunchData``."""
     from alla_skill_lib.pipeline import collect_launch
@@ -137,7 +144,12 @@ def record(
         raise FileExistsError(f"Каталог кассеты {out_dir} не пуст: укажите новый каталог.")
     recording = Recording()
     with recording_tool_calls(recording, inner):
-        data = asyncio.run(collect_launch(launch_id, settings, project_id=project_id))
+        data = asyncio.run(collect_launch(
+            launch_id,
+            settings,
+            project_id=project_id,
+            candidate_project_ids=candidate_project_ids,
+        ))
     save_cassette(recording.fixture(), out_dir)
     return data
 
@@ -167,7 +179,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{exc}: укажите --module (модули: {modules}) или --project.", file=sys.stderr)
         return 2
     try:
-        data = record(args.launch_id, args.out_dir, settings, project_id=choice.id)
+        data = record(
+            args.launch_id,
+            args.out_dir,
+            settings,
+            project_id=choice.id,
+            candidate_project_ids=choice.candidates,
+        )
     except FileExistsError as exc:
         print(exc, file=sys.stderr)
         return 2

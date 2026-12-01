@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +39,8 @@ class LaunchData:
     warnings: list[str] = field(default_factory=list)
     # Скриншоты тестов-примеров во временной папке: id результата → файл.
     images: dict[int, StagedImage] = field(default_factory=dict)
+    # Проект TestOps, в котором найден прогон (явный, из настроек или автоопределённый).
+    project_id: int | None = None
 
 
 async def collect_launch(
@@ -48,6 +50,7 @@ async def collect_launch(
     images_dir: Path | None = None,
     *,
     project_id: int | None = None,
+    candidate_project_ids: Sequence[int] = (),
 ) -> LaunchData:
     """Получить результаты прогона из TestOps, обогатить логами и кластеризовать.
 
@@ -55,14 +58,33 @@ async def collect_launch(
     идёт минуты, и без них не понять, что скрипт жив. ``images_dir`` — временная папка
     для скриншотов тестов-примеров (они скачиваются после кластеризации: нужны только
     тестам, чьи данные увидит модель); ``None`` — скриншоты не скачиваются.
-    ``project_id`` — проект TestOps запросов (выбор модуля — ``cli``); ``None`` — единственный
-    проект из ``ALLURE_PROJECT_ID``, если он один, иначе запросы без проекта.
+    ``project_id`` — явный проект TestOps; если не задан, но переданы ``candidate_project_ids``
+    (или в ``ALLURE_PROJECT_ID`` несколько разных проектов), проект определяется автоматически
+    лёгким запросом ``launch = <id>`` (``size=1``) по MCP.
     """
     say = progress or (lambda message: None)
     warnings: list[str] = []
-    if project_id is None and len(settings.projects) == 1:
-        project_id = settings.projects[0].id
+    candidates = tuple(dict.fromkeys(candidate_project_ids))
+    if project_id is None and not candidates and settings.projects:
+        unique = tuple(dict.fromkeys(item.id for item in settings.projects))
+        if len(unique) == 1:
+            project_id = unique[0]
+        else:
+            candidates = unique
     async with TestOpsMcpClient(settings, project_id=project_id) as client:
+        if project_id is None and candidates:
+            say(f"Определяю проект TestOps для прогона #{launch_id}…")
+            found = await client.find_launch_project(
+                launch_id, candidates, concurrency=settings.detail_concurrency,
+            )
+            if client.project_param and found is None:
+                return LaunchData(
+                    triage=TriageReport(launch_id=launch_id, total_results=0),
+                    clustering=None,
+                    warnings=warnings,
+                    project_id=None,
+                )
+            project_id = found
         say(f"Получаю результаты прогона #{launch_id} из TestOps…")
         triage = await TriageService(client, settings).analyze_launch(launch_id)
         warnings.extend(fetch_warnings(triage.fetch, launch_id))
@@ -102,7 +124,14 @@ async def collect_launch(
                                         max_bytes=settings.images_max_bytes,
                                         concurrency=settings.logs_concurrency,
                                         warnings=warnings)
-    return LaunchData(triage=triage, clustering=clustering, warnings=warnings, images=images)
+    resolved_project = project_id if project_id is not None else triage.project_id
+    return LaunchData(
+        triage=triage,
+        clustering=clustering,
+        warnings=warnings,
+        images=images,
+        project_id=resolved_project,
+    )
 
 
 def cluster_failures(

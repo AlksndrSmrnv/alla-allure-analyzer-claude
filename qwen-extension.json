@@ -1,6 +1,6 @@
 {
   "name": "allure-alla-extension",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "displayName": "Alla — Allure TestOps Triage",
   "description": "Разбор упавших прогонов Allure TestOps: кластеризация падений, анализ причин, предложения правок автотестов, база знаний и перезапуск тестов.",
   "contextFileName": "QWENCODE.md",

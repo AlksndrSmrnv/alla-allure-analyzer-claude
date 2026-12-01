@@ -113,3 +113,12 @@ def test_record_refuses_a_non_empty_directory(tmp_path: Path) -> None:
         record(777, tmp_path / "cassette", Settings.load(project_root=skill_fixtures.allow_testops(tmp_path, "https://testops.example"), environ=ENVIRON),
                inner=lambda verify: httpx.MockTransport(fake.handle))
     assert fake.requests == []  # отказ до обращения к TestOps
+
+
+def test_record_auto_detects_project_without_polluting_cassette(tmp_path: Path) -> None:
+    fixture = default_launch()
+    _record(fixture, tmp_path / "cassette", ALLURE_PROJECT_ID="7,5")
+    cassette = load_cassette(tmp_path / "cassette")
+
+    assert cassette.launch["projectId"] == 5
+    assert [item["id"] for item in cassette.results] == [item["id"] for item in fixture.results]

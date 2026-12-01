@@ -51,7 +51,7 @@ import httpx
 
 from alla_core.config import Settings, read_env_file
 from alla_core.credentials import delete_token, reject_plaintext_token, store_token, token_status
-from alla_core.exceptions import AllaError, ConfigurationError
+from alla_core.exceptions import AllaError, ConfigurationError, McpError
 from alla_core.models.clustering import FailureCluster
 from alla_core.models.testops import FailedTestSummary
 from alla_skill_lib import extensions as ext
@@ -130,7 +130,12 @@ from alla_skill_lib.kb import (
     match_cluster,
 )
 from alla_skill_lib.modules import ModuleResolver, resolve_run_modules
-from alla_skill_lib.projects import ProjectChoice, ProjectNotChosen, choose_project
+from alla_skill_lib.projects import (
+    ProjectChoice,
+    ProjectNotChosen,
+    choose_project,
+    module_for_project,
+)
 from alla_skill_lib.signature import cluster_log_errors, log_errors_digest
 from alla_skill_lib.proposals import (
     ApplyResult,
@@ -195,6 +200,7 @@ MAX_WORKERS = 8
 # подряд без правки попытка засчитывается, и разбор не зависает навсегда.
 UNCHANGED_CALLS_PER_ATTEMPT = 3
 _LAUNCH_URL_RE = re.compile(r"/launch(?:es)?/(\d+)")
+_PROJECT_URL_RE = re.compile(r"/projects?/(\d+)")
 REPORT_BEGIN = "===ОТЧЁТ==="
 REPORT_END = "===КОНЕЦ==="
 PROPOSAL_FORMAT = """\
@@ -405,11 +411,17 @@ def _launch_id(text: str) -> int:
     )
 
 
-def _positive_int(text: str) -> int:
-    value = text.strip()
-    if not (value.isascii() and value.isdigit()) or int(value) <= 0:
-        raise argparse.ArgumentTypeError(f"нужен номер проекта TestOps числом, получено «{text}»")
-    return int(value)
+def _project_id(text: str) -> int:
+    """Номер проекта TestOps: ``5``, ``#5`` или ссылка ``…/project/5/launches``."""
+    value = text.strip().lstrip("#")
+    if value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    match = _PROJECT_URL_RE.search(value)
+    if match and int(match.group(1)) > 0:
+        return int(match.group(1))
+    raise argparse.ArgumentTypeError(
+        f"нужен номер проекта TestOps числом или ссылка вида …/project/5/launches, получено «{text}»"
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -448,7 +460,9 @@ def _build_parser() -> argparse.ArgumentParser:
              "(нужен, если там несколько проектов)",
     )
     prepare.add_argument(
-        "--project", type=_positive_int, help="номер проекта TestOps прогона (вместо --module)"
+        "--project",
+        type=_project_id,
+        help="номер проекта TestOps прогона или ссылка вида …/project/5/launches (вместо --module)",
     )
     step = commands.add_parser("next", parents=[common], help="следующий шаг разбора")
     step.add_argument("run_dir", nargs="?", help="папка разбора (по умолчанию последняя)")
@@ -687,9 +701,10 @@ def cmd_prepare(
     отвечает ``running``, а повтор подключается к идущей выгрузке. ``in_job`` — это и есть
     фоновое задание: выгрузка здесь, синхронно (как и при ``RUN_IN_BACKGROUND = False``).
 
-    Проект TestOps (``projects.choose_project``) выбирается до задания: несколько проектов в
-    ``ALLURE_PROJECT_ID`` без ``--module`` — ``error`` с командами по модулям; заданию идёт
-    уже выбранный ``--project``. Неоконченный разбор продолжается без выбора.
+    Проект TestOps (``projects.choose_project``) проверяется до задания: неизвестный ``--module``
+    отвечает ``error`` с командами по модулям; явный ``--project`` / ``--module`` уходит в
+    задание; несколько проектов в ``ALLURE_PROJECT_ID`` без флагов определяются автоматически
+    по MCP внутри выгрузки. Неоконченный разбор продолжается без выбора.
     """
     started = time.monotonic()
     if RUN_IN_BACKGROUND and not in_job:
@@ -740,8 +755,23 @@ def cmd_prepare(
     # разбора переносятся только те, что попали в задания.
     with tempfile.TemporaryDirectory(prefix="alla-images-") as staging:
         try:
-            data = asyncio.run(collect_launch(launch_id, settings, progress=_progress,
-                                              images_dir=Path(staging), project_id=choice.id))
+            data = asyncio.run(collect_launch(
+                launch_id,
+                settings,
+                progress=_progress,
+                images_dir=Path(staging),
+                project_id=choice.id,
+                candidate_project_ids=choice.candidates,
+            ))
+        except McpError as exc:
+            if exc.reason == "no_project":
+                return _ask_project_id(
+                    launch_id,
+                    env_file,
+                    fresh=fresh and not in_job,
+                    paths=(project_root, reports_dir),
+                )
+            return _fetch_failed(launch_id, exc, settings, env_file)
         except (AllaError, httpx.HTTPError) as exc:
             return _fetch_failed(launch_id, exc, settings, env_file)
         except Exception as exc:  # неожиданный ответ API и т.п. — traceback в stderr
@@ -751,17 +781,20 @@ def cmd_prepare(
             return 1
 
         if data.triage.total_results == 0:
-            print("STATUS: error")
-            print(
-                f"В прогоне #{launch_id}{_project_label(choice)} нет ни одного результата: "
-                "он пуст, ещё не начался или он из другого проекта TestOps. Проверь номер "
-                "запуска" + (" и модуль (ALLURE_PROJECT_ID)." if len(settings.projects) > 1
-                             else " и проект (ALLURE_PROJECT_ID).")
+            return _empty_launch(
+                launch_id,
+                choice,
+                fresh=fresh and not in_job,
+                paths=(project_root, reports_dir),
             )
-            return 1
 
+        resolved = (
+            ProjectChoice(data.project_id, choice.module or module_for_project(settings, data.project_id))
+            if choice.id is None and data.project_id is not None
+            else choice
+        )
         paths = ws.create_run_dir(reports_dir, launch_id, datetime.now())
-        run = _write_run(paths, data, settings, project_root, choice)
+        run = _write_run(paths, data, settings, project_root, resolved)
     ws.remember_last_run(reports_dir, paths)
     _note_session(paths)
 
@@ -801,26 +834,86 @@ def _prepare_settings(project_root: Path) -> Settings | int:
         return 2
 
 
+def _prepare_extra_args(
+    *, fresh: bool, paths: tuple[Path, Path] | None = None,
+) -> list[str]:
+    """Флаги ``--fresh``/``--project-root``/``--reports-dir`` для повторной команды ``prepare``."""
+    extra = ["--fresh"] if fresh else []
+    if paths is not None:
+        root, reports = paths
+        if root != ws.detect_project_root():
+            extra += ["--project-root", str(root)]
+        if reports != root / ws.REPORTS_DIRNAME:
+            extra += ["--reports-dir", str(reports)]
+    return extra
+
+
+def _ask_project_id(
+    launch_id: int,
+    env_file: Path,
+    *,
+    fresh: bool,
+    paths: tuple[Path, Path] | None = None,
+) -> int:
+    """Сервер MCP требует ``projectId``, а ``ALLURE_PROJECT_ID`` пуст: спросить номер в чате."""
+    extra = _prepare_extra_args(fresh=fresh, paths=paths)
+    print("STATUS: error")
+    print(
+        f"Поиску результатов TestOps нужен номер проекта (projectId), а ALLURE_PROJECT_ID "
+        f"в {env_file} не задан."
+    )
+    print(
+        f"Спроси пользователя, из какого проекта TestOps прогон #{launch_id} "
+        "(подойдёт номер проекта или ссылка вида …/project/5/launches), и только после его "
+        "ответа выполни команду ниже с этим номером (проект сам не угадывай). "
+        "Пользователю — один короткий вопрос без этих указаний и команды "
+        "(можно упомянуть, что для автоопределения список номеров можно задать в "
+        "ALLURE_PROJECT_ID, например 5,7 или orders=5,payments/api=7):"
+    )
+    print(ws.skill_command("prepare", str(launch_id), "--project", "PROJECT_ID", *extra))
+    return 1
+
+
+def _empty_launch(
+    launch_id: int,
+    choice: ProjectChoice,
+    *,
+    fresh: bool,
+    paths: tuple[Path, Path] | None = None,
+) -> int:
+    """Прогон пуст или не найден в проверенных проектах TestOps."""
+    extra = _prepare_extra_args(fresh=fresh, paths=paths)
+    print("STATUS: error")
+    if choice.id is None and not choice.candidates:
+        print(
+            f"В прогоне #{launch_id} нет ни одного результата: "
+            "он пуст или ещё не начался. Проверь номер запуска."
+        )
+        return 1
+    print(
+        f"В прогоне #{launch_id}{_project_label(choice)} нет ни одного результата: "
+        "он пуст, ещё не начался или он из другого проекта TestOps. Проверь номер запуска."
+    )
+    print(
+        "Сообщи пользователю, что в проверенных проектах результатов нет, и спроси номер "
+        "проекта TestOps (или ссылку вида …/project/5/launches), если прогон из другого проекта; "
+        "только после его ответа выполни команду ниже с его номером (проект сам не угадывай). "
+        "Пользователю — без этих указаний и команды:"
+    )
+    print(ws.skill_command("prepare", str(launch_id), "--project", "PROJECT_ID", *extra))
+    return 1
+
+
 def _prepare_project(
     settings: Settings, launch_id: int, module: str | None, project: int | None, *, fresh: bool,
     paths: tuple[Path, Path] | None = None,
 ) -> ProjectChoice | int:
-    """Проект прогона; не выбран — ответ ``error`` с командами по модулям напечатан, код.
-
-    ``paths`` — корень проекта и папка отчётов команды: в команды модулей они идут, если не
-    совпадают с умолчаниями (иначе разбор после ответа ушёл бы в другую папку — ревью Codex).
-    """
+    """Проект прогона (или кандидаты автоопределения); неизвестный ``--module`` — ``error``."""
     try:
         return choose_project(settings, module=module, project=project)
     except ProjectNotChosen as exc:
         modules = [item for item in exc.projects if item.module]
-        extra = ["--fresh"] if fresh else []
-        if paths is not None:
-            root, reports = paths
-            if root != ws.detect_project_root():
-                extra += ["--project-root", str(root)]
-            if reports != root / ws.REPORTS_DIRNAME:
-                extra += ["--reports-dir", str(reports)]
+        extra = _prepare_extra_args(fresh=fresh, paths=paths)
         print("STATUS: error")
         if exc.unknown is not None:
             print(f"Модуля «{exc.unknown}» нет в ALLURE_PROJECT_ID: там модули "
@@ -828,12 +921,16 @@ def _prepare_project(
         else:
             print(f"В ALLURE_PROJECT_ID несколько проектов TestOps — по модулям проекта "
                   f"автотестов, а номер прогона #{launch_id} проекта не называет.")
-        print("Спроси пользователя, из какого модуля прогон, и только после его ответа выполни "
-              "команду этого модуля (модуль сам не выбирай и команды по очереди не пробуй). "
-              "Пользователю — один вопрос с именами модулей, без этих указаний и команд:")
+        print("Спроси пользователя, из какого модуля или проекта TestOps прогон, и только после "
+              "его ответа выполни подходящую команду ниже (модуль и проект сам не угадывай и "
+              "команды по очереди не пробуй). Пользователю — один вопрос с именами модулей и "
+              "вариантом назвать номер проекта (или ссылку …/project/5/launches), без этих "
+              "указаний и команд:")
         for item in modules:
             print(f"- {item.module} (проект {item.id}): "
                   + ws.skill_command("prepare", str(launch_id), "--module", item.module, *extra))
+        print("- другой проект (по номеру или ссылке …/project/5/launches): "
+              + ws.skill_command("prepare", str(launch_id), "--project", "PROJECT_ID", *extra))
         return 1
 
 
@@ -844,9 +941,12 @@ def _project_args(choice: ProjectChoice) -> list[str]:
 
 
 def _project_label(choice: ProjectChoice) -> str:
-    if choice.id is None:
-        return ""
-    return f" (проект TestOps {choice.id}" + (f", модуль {choice.module})" if choice.module else ")")
+    if choice.id is not None:
+        return f" (проект TestOps {choice.id}" + (f", модуль {choice.module})" if choice.module else ")")
+    if choice.candidates:
+        ids = ", ".join(str(pid) for pid in choice.candidates)
+        return f" (проверены проекты TestOps {ids})"
+    return ""
 
 
 def _prepare_running(launch_id: int, state: jobs.JobState, repeat: str) -> str:
@@ -3032,6 +3132,9 @@ def _projects_line(settings: Settings) -> str:
         return "ALLURE_PROJECT_ID: не задан"
     if len(projects) == 1 and not projects[0].module:
         return f"ALLURE_PROJECT_ID: проект TestOps {projects[0].id}"
+    if all(not item.module for item in projects):
+        ids = ", ".join(str(item.id) for item in projects)
+        return f"ALLURE_PROJECT_ID: проекты TestOps (автоопределение) — {ids}"
     return "ALLURE_PROJECT_ID: проекты TestOps по модулям — " + ", ".join(
         f"{item.module} → {item.id}" for item in projects)
 

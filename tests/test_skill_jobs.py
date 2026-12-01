@@ -106,13 +106,13 @@ def test_background_prepare_gets_the_chosen_project(
     autotests: Path, server: FakeTestOpsServer, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Модуль выбирается до задания: без него задания нет, с ним — проект доходит до выгрузки."""
+    """Неизвестный модуль режется до задания, а несколько проектов определяются автоматически в фоне."""
     monkeypatch.setenv("ALLURE_PROJECT_ID", "orders=5,payments=7")
-    code, out = _prepare(autotests, capsys)
+    code, out = _prepare(autotests, capsys, "--module", "billing")
     assert code == 1 and out.startswith("STATUS: error") and "--module orders" in out
     assert _slot(autotests).current() is None
 
-    code, out = _prepare(autotests, capsys, "--module", "orders")
+    code, out = _prepare(autotests, capsys)
     assert code == 0 and out.startswith("STATUS: analyze"), out
     run_dir = Path(next(line for line in out.splitlines()
                         if line.startswith("Папка разбора:")).split(":", 1)[1].strip())

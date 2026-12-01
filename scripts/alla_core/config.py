@@ -194,41 +194,46 @@ class Settings:
 
 
 _OPERATION_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
-_PROJECT_EXAMPLE = "например 5 или orders=5,payments/api=7"
+_PROJECT_EXAMPLE = "например 5, 5,7 или orders=5,payments/api=7"
 
 
 @dataclass(frozen=True)
 class ProjectRef:
-    """Проект TestOps модуля автотестов; ``module`` ``""`` — проект без модуля (одно число)."""
+    """Проект TestOps модуля автотестов; ``module`` ``""`` — проект без модуля (число)."""
 
     module: str
     id: int
 
 
 def parse_projects(raw: str) -> tuple[ProjectRef, ...]:
-    """``ALLURE_PROJECT_ID``: пусто, одно число или пары ``модуль=id`` через запятую.
+    """``ALLURE_PROJECT_ID``: пусто, номер, список номеров ``5,7`` или пары ``модуль=id``.
 
     Модуль — папка от корня проекта автотестов (``/``, как у базы знаний модуля); один id
-    может стоять у нескольких модулей, модуль — только у одного id.
+    может стоять у нескольких модулей, модуль — только у одного id. Смешивать числа и пары
+    ``модуль=id`` нельзя.
     """
     env_name = f"{ENV_PREFIX}PROJECT_ID"
     value = raw.strip()
     if not value:
         return ()
-    if value.isascii() and value.isdigit():
-        return (ProjectRef("", _project_number(value, value, env_name)),)
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if not parts:
+        raise ConfigurationError(f"{env_name}: нет ни одного проекта ({_PROJECT_EXAMPLE})")
+    if all("=" not in item for item in parts):
+        unique_ids: dict[int, ProjectRef] = {}
+        for item in parts:
+            pid = _project_number(item, item, env_name)
+            unique_ids.setdefault(pid, ProjectRef("", pid))
+        return tuple(unique_ids.values())
     projects: list[ProjectRef] = []
     seen: set[str] = set()
-    for part in value.split(","):
-        item = part.strip()
-        if not item:
-            continue
+    for item in parts:
         module, sep, number = item.partition("=")
         module = module.strip().replace("\\", "/").strip("/")
         if not sep or not module:
             raise ConfigurationError(
-                f"{env_name}: «{item}» — нужен номер проекта или пары модуль=номер через "
-                f"запятую ({_PROJECT_EXAMPLE})"
+                f"{env_name}: «{item}» — нужен номер проекта, список номеров или пары "
+                f"модуль=номер через запятую ({_PROJECT_EXAMPLE})"
             )
         if any(piece in ("", ".", "..") for piece in module.split("/")):
             raise ConfigurationError(
@@ -238,8 +243,6 @@ def parse_projects(raw: str) -> tuple[ProjectRef, ...]:
             raise ConfigurationError(f"{env_name}: модуль «{module}» указан дважды")
         seen.add(module)
         projects.append(ProjectRef(module, _project_number(number.strip(), item, env_name)))
-    if not projects:
-        raise ConfigurationError(f"{env_name}: нет ни одного проекта ({_PROJECT_EXAMPLE})")
     return tuple(projects)
 
 

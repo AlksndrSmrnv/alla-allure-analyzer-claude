@@ -37,7 +37,10 @@ def _settings(raw: str) -> Settings:
     ("", "orders", None, ProjectChoice(None)),  # модулей в настройках нет — имя не нужно
     ("5", None, None, ProjectChoice(5)),
     ("5", "orders", None, ProjectChoice(5)),  # один номер подходит любому модулю
+    ("5,7", None, None, ProjectChoice(None, candidates=(5, 7))),
+    ("5,7", "orders", None, ProjectChoice(None, candidates=(5, 7))),
     ("orders=5", None, None, ProjectChoice(5, "orders")),
+    (MODULES, None, None, ProjectChoice(None, candidates=(5, 7))),
     (MODULES, "payments/api", None, ProjectChoice(7, "payments/api")),
     (MODULES, "/payments\\api/", None, ProjectChoice(7, "payments/api")),
     (MODULES, "api", None, ProjectChoice(7, "payments/api")),  # последний сегмент пути
@@ -45,18 +48,17 @@ def _settings(raw: str) -> Settings:
     (MODULES, None, 99, ProjectChoice(99)),
     (MODULES, "orders", 7, ProjectChoice(7, "orders")),
     ("orders=5,smoke=5", None, 5, ProjectChoice(5)),  # номер у двух модулей — модуль не назван
-    ("orders=5,smoke=5", None, None, ProjectChoice(5)),  # один проект на всех — не спрашиваем
+    ("orders=5,smoke=5", None, None, ProjectChoice(5)),  # один проект на всех — не перебираем
 ])
 def test_project_choice(raw: str, module: str | None, project: int | None,
                         expected: ProjectChoice) -> None:
     assert choose_project(_settings(raw), module=module, project=project) == expected
 
 
-@pytest.mark.parametrize(("module", "unknown"), [(None, None), ("billing", "billing")])
-def test_several_projects_need_a_module(module: str | None, unknown: str | None) -> None:
+def test_unknown_module_raises_project_not_chosen() -> None:
     with pytest.raises(ProjectNotChosen) as exc_info:
-        choose_project(_settings(MODULES), module=module)
-    assert exc_info.value.unknown == unknown and len(exc_info.value.projects) == 2
+        choose_project(_settings(MODULES), module="billing")
+    assert exc_info.value.unknown == "billing" and len(exc_info.value.projects) == 2
 
 
 def test_one_project_is_sent_and_stored(project: Path, testops: FakeTestOps, capsys) -> None:
@@ -68,33 +70,48 @@ def test_one_project_is_sent_and_stored(project: Path, testops: FakeTestOps, cap
     assert (run["project_id"], run["project_module"]) == (5, None)
 
 
-def test_several_projects_ask_for_the_module(
+def test_several_projects_auto_detect_the_project(
     project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:
     monkeypatch.setenv("ALLURE_PROJECT_ID", MODULES)
 
     code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
 
-    assert code == 1 and out.startswith("STATUS: error"), out
-    assert "Спроси пользователя, из какого модуля прогон" in out
-    assert "prepare 777 --module orders" in out and "prepare 777 --module payments/api" in out
-    assert testops.requests == [] and not (project / "alla-reports").exists()
+    assert code == 0, out
+    assert any(call.get("projectId") == 5 and call.get("size") == 1 for call in testops.calls)
+    run = _run_json(out)
+    assert (run["project_id"], run["project_module"]) == (5, "orders")
+
+    # Неоконченный разбор продолжается без повторных обращений к TestOps.
+    before = len(testops.calls)
+    code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
+    assert code == 0 and "Продолжаю неоконченный разбор" in out
+    assert len(testops.calls) == before
+
+
+def test_plain_project_id_list_auto_detects_without_modules(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    monkeypatch.setenv("ALLURE_PROJECT_ID", "7,9,5")
+
+    code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
+
+    assert code == 0, out
+    run = _run_json(out)
+    assert (run["project_id"], run["project_module"]) == (5, None)
+
+
+def test_unknown_module_asks_for_module_or_project(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    monkeypatch.setenv("ALLURE_PROJECT_ID", MODULES)
 
     code, out = _run(["prepare", "777", "--module", "billing", "--project-root", str(project)],
                      capsys)
     assert code == 1 and "Модуля «billing» нет в ALLURE_PROJECT_ID" in out
     assert "prepare 777 --module orders" in out
-
-    code, out = _run(["prepare", "777", "--module", "orders", "--project-root", str(project)],
-                     capsys)
-    assert code == 0, out
-    assert {call.get("projectId") for call in testops.calls} == {5}
-    run = _run_json(out)
-    assert (run["project_id"], run["project_module"]) == (5, "orders")
-
-    # Неоконченный разбор продолжается без вопроса о модуле.
-    code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
-    assert code == 0 and "Продолжаю неоконченный разбор" in out
+    assert "prepare 777 --project PROJECT_ID" in out
+    assert testops.requests == [] and not (project / "alla-reports").exists()
 
 
 def test_launch_of_another_project_is_reported_as_empty(
@@ -106,27 +123,50 @@ def test_launch_of_another_project_is_reported_as_empty(
                       str(project)], capsys)
 
     assert code == 1 and out.startswith("STATUS: error"), out
-    assert "проект TestOps 7, модуль payments/api" in out and "Проверь номер запуска и модуль" in out
+    assert "проект TestOps 7, модуль payments/api" in out
+    assert "prepare 777 --project PROJECT_ID" in out
 
 
-def test_without_a_project_the_tool_needs_one(
+def test_launch_not_found_in_auto_detect_candidates_asks_for_project(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    monkeypatch.setenv("ALLURE_PROJECT_ID", "7,9")
+
+    code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
+
+    assert code == 1 and out.startswith("STATUS: error"), out
+    assert "проверены проекты TestOps 7, 9" in out
+    assert "prepare 777 --project PROJECT_ID" in out
+
+
+def test_without_a_project_prepare_asks_in_chat_and_check_explains(
     project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:
     monkeypatch.delenv("ALLURE_PROJECT_ID")
 
     code, out = _run(["prepare", "777", "--project-root", str(project)], capsys)
-    assert code == 1 and out.startswith("STATUS: error") and "ALLURE_PROJECT_ID" in out
-    assert "orders=5" in out  # подсказка о многомодульном формате
+    assert code == 1 and out.startswith("STATUS: error"), out
+    assert "Спроси пользователя, из какого проекта TestOps прогон #777" in out
+    assert "prepare 777 --project PROJECT_ID" in out
+    assert f"--project-root {project}" in out
 
     code, out = _run(["check", "--project-root", str(project)], capsys)
     assert code == 1 and "ALLURE_PROJECT_ID: не задан" in out and "orders=5" in out
 
 
-def test_prepare_project_option(project: Path, testops: FakeTestOps,
-                                monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_prepare_project_option_accepts_number_and_url(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
     monkeypatch.delenv("ALLURE_PROJECT_ID")
 
     code, out = _run(["prepare", "777", "--project", "5", "--project-root", str(project)], capsys)
+    assert code == 0, out
+    assert _run_json(out)["project_id"] == 5
+
+    code, out = _run([
+        "prepare", "777", "--fresh", "--project", "https://testops.example/project/5/launches",
+        "--project-root", str(project),
+    ], capsys)
     assert code == 0, out
     assert _run_json(out)["project_id"] == 5
 
@@ -148,6 +188,10 @@ def test_check_lists_projects_and_warns(project: Path, testops: FakeTestOps,
     assert "Внимание: модуль «payments/api» из ALLURE_PROJECT_ID — нет папки" in out
     assert "модуль «orders»" not in out
 
+    monkeypatch.setenv("ALLURE_PROJECT_ID", "5,7")
+    code, out = _run(["check", "--project-root", str(project)], capsys)
+    assert code == 0 and "проекты TestOps (автоопределение) — 5, 7" in out
+
     testops.tools = [{**FIND_TOOL_SCHEMA, "inputSchema": {"type": "object",
                                                           "properties": {"aql": {}}}}]
     code, out = _run(["check", "--project-root", str(project)], capsys)
@@ -163,19 +207,19 @@ def test_wrong_project_setting_stops_prepare(project: Path, monkeypatch: pytest.
     assert code == 2 and out.startswith("STATUS: error") and "ALLURE_PROJECT_ID" in out
 
 
-def test_module_commands_keep_the_project_and_reports_folders(
+def test_ask_project_command_keeps_project_and_reports_folders(
     project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys,
 ) -> None:
-    monkeypatch.setenv("ALLURE_PROJECT_ID", MODULES)
+    monkeypatch.delenv("ALLURE_PROJECT_ID")
     reports = tmp_path / "elsewhere"
 
     code, out = _run(["prepare", "777", "--project-root", str(project), "--reports-dir",
                       str(reports)], capsys)
 
     assert code == 1, out
-    line = next(item for item in out.splitlines() if "--module orders" in item)
+    line = next(item for item in out.splitlines() if "--project PROJECT_ID" in item)
     assert f"--project-root {project}" in line and f"--reports-dir {reports}" in line
-    command = line.split("): ", 1)[1].split("alla_skill.py ", 1)[1].split()
+    command = line.replace("PROJECT_ID", "5").split("alla_skill.py ", 1)[1].split()
     code, out = _run(command, capsys)
     assert code == 0, out
     assert str(reports) in out and _run_json(out)["project_root"] == str(project)

@@ -29,6 +29,7 @@ import json
 import logging
 import math
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,7 +37,12 @@ import httpx
 
 from alla_core.clients.retry import RETRY_STATUSES, retry_delay
 from alla_core.config import Settings
-from alla_core.exceptions import AllureApiError, McpError, PaginationLimitError
+from alla_core.exceptions import (
+    AllureApiError,
+    McpError,
+    PaginationLimitError,
+    is_fatal_testops_error,
+)
 from alla_core.models.common import PageResponse
 from alla_core.models.testops import AttachmentMeta, ExecutionStep, LaunchResponse, TestResultResponse
 from alla_core.origins import require_allowed_origin
@@ -102,6 +108,7 @@ class TestOpsMcpClient:
         self._token = settings.token
         self._page_size = settings.page_size
         self._max_pages = settings.max_pages
+        self._detail_concurrency = settings.detail_concurrency
         self._max_attachment_bytes = settings.logs_max_attachment_bytes
         # Хранится не больше, чем попросит самый щедрый потребитель (логи или скриншоты).
         self._stored_bytes = max(settings.logs_max_attachment_bytes, settings.images_max_bytes + 1)
@@ -134,7 +141,7 @@ class TestOpsMcpClient:
         async with self._init_lock:
             return await self._initialize()
 
-    async def _initialize(self) -> list[dict[str, Any]]:
+    async def _initialize(self, *, require_project: bool = True) -> list[dict[str, Any]]:
         """Новый сеанс: ``initialize`` без старого сеанса, затем ``tools/list`` уже в новом.
 
         Старый id сеанса заменяется только ответом ``initialize``: параллельные запросы до
@@ -185,7 +192,7 @@ class TestOpsMcpClient:
         self.project_param = params["project"] is not None
         self.project_required = bool(params["project"]) and isinstance(required, list) \
             and params["project"] in required
-        if self.project_required and self.project_id is None:
+        if require_project and self.project_required and self.project_id is None:
             raise McpError(
                 "no_project",
                 f"инструмент {FIND_RESULTS_TOOL} требует проект TestOps ({params['project']}), "
@@ -195,15 +202,105 @@ class TestOpsMcpClient:
         self._generation += 1
         return tools
 
-    async def _ensure_ready(self) -> dict[str, str | None]:
+    async def _ensure_ready(self, *, require_project: bool = True) -> dict[str, str | None]:
         params = self._params
         if params is None:
             async with self._init_lock:
                 if self._params is None:
-                    await self._initialize()
+                    await self._initialize(require_project=require_project)
                 params = self._params
         assert params is not None
+        if require_project and self.project_required and self.project_id is None:
+            raise McpError(
+                "no_project",
+                f"инструмент {FIND_RESULTS_TOOL} требует проект TestOps ({params['project']}), "
+                "а он не задан: нужен ALLURE_PROJECT_ID",
+            )
         return params
+
+    async def find_launch_project(
+        self,
+        launch_id: int,
+        project_ids: Sequence[int],
+        *,
+        concurrency: int | None = None,
+    ) -> int | None:
+        """Найти проект прогона среди кандидатов лёгким запросом ``launch = <id>`` (``size=1``).
+
+        Если проект найден, сохраняет его в ``self.project_id`` и возвращает номер.
+        Если у инструмента на сервере нет параметра проекта, перебор не выполняется (``None``).
+        Системные ошибки TestOps прерывают поиск сразу; единичные ошибки отдельных проектов
+        не мешают проверить остальные (если упали все кандидаты — пробрасывается первая ошибка).
+        """
+        candidates = list(dict.fromkeys(project_ids))
+        if not candidates:
+            return None
+        params = await self._ensure_ready(require_project=False)
+        project_key = params["project"]
+        if not project_key:
+            return None
+
+        sem = asyncio.Semaphore(max(1, concurrency or self._detail_concurrency))
+
+        async def _probe(pid: int) -> bool:
+            async with sem:
+                arguments: dict[str, Any] = {
+                    params["aql"] or "aql": f"launch = {launch_id}",
+                    project_key: pid,
+                }
+                if params["page"]:
+                    arguments[params["page"]] = 0
+                if params["size"]:
+                    arguments[params["size"]] = 1
+                payload = await self._call_tool(arguments)
+                if _items(payload):
+                    return True
+                if isinstance(payload, dict):
+                    total = _int(payload.get("totalElements", payload.get("total")))
+                    if total is not None and total > 0:
+                        return True
+                return False
+
+        order = {pid: idx for idx, pid in enumerate(candidates)}
+        tasks: dict[asyncio.Task[bool], int] = {
+            asyncio.create_task(_probe(pid)): pid for pid in candidates
+        }
+        pending: set[asyncio.Task[bool]] = set(tasks)
+        first_error: BaseException | None = None
+        succeeded = 0
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                hits: list[int] = []
+                for task in done:
+                    pid = tasks[task]
+                    exc = task.exception()
+                    if exc is not None:
+                        if is_fatal_testops_error(exc):
+                            raise exc
+                        if first_error is None:
+                            first_error = exc
+                        logger.warning(
+                            "TestOps MCP: проверка проекта %d для запуска %d не удалась: %s",
+                            pid, launch_id, exc,
+                        )
+                        continue
+                    succeeded += 1
+                    if task.result():
+                        hits.append(pid)
+                if hits:
+                    found = min(hits, key=order.__getitem__)
+                    self.project_id = found
+                    return found
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        if succeeded == 0 and first_error is not None:
+            raise first_error
+        return None
 
     # --- Протокол TestResultsProvider ---
 
@@ -484,20 +581,27 @@ class TestOpsMcpClient:
     # --- JSON-RPC ---
 
     async def _call_tool(self, arguments: dict[str, Any]) -> Any:
-        result = await self._rpc("tools/call", {"name": FIND_RESULTS_TOOL, "arguments": arguments})
+        has_project = any(key in arguments for key in _PARAM_CANDIDATES["project"])
+        result = await self._rpc(
+            "tools/call",
+            {"name": FIND_RESULTS_TOOL, "arguments": arguments},
+            require_project=not has_project,
+        )
         return tool_payload(result, f"{FIND_RESULTS_TOOL} ({arguments})")
 
-    async def _rpc(self, method: str, params: dict[str, Any]) -> Any:
+    async def _rpc(
+        self, method: str, params: dict[str, Any], *, require_project: bool = True,
+    ) -> Any:
         """Запрос JSON-RPC в открытом сеансе; 404 (сервер забыл сеанс) — одно новое открытие на
         всех, кто его получил (поколение сеанса), и повтор."""
-        await self._ensure_ready()
+        await self._ensure_ready(require_project=require_project)
         generation = self._generation
         exchange = await self._request(method, params)
         if exchange.status == 404 and self._session_id:
             async with self._init_lock:
                 if self._generation == generation or self._params is None:
                     logger.info("MCP TestOps: сеанс истёк, открываю новый")
-                    await self._initialize()
+                    await self._initialize(require_project=require_project)
             exchange = await self._request(method, params)
         return self._result(exchange, method, had_session=True)
 
