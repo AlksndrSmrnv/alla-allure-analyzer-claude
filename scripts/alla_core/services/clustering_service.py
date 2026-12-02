@@ -65,8 +65,13 @@ from alla_core.models.clustering import (
     NearPair,
 )
 from alla_core.models.testops import FailedTestSummary
-from alla_core.utils.log_events import SOURCE_MARK_RE, error_field_codes, strip_source_marks
-from alla_core.utils.log_focus import strip_log_selection_metadata
+from alla_core.utils.log_events import (
+    error_field_codes,
+    has_error_fields,
+    iter_events,
+    strip_source_marks,
+)
+from alla_core.utils.log_focus import split_source_mark, strip_log_selection_metadata
 from alla_core.utils.message_resources import (
     MessageResources,
     message_resources,
@@ -259,6 +264,46 @@ def _build_trace_document(
     return normalize_text(compacted) if compacted else ""
 
 
+def _file_error_text(body: str) -> str:
+    """Оставить в теле секции ``файл`` только события-ошибки (и нераспознанный текст).
+
+    Для общего лога ``ErrorBlocksHandler`` включает и обычные записи операции теста
+    (INFO/WARN/DEBUG). В кластеризацию они не входят: одинаковые ``INFO Request
+    received`` разных операций иначе держали бы вместе разные ошибки в ``_LogErrorGate``
+    и давали ложный log override.
+    """
+    kept = [
+        "\n".join(event.lines).strip("\n")
+        for event in iter_events(body)
+        if event.kind != "level" or event.reports_error
+    ]
+    return "\n\n".join(part for part in kept if part.strip())
+
+
+def _filter_file_error_sections(log_snippet: str) -> str:
+    """Убрать из секций ``файл`` обычные (не-ошибочные) записи лога операции.
+
+    Если в секции ``файл`` не осталось ошибок, секция убирается целиком — пустой
+    заголовок иначе дал бы непустой документ и ложную похожесть 1.0.
+    """
+    headers = list(_LOG_SECTION_HEADER_RE.finditer(log_snippet))
+    if not headers:
+        return _file_error_text(log_snippet)
+
+    kept_parts: list[str] = []
+    for idx, match in enumerate(headers):
+        header_line = match.group(0)
+        body_start = match.end()
+        body_end = headers[idx + 1].start() if idx + 1 < len(headers) else len(log_snippet)
+        body = log_snippet[body_start:body_end].strip()
+        if match.group("section_type") == "файл":
+            body = _file_error_text(body)
+            if not body:
+                continue
+        kept_parts.append(f"{header_line}\n{body}")
+    return "\n\n".join(kept_parts)
+
+
 def _build_log_document(
     failure: FailedTestSummary,
     *,
@@ -268,8 +313,9 @@ def _build_log_document(
     """Собрать log-документ из log_snippet с предварительной компактацией.
 
     Перед компактацией убираются HTTP-секции, содержащие только
-    корреляционные ID — они одинаковы после нормализации и создают
-    ложную схожесть между несвязанными тестами.
+    корреляционные ID, и обычные (не-ошибочные) записи секций ``файл`` —
+    они одинаковы после нормализации и создают ложную схожесть между
+    несвязанными тестами.
     """
     if not failure.log_snippet:
         return ""
@@ -277,7 +323,7 @@ def _build_log_document(
     snippet = strip_source_marks(failure.log_snippet)
     if failure.log_selection_truncated:
         snippet = strip_log_selection_metadata(snippet)
-    filtered = _strip_correlation_only_http_sections(snippet)
+    filtered = _filter_file_error_sections(_strip_correlation_only_http_sections(snippet))
     if not filtered.strip():
         return ""
     compacted = _compact_trace(
@@ -306,8 +352,8 @@ _TOKEN_RE = re.compile(r"(?u)\b\w\w+\b")
 def _file_sections(snippet: str) -> list[str]:
     """Тела секций ``--- [файл: …] ---``; лог без заголовков — одна такая секция.
 
-    В них ``ErrorBlocksHandler`` оставил только события-ошибки. Секции ``HTTP`` и
-    ``журнал`` (весь JSON-массив, с INFO) в документ ошибок не входят.
+    Секции ``HTTP`` и ``журнал`` (весь JSON-массив, с INFO) в документ ошибок не входят;
+    из секций ``файл`` обычные записи операции отсеивает :func:`_file_error_text`.
     """
     headers = list(_LOG_SECTION_HEADER_RE.finditer(snippet))
     if not headers:
@@ -358,8 +404,9 @@ def _log_error_blocks(
         snippet = strip_log_selection_metadata(snippet)
     blocks: list[_ErrorBlock] = []
     for body in _file_sections(snippet):
-        # Блоки событий разделены пустыми строками (render_error_blocks).
-        for raw in re.split(r"\n[ \t]*\n", body):
+        # Блоки событий разделены пустыми строками (render_event_blocks); обычные записи
+        # операции (INFO/WARN/DEBUG) в gate по ошибкам не входят.
+        for raw in re.split(r"\n[ \t]*\n", _file_error_text(body)):
             raw_lines = raw.splitlines()
             lines = [line for index, line in enumerate(raw_lines)
                      if line.strip() and not _is_frame(raw_lines, index)]
@@ -1216,13 +1263,37 @@ _HTTP_STATUS_RE = re.compile(
 def _log_codes(failure: FailedTestSummary) -> tuple[str, ...]:
     """Коды ошибок из исходного лога: нормализованный уже заменил длинные числа на <NUM>."""
     raw = strip_source_marks(failure.log_snippet or "")
+    if failure.log_selection_truncated:
+        raw = strip_log_selection_metadata(raw)
+    raw = _filter_file_error_sections(_strip_correlation_only_http_sections(raw))
     http = {"http=" + (a or b) for a, b in _HTTP_STATUS_RE.findall(raw)}
     return tuple(sorted(set(numeric_codes(raw)) | set(error_field_codes(raw)) | http))
 
 
 def _error_events(failure: FailedTestSummary) -> int:
-    """Сколько событий-ошибок в логе теста: по пометкам строк источника (шаг 2)."""
-    return len(SOURCE_MARK_RE.findall(failure.log_snippet or ""))
+    """Сколько событий-ошибок в логе теста (обычные INFO/WARN не считаются)."""
+    if not failure.log_snippet:
+        return 0
+    snippet = failure.log_snippet
+    if failure.log_selection_truncated:
+        snippet = strip_log_selection_metadata(snippet)
+    count = 0
+    for body in _file_sections(snippet):
+        in_non_error = False
+        for raw in re.split(r"\n[ \t]*\n", body):
+            mark, content = split_source_mark(raw.strip("\n"))
+            if mark is None:
+                continue
+            events = list(iter_events(content))
+            if any(event.kind != "plain" for event in events):
+                non_error = all(event.kind == "level" and not event.reports_error for event in events)
+                in_non_error = events[-1].kind == "level" and not events[-1].reports_error
+                if not non_error:
+                    count += 1
+            elif not in_non_error or has_error_fields(content):
+                in_non_error = False
+                count += 1
+    return count
 
 
 def select_examples(

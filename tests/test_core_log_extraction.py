@@ -711,12 +711,16 @@ class TestOperationLog:
     @staticmethod
     async def _enrich(attachments: list[tuple[AttachmentMeta, bytes]],
                       message: str | None = None,
-                      keys: tuple[str, ...] = ()) -> tuple[FailedTestSummary, _CountingProvider]:
+                      keys: tuple[str, ...] = (),
+                      max_snippet_chars: int = 64 * 1024) -> tuple[FailedTestSummary, _CountingProvider]:
         provider = _CountingProvider([att for att, _ in attachments],
                                      {att.id: content for att, content in attachments
                                       if att.id is not None})
-        service = LogExtractionService(provider, LogExtractionConfig(concurrency=1,
-                                                                     operation_id_keys=keys))
+        service = LogExtractionService(provider, LogExtractionConfig(
+            concurrency=1,
+            max_snippet_chars=max_snippet_chars,
+            operation_id_keys=keys,
+        ))
         summary = make_summary()
         summary.status_message = message
         await service.enrich_with_logs([summary])
@@ -733,11 +737,13 @@ class TestOperationLog:
 
         snippet = summary.log_snippet or ""
         # Повтор свёрнут бы в первое вхождение — чужое; отбор идёт до свёртки.
+        assert "Create order ORD-11" in snippet
         assert "Order ORD-11 failed" in snippet and "Stock.java:42" in snippet
+        assert snippet.index("Create order ORD-11") < snippet.index("Order ORD-11 failed")
         assert "ORD-90" not in snippet and "DECLINED" not in snippet
         assert "without operation" not in snippet
         assert "foreign upstream" not in snippet and "op-other" not in snippet
-        assert summary.foreign_log_events == 3
+        assert summary.foreign_log_events == 4
         assert summary.operation_ids == ["operUID=op-own-1"]
         assert summary.operation_logs == ["service.log"]
         assert summary.correlation_hint == "operUID=op-own-1"
@@ -805,7 +811,7 @@ class TestOperationLog:
         summary, _ = await self._enrich([(log, _SHARED_LOG)])
 
         assert summary.log_snippet is None
-        assert summary.foreign_log_events == 4
+        assert summary.foreign_log_events == 6
         assert summary.operation_ids == [] and summary.operation_logs == ["service.log"]
         assert summary.correlation_hint is None
 
@@ -865,6 +871,103 @@ class TestOperationLog:
         snippet = summary.log_snippet or ""
         assert "own failure" in snippet and "foreign failure" not in snippet
         assert summary.foreign_log_events == 1
+
+    @pytest.mark.asyncio
+    async def test_keeps_own_non_error_events_when_app_has_no_error(self):
+        """Тест упал без ошибки в приложении: записи его операции (INFO/WARN/DEBUG) сохраняются."""
+        content = (
+            b"2026-10-03 11:00:00.050 [boot] INFO  Service started\n"
+            b"2026-10-03 11:00:00.100 [exec-1] [operUID=op-own-7] INFO  Transfer accepted amount=1500.00\n"
+            b"2026-10-03 11:00:00.120 [exec-2] [operUID=op-other-9] ERROR Foreign ABS failure\n"
+            b"2026-10-03 11:00:00.140 [exec-1] [operUID=op-own-7] WARN  Daily limit 90% reached\n"
+            b"2026-10-03 11:00:00.160 [exec-1] [operUID=op-own-7] DEBUG Step audit persisted\n"
+            b"2026-10-03 11:00:00.200 [exec-1] [operUID=op-own-7] INFO  Transfer executed doc=0042-118207\n"
+            b"2026-10-03 11:00:00.250 [exec-3] [operUID=op-other-8] INFO  Other transfer ok\n"
+        )
+        log = AttachmentMeta(id=1, name="payhub.log", type="text/plain")
+        request = AttachmentMeta(id=2, name="Request", type="application/json")
+        summary, _ = await self._enrich([
+            (log, content),
+            (request, b'{"headers": {"operUID": "op-own-7"}}'),
+        ])
+
+        snippet = summary.log_snippet or ""
+        assert "Transfer accepted amount=1500.00" in snippet
+        assert "Daily limit 90% reached" in snippet
+        assert "Step audit persisted" in snippet
+        assert "Transfer executed doc=0042-118207" in snippet
+        assert "Foreign ABS failure" not in snippet
+        assert "Other transfer ok" not in snippet
+        assert "Service started" not in snippet
+        assert summary.operation_ids == ["operUID=op-own-7"]
+        assert summary.operation_logs == ["payhub.log"]
+        assert summary.foreign_log_events == 3
+
+    @pytest.mark.asyncio
+    async def test_error_events_have_priority_over_own_info_within_snippet_limit(self):
+        """При переполнении лимита сниппета ошибки операции не вытесняются её INFO-записями."""
+        lines = [
+            f"2026-10-03 11:00:{i:02d}.100 [operUID=op-own-1] INFO  OrderService step {i} "
+            f"payload {'x' * 70}\n"
+            for i in range(12)
+        ]
+        lines.append(
+            "2026-10-03 11:00:20.000 [operUID=op-own-1] ERROR NullPointerException: discount is null\n"
+        )
+        lines.append(
+            "2026-10-03 11:00:21.000 [operUID=op-other-2] ERROR Foreign timeout must not appear\n"
+        )
+        log = AttachmentMeta(id=1, name="service.log", type="text/plain")
+        request = AttachmentMeta(id=2, name="Request", type="application/json")
+        summary, _ = await self._enrich(
+            [(log, "".join(lines).encode()), (request, b'{"headers": {"operUID": "op-own-1"}}')],
+            message="OrderService step payload mismatch",
+            max_snippet_chars=550,
+        )
+
+        snippet = summary.log_snippet or ""
+        assert len(snippet) <= 550
+        assert summary.log_selection_truncated is True
+        assert "NullPointerException: discount is null" in snippet
+        assert "Foreign timeout" not in snippet
+        assert "OrderService step 0" in snippet
+
+    @pytest.mark.asyncio
+    async def test_own_info_only_stays_within_snippet_limit(self):
+        """Одни INFO-записи операции без ошибок тоже режутся по лимиту сниппета."""
+        lines = [
+            f"2026-10-03 11:00:{i:02d}.100 [operUID=op-own-1] INFO  Transfer step {i} {'y' * 70}\n"
+            for i in range(15)
+        ]
+        lines.append(
+            "2026-10-03 11:00:30.000 [operUID=op-other-2] ERROR Foreign error excluded\n"
+        )
+        log = AttachmentMeta(id=1, name="service.log", type="text/plain")
+        request = AttachmentMeta(id=2, name="Request", type="application/json")
+        summary, _ = await self._enrich(
+            [(log, "".join(lines).encode()), (request, b'{"headers": {"operUID": "op-own-1"}}')],
+            message="Transfer step 9 mismatch",
+            max_snippet_chars=550,
+        )
+
+        snippet = summary.log_snippet or ""
+        assert len(snippet) <= 550
+        assert summary.log_selection_truncated is True
+        assert "Transfer step 0" in snippet
+        assert "Foreign error excluded" not in snippet
+
+    @pytest.mark.asyncio
+    async def test_non_shared_log_still_skips_info_events(self):
+        """Лог без id операций остаётся в прежнем режиме: обычные INFO не берутся."""
+        content = (
+            b"2026-10-03 11:00:00.100 [main] INFO  Request received\n"
+            b"2026-10-03 11:00:00.200 [main] WARN  Slow query\n"
+        )
+        log = AttachmentMeta(id=1, name="app.log", type="text/plain")
+        summary, _ = await self._enrich([(log, content)])
+
+        assert summary.log_snippet is None
+        assert summary.operation_logs == [] and summary.foreign_log_events == 0
 
 
 class TestDetailsAttachmentAugmentation:

@@ -325,3 +325,40 @@ def test_task_without_code_hints_says_code_not_found_and_forbids_searching(frame
         assert "Кадры стека из кода проекта" not in head
         for line in frames:  # «Caused by» остаётся в задании как данные о причине
             assert line in head
+
+
+def test_error_events_outrank_matching_info_events_in_streaming_and_focus():
+    """Ошибки лога важнее обычных INFO-записей, даже если INFO совпадает со словами ассерта."""
+    from alla_core.utils.log_focus import StreamingLogSelector, focus_log
+
+    info_blocks = [
+        f"[строка {i + 1}]\n2026-10-03 11:00:{i:02d}.100 [INFO] OrderService createOrder "
+        f"retry_on_error=false payload {'x' * 80}"
+        for i in range(12)
+    ]
+    multiline_info = (
+        "[строки 13–14]\n2026-10-03 11:00:13.000 [INFO] OrderService payload:\n"
+        '{"order": "ORD-11",\n\n'
+        '[строки 15–16]\n"detail": "OrderService createOrder ' + "z" * 90 + '"}'
+    )
+    error_block = (
+        "[строка 20]\n2026-10-03 11:00:20.000 [ERROR] DiscountEngine: rule DR-5 missing"
+    )
+    business_error = (
+        '[строка 21]\n2026-10-03 11:00:21.000 [INFO] AccountClient - Response '
+        '{"status":"REJECTED","errorCode":6,"errorMessage":"счет закрыт"}'
+    )
+    body = "\n\n".join([*info_blocks, multiline_info, error_block, business_error])
+    error_text = "OrderService createOrder ORD-11 detail mismatch"
+
+    selector = StreamingLogSelector(error_text, 750)
+    selector.add_section("--- [файл: service.log] ---", body)
+    streamed = selector.render()
+    assert len(streamed) <= 750
+    assert "rule DR-5 missing" in streamed
+    assert '"errorCode":6' in streamed
+
+    focused = focus_log(f"--- [файл: service.log] ---\n{body}", error_text, 750)
+    assert len(focused) <= 750
+    assert "rule DR-5 missing" in focused
+    assert '"errorCode":6' in focused

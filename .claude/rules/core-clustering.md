@@ -20,8 +20,11 @@ paths:
    ниже `clustering_step_strict_threshold`, пара не сливается. Gate применяется до
    message/log, log override его не обходит.
 3. **Лог — gate по ошибкам** (`_LogErrorGate`): пара не сливается, если ошибки логов явно
-   разные. Лог — блоки событий-ошибок секций `файл` (там только они; `HTTP` и `журнал` — весь
-   JSON-массив с INFO — не входят) без пометок строк, кадров стека (Java `at …`, `... N more`,
+   разные. Лог — блоки событий-ошибок секций `файл` (обычные INFO/WARN/DEBUG записи операции
+   из общего лога отсеивает `_file_error_text` и в `_LogErrorGate`, и в `_build_log_document`/
+   `_log_codes`/`_error_events`, чтобы одинаковые `INFO Request received` не держали разные
+   ошибки вместе и не давали ложный log override; `HTTP` и `журнал` — весь JSON-массив с INFO
+   — в gate не входят) без пометок строк, кадров стека (Java `at …`, `... N more`,
    Python `File "…", line N`, Go — файл `\t/app/x.go:42 +0x1c` или ассемблерный рантайма
    `\t…/asm_amd64.s:1650 +0x1` и функция строкой выше, заголовок `goroutine N [running]:`;
    общие кадры net/http и `runtime.goexit` держали вместе разные паники),

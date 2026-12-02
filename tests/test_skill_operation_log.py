@@ -49,7 +49,7 @@ def test_shared_log_gives_each_test_only_its_operation(
     assert f"[{LOG_NOT_FOUND}: id операции теста" in task and "shop-service.log" in task
     assert "DR-5" not in task and "DECLINED" not in task
     # Обязательного начала «лог операции не найден» нет: пометка уже стоит в «Данных».
-    assert "Ошибок операции этого теста в общем логе не нашлось" in " ".join(task.split())
+    assert "Записей операции этого теста в общем логе не нашлось" in " ".join(task.split())
 
 
 def test_analysis_without_the_operation_log_in_missing_is_sent_back(
@@ -111,8 +111,8 @@ def test_log_note_only_when_an_operation_log_gave_nothing() -> None:
     own = FailedTestSummary(test_result_id=1, name="t", status="failed",
                             operation_logs=["service.log"], operation_ids=["rqUID=r-1"],
                             foreign_log_events=3)
-    assert log_note_for(own) == (f"[{LOG_NOT_FOUND}: в service.log нет ошибок операции этого "
-                                 "теста (rqUID=r-1); ошибки других операций (3) не показаны]")
+    assert log_note_for(own) == (f"[{LOG_NOT_FOUND}: в service.log нет записей операции этого "
+                                 "теста (rqUID=r-1); записи других операций (3) не показаны]")
     own.log_snippet = "--- [файл: service.log] ---\nown error"
     assert log_note_for(own) is None
     plain = FailedTestSummary(test_result_id=2, name="t", status="failed")
@@ -122,7 +122,7 @@ def test_log_note_only_when_an_operation_log_gave_nothing() -> None:
 def test_task_variant_for_a_missing_operation_log() -> None:
     task = " ".join(build_task_text(has_symptom=True, has_log=False, low_evidence=False,
                                     has_kb=False, log_not_found=True).split())
-    assert "Начни с" not in task and "Ошибок операции этого теста в общем логе не нашлось" in task
+    assert "Начни с" not in task and "Записей операции этого теста в общем логе не нашлось" in task
     assert "Лог операции этого теста не найден — в «НЕ ХВАТАЕТ» назови его" in task
     assert "Что лога в данных нет" not in task
 
@@ -203,7 +203,7 @@ def test_http_response_does_not_replace_the_operation_log() -> None:
     text = " ".join(task.text.split())
     assert "Лог операции этого теста не найден — в «НЕ ХВАТАЕТ» назови его" in text
     # Вариант задания — «лога нет»: HTTP-ответ — симптом, а не лог сервиса.
-    assert "Ошибок операции этого теста в общем логе не нашлось" in text
+    assert "Записей операции этого теста в общем логе не нашлось" in text
     assert "500 и другие 5xx без текста ошибки сервиса" in text
 
 
@@ -244,3 +244,37 @@ def test_http_response_beside_a_service_log_is_the_symptom() -> None:
     text = " ".join(task.text.split())
     assert "Первое — симптом из ошибки или трейса" in text  # вариант «симптом + лог»
     assert "сообщения об ошибке и стек-трейса нет, анализ построен по логу" not in text
+
+
+def test_shared_log_with_only_own_info_records_is_shown_not_marked_missing() -> None:
+    """Тест упал без ошибки в приложении: INFO/WARN его операции идут в задание, без log_not_found."""
+    test = FailedTestSummary(
+        test_result_id=1, name="transferAmountEchoed", status="failed",
+        status_message='expected:<"1500.00"> but was:<"1500.0">',
+        correlation_hint="operUID=op-7", operation_ids=["operUID=op-7"],
+        operation_logs=["payhub.log"], foreign_log_events=5,
+        log_snippet=(
+            "--- [файл: payhub.log] ---\n"
+            "[строка 10]\n"
+            "2026-10-14 12:30:09,104 INFO  [ru.finplat.payhub] [operUID=op-7] "
+            "Transfer executed, ABS document 0042-118207"
+        ),
+    )
+    cluster = FailureCluster(
+        cluster_id="c", label='expected:<"1500.00"> but was:<"1500.0">',
+        signature=ClusterSignature(), member_test_ids=[1], member_count=1,
+        representative_test_id=1, example_message=test.status_message,
+        examples=[ClusterExample(role="typical", test_result_id=1)],
+    )
+    task = build_cluster_task_with_sources(
+        cluster=cluster, position=1, total=1, launch_id=1, answer_path="/a.md",
+        next_command="next", tests_by_id={1: test}, log_snippet=test.log_snippet,
+        full_trace=None, frames=[], hints=[], settings=Settings(),
+    )
+
+    assert not task.log_not_found
+    assert log_note_for(test) is None
+    data_section = task.text.split("## Задание")[0]
+    assert LOG_NOT_FOUND not in data_section
+    assert "Transfer executed, ABS document 0042-118207" in task.text
+    assert "Если явной ошибки в логе нет" in " ".join(task.text.split())

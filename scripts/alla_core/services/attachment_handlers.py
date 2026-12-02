@@ -23,6 +23,7 @@ import ijson
 
 from alla_core.models.testops import AttachmentMeta
 from alla_core.utils.log_events import (
+    LogEvent,
     error_events,
     is_log_text,
     iter_events,
@@ -243,10 +244,14 @@ class StructuredErrorLogHandler:
 
 @dataclass
 class ErrorBlocksHandler:
-    """Извлекает события-ошибки из текстовых вложений, JSON-логов строками и массивом.
+    """Извлекает события из текстовых вложений, JSON-логов строками и массивом.
 
-    Каждый блок начинается пометкой строк источника (``[строки 120–134]``),
-    точные повторы свёрнуты в первое вхождение (:func:`render_error_blocks`).
+    Из обычного лога (без id операций) берутся только события-ошибки (:func:`error_events`).
+    Из общего лога сервиса (``ctx.operation_ids is not None``) берутся записи операции теста
+    любого уровня (только по своим id; при переполнении лимита :mod:`alla_core.utils.log_focus`
+    держит приоритет ошибок). Каждый блок начинается пометкой строк источника
+    (``[строки 120–134]``), точные повторы свёрнуты в первое вхождение
+    (:func:`render_event_blocks`).
     """
 
     name: str = "error-blocks"
@@ -259,14 +264,20 @@ class ErrorBlocksHandler:
             return None
         if ctx.decoded_text is None:
             return None
-        events = list(error_events(_log_text(ctx.decoded_text)))
+        log_text = _log_text(ctx.decoded_text)
         foreign = 0
         if ctx.operation_ids is not None:
             ids = ctx.operation_ids
-            own = [event for event in events
-                   if belongs_to_operation(event.text, ids, ctx.operation_keys)]
-            foreign = len(events) - len(own)
-            events = own
+            events: list[LogEvent] = []
+            for event in iter_events(log_text):
+                if not event.text.strip():
+                    continue
+                if belongs_to_operation(event.text, ids, ctx.operation_keys):
+                    events.append(event)
+                else:
+                    foreign += 1
+        else:
+            events = list(error_events(log_text))
         blocks = render_event_blocks(events)
         if not blocks.strip():
             if foreign:

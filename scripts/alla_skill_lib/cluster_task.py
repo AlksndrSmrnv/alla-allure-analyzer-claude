@@ -258,7 +258,7 @@ def has_service_log(snippet: str | None) -> bool:
 
 
 def log_note_for(test: FailedTestSummary) -> str | None:
-    """Пометка вместо лога: общий лог был, а ошибок операции этого теста в нём нет.
+    """Пометка вместо лога: общий лог был, а записей операции этого теста в нём нет.
 
     Ядро берёт из лога с id операций только записи своей операции (``core-logs.md``);
     чужих в данных нет, и модель должна видеть, что лог искали, а не что его не было.
@@ -267,10 +267,10 @@ def log_note_for(test: FailedTestSummary) -> str | None:
     if not test.operation_logs or has_service_log(test.log_snippet):
         return None
     names = ", ".join(test.operation_logs)
-    others = (f"ошибки других операций ({test.foreign_log_events}) не показаны"
+    others = (f"записи других операций ({test.foreign_log_events}) не показаны"
               if test.foreign_log_events else "записи других операций не показаны")
     if test.operation_ids:
-        return (f"[{LOG_NOT_FOUND}: в {names} нет ошибок операции этого теста "
+        return (f"[{LOG_NOT_FOUND}: в {names} нет записей операции этого теста "
                 f"({', '.join(test.operation_ids)}); {others}]")
     return (f"[{LOG_NOT_FOUND}: id операции теста (operUID, rqUID… в запросе или сообщении) "
             f"неизвестен, а в {names} записи с id операций — чьи они, не понять; {others}]")
@@ -802,7 +802,7 @@ def build_task_text(
         # Обязательного начала «лога в данных нет» больше нет: в проектах без логов оно
         # повторялось у каждой проблемы и ничего не добавляло к выводу.
         what = (
-            f"1–2 предложения по {by}. Ошибок операции этого теста в общем логе не нашлось, "
+            f"1–2 предложения по {by}. Записей операции этого теста в общем логе не нашлось, "
             "записей других операций в данных нет: не пиши, что лог пуст или без ошибок, и "
             "ошибок других тестов не додумывай."
         ) if log_not_found else (

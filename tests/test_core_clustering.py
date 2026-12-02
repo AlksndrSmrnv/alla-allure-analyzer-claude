@@ -1605,3 +1605,84 @@ def test_near_pair_reason_is_the_first_gate_of_each_pair() -> None:
     assert sorted(pair.reason for pair in report.near_pairs) == ["log", "step", "step"]
     assert {pair["reason"] for pair in report.model_dump(mode="json")["near_pairs"]} == {
         "log", "step"}
+
+
+def test_shared_info_events_do_not_break_log_gate_or_trigger_log_override() -> None:
+    """Обычные INFO/WARN записи из общего лога операции не держат разные ошибки в gate,
+    не склеивают разные падения через log override и не считаются ошибками в примерах."""
+    shared_info = (
+        "[строка 1]\n"
+        "2026-10-14 12:30:09,104 INFO  [ru.finplat.payhub] [operUID=op-1] "
+        "Transfer request received: amount=1500.00 RUB\n\n"
+        "[строка 2]\n"
+        "2026-10-14 12:30:10,140 WARN  [ru.finplat.payhub] [operUID=op-1] "
+        "Daily limit is 90% used"
+    )
+    pool = (
+        "--- [файл: payhub.log] ---\n"
+        + shared_info
+        + "\n\n[строки 3–5]\n"
+        + _log(POOL_LOG).strip()
+    )
+    npe = (
+        "--- [файл: payhub.log] ---\n"
+        + shared_info.replace("op-1", "op-2")
+        + "\n\n[строки 6–8]\n"
+        + _log(NPE_LOG).strip()
+    )
+    info_only = (
+        "--- [файл: payhub.log] ---\n"
+        + shared_info.replace("op-1", "op-3")
+        + "\n\n[строка 9]\n"
+        "2026-10-14 12:30:10,302 INFO  [ru.finplat.payhub] [operUID=op-3] "
+        "Transfer executed, ABS document 0042-118207"
+    )
+
+    # 1. Одинаковый симптом + общий INFO-шаблон + разные ERROR → gate по ошибкам разделяет.
+    f1 = make_failed_test_summary(
+        test_result_id=1, status_message=ASSERT_500,
+        failed_step_path="Execute transfer", log_snippet=pool,
+    )
+    f2 = make_failed_test_summary(
+        test_result_id=2, status_message=ASSERT_500,
+        failed_step_path="Execute transfer", log_snippet=npe,
+    )
+    assert _groups([f1, f2]) == [[1], [2]]
+
+    # 2. Разные симптомы + одинаковый INFO-only лог (без ошибок в приложении) → log override
+    # не склеивает их, и не склеивает INFO-only с ERROR-падением.
+    f3 = make_failed_test_summary(
+        test_result_id=3, status_message="AssertionError: balance formatting mismatch",
+        failed_step_path="Execute transfer", log_snippet=info_only,
+    )
+    f4 = make_failed_test_summary(
+        test_result_id=4, status_message="NullPointerException: receiptPdf is null",
+        failed_step_path="Execute transfer", log_snippet=info_only.replace("op-3", "op-4"),
+    )
+    f5 = make_failed_test_summary(
+        test_result_id=5, status_message="IllegalStateException: audit screen closed",
+        failed_step_path="Execute transfer", log_snippet=pool,
+    )
+    assert _groups([f3, f4, f5]) == [[3], [4], [5]]
+
+    # 3. Одинаковая ошибка с дополнительными INFO-строками у одного участника не плодит
+    # ложный второй пример и не считает INFO-строки ошибками в select_examples.
+    pool_only = (
+        "--- [файл: payhub.log] ---\n[строки 3–5]\n"
+        + _log(POOL_LOG).strip()
+    )
+    report = ClusteringService(ClusteringConfig(log_similarity_weight=0.15)).cluster_failures(
+        launch_id=1,
+        failures=[
+            make_failed_test_summary(
+                test_result_id=10, status_message=ASSERT_500,
+                failed_step_path="Execute transfer", log_snippet=pool,
+            ),
+            make_failed_test_summary(
+                test_result_id=11, status_message=ASSERT_500,
+                failed_step_path="Execute transfer", log_snippet=pool_only,
+            ),
+        ],
+    )
+    assert report.cluster_count == 1
+    assert len(report.clusters[0].examples) == 1

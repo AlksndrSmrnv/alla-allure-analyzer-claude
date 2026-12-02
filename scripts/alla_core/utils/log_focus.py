@@ -16,7 +16,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from alla_core.utils.log_events import SOURCE_MARK_RE, has_error_fields
+from alla_core.utils.log_events import SOURCE_MARK_RE, has_error_fields, iter_events
 
 FOCUS_NOTE = "[лог сокращён: отобраны блоки по связи с ошибкой, пропуски помечены]"
 CONTEXT_LINES = 2
@@ -64,6 +64,8 @@ class _Block:
     header: str | None = None
     source_position: int = 0
     source_total: int = 0
+    # 1 — события-ошибки и прочие секции (HTTP, журнал); 0 — обычные записи лога (INFO/WARN/DEBUG).
+    priority: int = 1
 
     @property
     def cost(self) -> int:
@@ -125,6 +127,7 @@ def focus_log(
     blocks: list[_Block] = []
     originals: dict[int, str] = {}
     for section_index, (_header, texts) in enumerate(sections):
+        in_non_error = False
         for original in texts:
             # Старые пропуски — метаданные, а не важные блоки. Они объединяются
             # с новыми пропусками при render; единственная закрепляемая пометка — footer.
@@ -137,16 +140,24 @@ def focus_log(
                     continue
                 position = len(blocks)
                 if log_selection_truncated and _is_gap_marker(piece):
+                    in_non_error = False
                     blocks.append(_Block(section_index, position, "", 0.0, None, gap=True))
                     continue
+                block_priority, in_non_error = _classify_block(piece, in_non_error=in_non_error)
                 originals[position] = piece
                 text = piece.strip("\n")
                 if len(text) > budget // 2:
                     text = _shrink_block(text, tokens, budget // 2)
-                blocks.append(_Block(section_index, position, text, _block_score(piece, tokens),
-                                     piece.count("\n") + 1))
+                blocks.append(_Block(
+                    section_index, position, text,
+                    _block_score(piece, tokens, priority=block_priority),
+                    piece.count("\n") + 1, priority=block_priority,
+                ))
 
-    priority = sorted((b for b in blocks if not b.gap), key=lambda b: (-b.score, b.position))
+    priority = sorted(
+        (b for b in blocks if not b.gap),
+        key=lambda b: (-b.priority, -b.score, b.position),
+    )
     chosen: list[_Block] = []
     available = budget - _overhead(sections) - (len(footer) + 2 if footer else 0)
     for block in priority:
@@ -239,14 +250,35 @@ def _score(text: str, tokens: dict[str, float]) -> float:
     return sum(weight for token, weight in tokens.items() if token in present)
 
 
-def _block_score(text: str, tokens: dict[str, float]) -> float:
+def _classify_block(text: str, *, in_non_error: bool) -> tuple[int, bool]:
+    """Приоритет блока (1 — ошибка или не-лог, 0 — обычная запись лога) и состояние
+    «продолжаем обычную запись» для следующего абзаца той же секции.
+
+    Ошибки лога (уровень ошибки, Traceback, исключение, поля ошибки ответа) всегда идут
+    выше обычных записей (INFO/WARN/DEBUG), даже если в обычной записи больше общих слов
+    с текстом ошибки теста.
+    """
+    _, body = _split_source_mark(text)
+    events = list(iter_events(body))
+    if any(event.kind != "plain" for event in events):
+        non_error = all(event.kind == "level" and not event.reports_error for event in events)
+        tail_non_error = events[-1].kind == "level" and not events[-1].reports_error
+        return (0 if non_error else 1), tail_non_error
+    if in_non_error and not has_error_fields(body):
+        return 0, True
+    return 1, False
+
+
+def _block_score(text: str, tokens: dict[str, float], *, priority: int = 1) -> float:
     """Пересечение с ошибкой + небольшой бонус блокам с явной ошибкой приложения.
 
     Бонус меньше одного совпавшего слова: он лишь поднимает ERROR-блоки над
     «шумом» (HTTP-сигналы, INFO-журнал), когда пересечения нет ни у кого. Поля ошибки
-    ответа (``"errorCode":6``) — та же явная ошибка, хоть запись и INFO.
+    ответа (``"errorCode":6``) — та же явная ошибка, хоть запись и INFO. Для обычных
+    записей лога (``priority == 0``) бонус не ставится, чтобы слово ``error`` в тексте
+    INFO не поднимало его над более ранними записями.
     """
-    bonus = ERROR_HINT_BONUS if _has_error_hint(text) else 0.0
+    bonus = ERROR_HINT_BONUS if priority > 0 and _has_error_hint(text) else 0.0
     return _score(text, tokens) + bonus
 
 
@@ -473,7 +505,7 @@ class StreamingLogSelector:
         self._literal: list[tuple[str, str]] = []
         self._literal_chars = 0
         self._blocks: dict[int, _Block] = {}
-        self._priority: list[tuple[float, int]] = []
+        self._priority: list[tuple[int, float, int]] = []
         self._sources: dict[int, _RetainedSource] = {}
         self._body_chars = 0
         self._section = 0
@@ -508,17 +540,23 @@ class StreamingLogSelector:
     def _offer_section(self, source: int, header: str, body: str) -> None:
         assert self.budget is not None
         texts = _split_blocks(body)
+        in_non_error = False
         for source_position, raw in enumerate(texts):
+            block_priority, in_non_error = _classify_block(raw, in_non_error=in_non_error)
             text = _shrink_block(raw, self.tokens, self.budget // 2) if len(raw) > self.budget // 2 else raw
-            block = _Block(source, self._position, text, _block_score(raw, self.tokens),
-                           raw.count("\n") + 1, header=header,
-                           source_position=source_position, source_total=len(texts))
+            block = _Block(
+                source, self._position, text,
+                _block_score(raw, self.tokens, priority=block_priority),
+                raw.count("\n") + 1, header=header,
+                source_position=source_position, source_total=len(texts),
+                priority=block_priority,
+            )
             self._position += 1
             self._blocks[block.position] = block
-            heapq.heappush(self._priority, (block.score, -block.position))
+            heapq.heappush(self._priority, (block.priority, block.score, -block.position))
             self._update_source(block, add=True)
             while self._blocks and self._render_size() > self.budget:
-                _score, negative_position = heapq.heappop(self._priority)
+                _priority, _score, negative_position = heapq.heappop(self._priority)
                 removed = self._blocks.pop(-negative_position)
                 self._update_source(removed, add=False)
 
