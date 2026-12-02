@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -24,6 +26,7 @@ REPORTS_DIRNAME = "alla-reports"
 LAST_RUN_FILE = ".last_run"
 SKILL_PROBLEMS_FILE = "skill-problems.md"
 RESUME_WINDOW_HOURS = 24  # неоконченный разбор того же прогона продолжается, а не дублируется
+RUN_DIR_RE = re.compile(r"^(\d+)-\d{8}-\d{6}(?:-\d+)?$")
 # Версия папки разбора. Папку другой версии не продолжить: поддерживается только текущий
 # формат (8: ``fix_auto`` у кластера — проверенная правка из ``alla-kb/fixes/``,
 # ``rerun/learned.json``; 7: ``other_ids`` в ``rerun/plan.json`` — варианты метода для статуса passed в
@@ -365,6 +368,71 @@ def _is_empty(path: Path) -> bool:
         return not path.read_bytes().strip()
     except OSError:
         return False
+
+
+def is_cleanable_run_dir(path: Path, *, older_than: float | None = None) -> bool:
+    """Проверить, что ``path`` — настоящая папка разбора alla-launch (любой версии схемы).
+
+    Защищает ``clean`` от удаления посторонних каталогов с файлом ``run.json`` и симлинков;
+    в отличие от ``read_run``, принимает папки прежних версий ``schema``.
+    """
+    if path.is_symlink() or not path.is_dir():
+        return False
+    match = RUN_DIR_RE.fullmatch(path.name)
+    if match is None:
+        return False
+    for subdir in ("clusters", "analyses"):
+        child = path / subdir
+        if child.is_symlink() or not child.is_dir():
+            return False
+    run_json = path / "run.json"
+    if run_json.is_symlink():
+        return False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(run_json, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            return False
+        if older_than is not None and not (st.st_mtime < older_than):
+            return False
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            run = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(run, dict):
+        return False
+    schema = run.get("schema")
+    launch_id = run.get("launch_id")
+    launch_url = run.get("launch_url")
+    project_root = run.get("project_root")
+    created_at = run.get("created_at")
+    return (
+        type(schema) is int
+        and schema >= 1
+        and type(launch_id) is int
+        and str(launch_id) == match.group(1)
+        and isinstance(launch_url, str)
+        and launch_url.endswith(f"/launch/{launch_id}")
+        and isinstance(project_root, str)
+        and bool(project_root)
+        and isinstance(created_at, str)
+        and bool(created_at)
+        and isinstance(run.get("counts"), dict)
+        and isinstance(run.get("clusters"), list)
+        and isinstance(run.get("triage"), dict)
+    )
 
 
 def write_atomic(path: Path, text: str) -> None:

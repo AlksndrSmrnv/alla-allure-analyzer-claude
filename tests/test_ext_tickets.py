@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -968,3 +969,69 @@ def test_hint_exits_silently_on_green_launch(
     monkeypatch.setattr(sys, "argv", ["ticket_hint.py"])
     assert t.run("hint") == 0
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["/usr/bin/python3", "adapter.py"],
+        ["../other/bin/python", "adapter.py"],
+        ["a/../b/python", "adapter.py"],
+        ["python3", "adapter.py"],
+        ["./adapter.sh"],
+    ],
+)
+def test_adapter_rejects_invalid_relative_command_paths(case: Any, command: list[str]) -> None:
+    ctx, _, _ = case
+    settings = {**ctx["settings"], "adapter_command": command}
+    with pytest.raises(t.TicketError, match="путь от корня проекта"):
+        t.Adapter(ctx, settings)
+
+
+def test_adapter_validates_target_file_exists_is_file_and_executable(
+    case: Any, tmp_path: Path
+) -> None:
+    ctx, _, _ = case
+    project = Path(ctx["project_root"])
+
+    # Несуществующий файл.
+    with pytest.raises(t.TicketError, match="не найден"):
+        t.Adapter(ctx, {**ctx["settings"], "adapter_command": ["bin/missing-adapter"]})
+
+    # Директория (на POSIX имеет бит X_OK, но не является файлом).
+    folder = project / "bin" / "dir-adapter"
+    folder.mkdir(parents=True)
+    with pytest.raises(t.TicketError, match="не найден"):
+        t.Adapter(ctx, {**ctx["settings"], "adapter_command": ["bin/dir-adapter"]})
+
+    # Битый симлинк.
+    broken = project / "bin" / "broken-link"
+    broken.symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(t.TicketError, match="не найден"):
+        t.Adapter(ctx, {**ctx["settings"], "adapter_command": ["bin/broken-link"]})
+
+    # NUL-байт в пути.
+    with pytest.raises(t.TicketError, match="не найден|Некорректный путь"):
+        t.Adapter(ctx, {**ctx["settings"], "adapter_command": ["bin/bad\x00name"]})
+
+    # Обычный неисполняемый файл.
+    script = project / "bin" / "adapter.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o644)
+    with pytest.raises(t.TicketError, match="не исполняемый"):
+        t.Adapter(ctx, {**ctx["settings"], "adapter_command": ["bin/adapter.sh"]})
+
+    # Исполняемый файл внутри проекта принимается.
+    script.chmod(0o755)
+    adapter = t.Adapter(ctx, {**ctx["settings"], "adapter_command": ["bin/adapter.sh", "--flag"]})
+    assert adapter.command == [str(project / "bin" / "adapter.sh"), "--flag"]
+
+    # Штатный симлинк .venv/bin/python наружу проекта и симлинк самой директории .venv
+    # принимаются, а argv[0] сохраняется без resolve() ради pyvenv.cfg.
+    external_venv = tmp_path / "shared-venv"
+    (external_venv / "bin").mkdir(parents=True)
+    (external_venv / "bin" / "python").symlink_to(sys.executable)
+    shutil.rmtree(project / ".venv")
+    (project / ".venv").symlink_to(external_venv, target_is_directory=True)
+    venv_adapter = t.Adapter(ctx, ctx["settings"])
+    assert venv_adapter.command[0] == str(project / ".venv" / "bin" / "python")

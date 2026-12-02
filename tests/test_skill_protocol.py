@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -505,22 +507,134 @@ def test_user_env_file_follows_qwen_home(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_clean_removes_only_old_runs(project: Path, testops: FakeTestOps, capsys) -> None:
-    old_dir, _, _ = _prepare(project, capsys, launch_id=777)
+    old_dir, run_data, _ = _prepare(project, capsys, launch_id=777)
     reports = project / "alla-reports"
     (reports / "history.jsonl").write_text("{}\n", encoding="utf-8")
     fresh = reports / "555-20260101-000000"
     fresh.mkdir()
-    (fresh / "run.json").write_text("{}", encoding="utf-8")
+    (fresh / "clusters").mkdir()
+    (fresh / "analyses").mkdir()
+    fresh_run = {
+        **run_data,
+        "launch_id": 555,
+        "launch_url": "https://testops.example/launch/555",
+    }
+    (fresh / "run.json").write_text(json.dumps(fresh_run), encoding="utf-8")
     long_ago = time.time() - 30 * 86400
     os.utime(old_dir / "run.json", (long_ago, long_ago))
 
     code, out = _run(["clean", "--dry-run", "--project-root", str(project)], capsys)
     assert code == 0 and "Будут удалены" in out and str(old_dir) in out
+    assert str(fresh) not in out
     assert old_dir.exists()
 
     code, out = _run(["clean", "--project-root", str(project)], capsys)
     assert code == 0 and "Удалены" in out
     assert not old_dir.exists() and fresh.exists() and (reports / "history.jsonl").exists()
+
+
+def test_clean_ignores_foreign_broken_and_symlinked_dirs_but_removes_old_schema(
+    project: Path, testops: FakeTestOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    old_dir, run_data, _ = _prepare(project, capsys, launch_id=777)
+    long_ago = time.time() - 30 * 86400
+
+    # Папка прежней версии RUN_SCHEMA должна удаляться clean.
+    legacy = project / "alla-reports" / "888-20260101-000000"
+    legacy.mkdir()
+    (legacy / "clusters").mkdir()
+    (legacy / "analyses").mkdir()
+    legacy_run = {
+        **run_data,
+        "schema": 1,
+        "launch_id": 888,
+        "launch_url": "https://testops.example/launch/888",
+    }
+    (legacy / "run.json").write_text(json.dumps(legacy_run), encoding="utf-8")
+    os.utime(legacy / "run.json", (long_ago, long_ago))
+
+    # Чужая папка с run.json произвольного формата (например, --reports-dir указан мимо).
+    foreign = project / "alla-reports" / "experiment-1"
+    foreign.mkdir()
+    (foreign / "run.json").write_text('{"tool": "other"}', encoding="utf-8")
+    os.utime(foreign / "run.json", (long_ago, long_ago))
+
+    # Папка с похожим именем и структурой, но чужим содержимым run.json.
+    spoofed = project / "alla-reports" / "999-20260101-000000"
+    spoofed.mkdir()
+    (spoofed / "clusters").mkdir()
+    (spoofed / "analyses").mkdir()
+    (spoofed / "run.json").write_text('{"schema": 1, "launch_id": 111}', encoding="utf-8")
+    os.utime(spoofed / "run.json", (long_ago, long_ago))
+
+    # Битый/пустой run.json в папке с похожим именем — не удаляется.
+    broken = project / "alla-reports" / "444-20260101-000000"
+    broken.mkdir()
+    (broken / "clusters").mkdir()
+    (broken / "analyses").mkdir()
+    (broken / "run.json").write_text("{broken", encoding="utf-8")
+    os.utime(broken / "run.json", (long_ago, long_ago))
+
+    # Чрезмерно глубокий JSON (RecursionError в json.loads) не роняет и не останавливает clean.
+    deep = project / "alla-reports" / "333-20260101-000000"
+    deep.mkdir()
+    (deep / "clusters").mkdir()
+    (deep / "analyses").mkdir()
+    (deep / "run.json").write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
+    os.utime(deep / "run.json", (long_ago, long_ago))
+
+    # Симлинк на настоящую старую папку вне reports_dir — не удаляется и не числится удалённым.
+    outside = tmp_path / "outside-run"
+    shutil.copytree(old_dir, outside)
+    os.utime(outside / "run.json", (long_ago, long_ago))
+    linked_dir = project / "alla-reports" / old_dir.name
+    shutil.rmtree(old_dir)
+    linked_dir.symlink_to(outside, target_is_directory=True)
+
+    # Обычная папка с симлинком run.json на старый валидный файл — не удаляется,
+    # в том числе без O_NOFOLLOW (как на Windows).
+    linked_json_dir = project / "alla-reports" / "777-20260102-000000"
+    linked_json_dir.mkdir()
+    (linked_json_dir / "clusters").mkdir()
+    (linked_json_dir / "analyses").mkdir()
+    (linked_json_dir / "run.json").symlink_to(outside / "run.json")
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+    code, out = _run(
+        ["clean", "--reports-dir", str(project / "alla-reports"), "--older-than-days", "14"],
+        capsys,
+    )
+    assert code == 0, out
+    assert out.startswith("STATUS: done")
+    assert f"Удалены папки разборов старше 14 дн.: 1\n- {legacy}" in out
+    assert not legacy.exists()
+    assert foreign.exists() and spoofed.exists() and broken.exists() and deep.exists()
+    assert linked_dir.is_symlink() and outside.exists()
+    assert linked_json_dir.exists()
+
+
+def test_clean_rejects_negative_days_and_reports_rmtree_failure(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        _run(["clean", "--older-than-days", "-1", "--project-root", str(project)], capsys)
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().out.startswith("STATUS: error")
+
+    old_dir, _, _ = _prepare(project, capsys, launch_id=777)
+    long_ago = time.time() - 30 * 86400
+    os.utime(old_dir / "run.json", (long_ago, long_ago))
+
+    def fail_rmtree(_path: Path) -> None:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(cli.shutil, "rmtree", fail_rmtree)
+    code, out = _run(["clean", "--project-root", str(project)], capsys)
+    assert code == 1 and out.startswith("STATUS: error")
+    assert "Удалены папки разборов старше 14 дн.: 0" in out
+    assert "Не удалось удалить папки разборов: 1" in out
+    assert str(old_dir) in out and "access denied" in out
+    assert old_dir.exists()
 
 
 # --- обёртка setup ---------------------------------------------------------------------

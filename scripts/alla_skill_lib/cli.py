@@ -424,6 +424,16 @@ def _project_id(text: str) -> int:
     )
 
 
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"нужно целое число >= 0, получено «{text}»") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"нужно целое число >= 0, получено «{text}»")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = _Parser(add_help=False)
     sub_common = _Parser(add_help=False)
@@ -498,7 +508,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cleaner = commands.add_parser("clean", parents=[common], help="удалить старые папки разборов")
     cleaner.add_argument(
-        "--older-than-days", type=int, default=14, help="старше скольки дней (по умолчанию 14)"
+        "--older-than-days",
+        type=_non_negative_int,
+        default=14,
+        help="старше скольки дней (по умолчанию 14)",
     )
     cleaner.add_argument("--dry-run", action="store_true", help="только показать, что будет удалено")
 
@@ -3164,24 +3177,41 @@ async def _ping_testops(settings: Settings) -> bool:
 
 def cmd_clean(reports_dir: Path, older_than_days: int, *, dry_run: bool) -> int:
     """Удалить папки разборов старше N дней; ``history.jsonl`` и ``.last_run`` остаются."""
+    if older_than_days < 0:
+        print("STATUS: error")
+        print(f"Неверное значение --older-than-days: {older_than_days} (нужно целое число >= 0).")
+        return 2
     if not reports_dir.is_dir():
         print("STATUS: done")
         print(f"Папки отчётов {reports_dir} нет — удалять нечего.")
         return 0
-    limit = time.time() - max(older_than_days, 0) * 86400
+    limit = time.time() - older_than_days * 86400
+    candidates = [
+        path
+        for path in sorted(reports_dir.iterdir())
+        if ws.is_cleanable_run_dir(path, older_than=limit)
+    ]
     removed: list[Path] = []
-    for path in sorted(reports_dir.iterdir()):
-        if not (path / "run.json").is_file():
-            continue  # не папка разбора alla-launch
-        if (path / "run.json").stat().st_mtime < limit:
+    failed: list[tuple[Path, str]] = []
+    for path in candidates:
+        if dry_run:
             removed.append(path)
-    for path in removed:
-        if not dry_run:
-            shutil.rmtree(path, ignore_errors=True)
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            failed.append((path, str(exc)))
+        else:
+            removed.append(path)
     verb = "Будут удалены" if dry_run else "Удалены"
-    print("STATUS: done")
+    print("STATUS: error" if failed else "STATUS: done")
     print(f"{verb} папки разборов старше {older_than_days} дн.: {len(removed)}")
-    print(*(f"- {path}" for path in removed), sep="\n")
+    if removed:
+        print(*(f"- {path}" for path in removed), sep="\n")
+    if failed:
+        print(f"Не удалось удалить папки разборов: {len(failed)}")
+        print(*(f"- {path}: {reason}" for path, reason in failed), sep="\n")
+        return 1
     return 0
 
 

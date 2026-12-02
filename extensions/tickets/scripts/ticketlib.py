@@ -526,9 +526,22 @@ class Adapter:
             raise TicketError("Адаптер не подключён: задай adapter_command.")
         project = Path(ctx["project_root"]).resolve()
         program = Path(command[0])
-        if program.is_absolute() or ".." in program.parts or len(program.parts) < 2:
+        target = project / program
+        if (program.is_absolute() or ".." in program.parts or len(program.parts) < 2
+                or not target.is_relative_to(project)):
             raise TicketError("Первый элемент adapter_command — путь от корня проекта, без PATH.")
-        self.command = [str(project / program), *command[1:]]
+        try:
+            is_file = target.is_file()
+            executable = is_file and os.access(target, os.X_OK)
+        except (OSError, ValueError) as exc:
+            raise TicketError("Некорректный путь к файлу адаптера в adapter_command.") from exc
+        if not is_file:
+            raise TicketError("Файл адаптера из adapter_command не найден или это не обычный файл.")
+        if not executable:
+            raise TicketError("Файл адаптера из adapter_command не исполняемый.")
+        # Оставляем путь без resolve(): .venv/bin/python обычно симлинк на системный интерпретатор
+        # и должен сохранять argv[0] внутри .venv, чтобы Python нашёл pyvenv.cfg.
+        self.command = [str(target), *command[1:]]
         allowed = settings.get("adapter_env", [])
         if not isinstance(allowed, list) or not all(isinstance(key, str) for key in allowed):
             raise TicketError("adapter_env — список имён переменных.")

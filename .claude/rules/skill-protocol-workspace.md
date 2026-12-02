@@ -101,6 +101,14 @@ paths:
   не переназначение. Имя папки после clean может повториться, UUID — новый.
 - Стадии выгрузки идут в stderr. Пустой прогон — `error`. Ошибка одного кластера деградирует
   его до «неизвестно» с предупреждением, а не роняет `prepare`.
+- `clean` (`cli.cmd_clean`, `workspace.is_cleanable_run_dir`): удаляет только настоящие папки
+  разборов `alla-launch` старше `--older-than-days` (значение `< 0` — ошибка аргументов):
+  обычный не-симлинк каталог с именем `<launch_id>-YYYYmmdd-HHMMSS[-N]`, подпапки `clusters/` и
+  `analyses/` (не симлинки) и обычный не-симлинк `run.json` (`O_NOFOLLOW`) с валидными полями
+  разбора (`schema >= 1` любой версии, `launch_id` совпадает с префиксом имени папки, `launch_url`,
+  `project_root`, `created_at`, `counts`, `clusters`, `triage`). Произвольный `--reports-dir`
+  поддерживается без привязки к имени `alla-reports` или `.gitignore`, а сбои `shutil.rmtree`
+  не проглатываются (`STATUS: error` со списком неудалённых).
 - `pipeline` (numpy/scipy/sklearn, ~0,5 с) импортируется только внутри `cmd_prepare`:
   остальные команды вызываются десятки раз за разбор. Охраняет
   `test_cli_does_not_load_clustering_libraries`.
