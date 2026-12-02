@@ -1128,6 +1128,65 @@ class TestOperationLog:
         assert "certificate has expired" in (summary.log_snippet or "")
         assert summary.operation_logs == []
 
+    @pytest.mark.asyncio
+    async def test_extended_formats_and_value_fallback_in_shared_log(self):
+        """В общем логе находятся записи своей операции в JSON, экранированном JSON,
+        типизированном KV и под произвольным ключом/без ключа (fallback по специфичному значению)."""
+        content = (
+            b'2026-10-14 12:00:01.100 INFO  [gw] {"Operuid":"op-ord-1001"} step-json\n'
+            b'2026-10-14 12:00:01.200 INFO  [gw] payload="{\\"Operuid\\":\\"op-ord-1001\\"}" step-esc\n'
+            b'2026-10-14 12:00:01.300 INFO  [gw] Operuid: String "op-ord-1001" step-typed\n'
+            b"2026-10-14 12:00:01.400 WARN  [worker] superUID=op-ord-1001 step-custom-key\n"
+            b"2026-10-14 12:00:01.500 ERROR [worker] [op-ord-1001] step-bare-token\n"
+            b"2026-10-14 12:00:01.600 ERROR [worker] superUID=op-ord-10012 foreign-boundary\n"
+            b'2026-10-14 12:00:01.700 ERROR [gw] {"Operuid":"op-other-9999"} foreign-other\n'
+        )
+        summary, _ = await self._enrich(
+            [(AttachmentMeta(id=1, name="service.log", type="text/plain"), content)],
+            message="AssertionError: transfer failed, Operuid=op-ord-1001",
+        )
+        snippet = summary.log_snippet or ""
+        for marker in ("step-json", "step-esc", "step-typed", "step-custom-key", "step-bare-token"):
+            assert marker in snippet
+        assert "foreign-boundary" not in snippet
+        assert "foreign-other" not in snippet
+        assert summary.operation_logs == ["service.log"]
+        assert summary.foreign_log_events == 2
+
+    @pytest.mark.asyncio
+    async def test_short_numeric_id_requires_known_or_configured_key(self):
+        """Короткий числовой id (1234) находится по известному ключу в разных форматах,
+        но не срабатывает по value-fallback без настройки ключа (защита от port=1234)."""
+        content = (
+            b'2026-10-14 12:00:01.100 INFO  [gw] {"Operuid":"1234"} match-json\n'
+            b'2026-10-14 12:00:01.200 INFO  [gw] payload="{\\"Operuid\\":\\"1234\\"}" match-esc\n'
+            b'2026-10-14 12:00:01.300 INFO  [gw] Operuid: String "1234" match-typed\n'
+            b"2026-10-14 12:00:01.400 ERROR [worker] superUID=1234 custom-short\n"
+            b"2026-10-14 12:00:01.500 ERROR [net] connect port=1234 foreign-port\n"
+            b'2026-10-14 12:00:01.600 ERROR [gw] {"Operuid":"9999"} foreign-other\n'
+        )
+        summary_default, _ = await self._enrich(
+            [(AttachmentMeta(id=1, name="service.log", type="text/plain"), content)],
+            message="AssertionError: failed Operuid=1234",
+        )
+        snippet_default = summary_default.log_snippet or ""
+        assert "match-json" in snippet_default
+        assert "match-esc" in snippet_default
+        assert "match-typed" in snippet_default
+        assert "custom-short" not in snippet_default
+        assert "foreign-port" not in snippet_default
+        assert "foreign-other" not in snippet_default
+
+        summary_custom, _ = await self._enrich(
+            [(AttachmentMeta(id=1, name="service.log", type="text/plain"), content)],
+            message="AssertionError: failed Operuid=1234",
+            keys=("superUID",),
+        )
+        snippet_custom = summary_custom.log_snippet or ""
+        assert "custom-short" in snippet_custom
+        assert "foreign-port" not in snippet_custom
+        assert "foreign-other" not in snippet_custom
+
 
 class TestDetailsAttachmentAugmentation:
     """Details-вложение Expected/Actual поднимается в status_message."""

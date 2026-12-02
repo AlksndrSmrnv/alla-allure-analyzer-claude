@@ -31,6 +31,7 @@ from alla_core.utils.log_events import (
     render_event_blocks,
 )
 from alla_core.utils.log_utils import (
+    contains_operation_value,
     extract_correlation_pairs_from_json,
     format_correlation_pairs,
     operation_ids,
@@ -405,13 +406,16 @@ class HttpSignalsHandler:
 
 
 def belongs_to_operation(text: str, ids: frozenset[str], keys: tuple[str, ...] = ()) -> bool:
-    """Запись лога — операции теста: в ней есть хоть один её id (ключи реестра и ``keys``)."""
+    """Запись лога — операции теста: совпало значение по ключу (реестр + ``keys``) или
+    достаточно уникальное значение id встретилось по границам токена в произвольном формате."""
     if not ids or not text:
         return False
     text_lower = text.lower()
     if not any(value in text_lower for value in ids):
         return False
-    return bool(operation_values(operation_ids(text, keys)) & ids)
+    if operation_values(operation_ids(text, keys)) & ids:
+        return True
+    return contains_operation_value(text, ids)
 
 
 def _entry_text(entry: Any) -> str:

@@ -39,22 +39,29 @@ _CORRELATION_KEYS_LOWER: frozenset[str] = frozenset(_CANONICAL_CORRELATION_KEYS)
 # Ключи реестра (lowercase) — для других модулей: id операции не код ошибки (text_normalization).
 CORRELATION_KEYS = _CORRELATION_KEYS_LOWER
 _CORRELATION_VALUE_PATTERN = r"[A-Za-z0-9\-_.]{4,64}"
+_SCALAR_TYPE_NAMES: tuple[str, ...] = (
+    "string",
+    "str",
+    "integer",
+    "int",
+    "long",
+    "uuid",
+    "number",
+    "biginteger",
+    "char",
+    "varchar",
+    "text",
+)
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
-        "string",
-        "integer",
-        "long",
+        *_SCALAR_TYPE_NAMES,
         "boolean",
-        "uuid",
         "object",
-        "number",
         "double",
         "float",
         "short",
         "byte",
-        "char",
         "bigdecimal",
-        "biginteger",
         "localdatetime",
         "localdate",
         "instant",
@@ -80,26 +87,71 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     }
 )
 _KEY_ALTERNATION = "|".join(re.escape(key) for key in _CANONICAL_CORRELATION_KEYS)
-_CORR_ID_JSON_RE = re.compile(
-    rf"\"(?P<key>{_KEY_ALTERNATION})\"\s*:\s*\"(?P<value>{_CORRELATION_VALUE_PATTERN})\"",
-    re.IGNORECASE,
-)
-_CORR_ID_KV_RE = re.compile(
-    rf"\b(?P<key>{_KEY_ALTERNATION})\b"
-    rf"\s*[=:]\s*\"?(?P<value>{_CORRELATION_VALUE_PATTERN})",
-    re.IGNORECASE,
-)
-_CORR_ID_XML_RE = re.compile(
-    rf"<(?P<key>{_KEY_ALTERNATION})>"
-    rf"(?P<value>{_CORRELATION_VALUE_PATTERN})"
-    rf"</(?:{_KEY_ALTERNATION})>",
-    re.IGNORECASE,
-)
+# Имя типа между ключом и значением: ``Operuid: String "1234"``, ``Operuid: Long 123456``,
+# ``Operuid: String("1234")``. Только горизонтальные пробелы, чтобы не склеивать со следующей строкой.
+_SCALAR_TYPE_PREFIX = f"(?:{'|'.join(_SCALAR_TYPE_NAMES)})"
 
-# Число без кавычек в JSON (``"operUID": 239482348``) — тоже id операции.
-_CORR_ID_JSON_NUMBER_RE = re.compile(
-    rf"\"(?P<key>{_KEY_ALTERNATION})\"\s*:\s*(?P<value>\d{{4,64}})\b",
-    re.IGNORECASE,
+
+def _compile_operation_regexes(keys: str) -> tuple[re.Pattern[str], ...]:
+    """Скомпилировать паттерны поиска пар (ключ, значение) для заданного набора ключей."""
+    return (
+        # JSON (в т.ч. экранированный внутри JSON-строки: ``\"Operuid\":\"1234\"``).
+        # ``(?<!\\)`` исключает квадратичный откат на длинных цепочках обратных слешей.
+        re.compile(
+            rf"(?<!\\)(?P<esc>\\{{0,4}})\"(?P<key>{keys})(?P=esc)\"\s*:\s*"
+            rf"(?P=esc)\"(?P<value>{_CORRELATION_VALUE_PATTERN})(?P=esc)\"",
+            re.IGNORECASE,
+        ),
+        # Число без кавычек в JSON (``"operUID": 239482348`` и ``\"operUID\": 239482348``).
+        re.compile(
+            rf"(?<!\\)(?P<esc>\\{{0,4}})\"(?P<key>{keys})(?P=esc)\"\s*:\s*(?P<value>\d{{4,64}})\b",
+            re.IGNORECASE,
+        ),
+        # Типизированное значение в кавычках (``Operuid: String "1234"``, ``Operuid: String(\"1234\")``).
+        re.compile(
+            rf"\b(?P<key>{keys})\b[ \t]*[=:][ \t]*{_SCALAR_TYPE_PREFIX}"
+            rf"(?:[ \t]*\([ \t]*|[ \t]+(?:[=:][ \t]*)?)"
+            rf"(?P<esc>\\{{0,4}})(?P<q>[\"'])(?P<value>{_CORRELATION_VALUE_PATTERN})(?P=esc)(?P=q)",
+            re.IGNORECASE,
+        ),
+        # Типизированное значение в скобках без кавычек (``Operuid: String(op-1)``).
+        re.compile(
+            rf"\b(?P<key>{keys})\b[ \t]*[=:][ \t]*{_SCALAR_TYPE_PREFIX}"
+            rf"[ \t]*\([ \t]*(?P<value>{_CORRELATION_VALUE_PATTERN})[ \t]*\)",
+            re.IGNORECASE,
+        ),
+        # Типизированное значение без кавычек с цифрой (``Operuid: Long 123456``),
+        # чтобы обычные фразы вроде ``Operuid: String required`` не ловились как id.
+        re.compile(
+            rf"\b(?P<key>{keys})\b[ \t]*[=:][ \t]*{_SCALAR_TYPE_PREFIX}"
+            rf"[ \t]+(?:[=:][ \t]*)?(?=[A-Za-z0-9\-_.]*\d)"
+            rf"(?P<value>{_CORRELATION_VALUE_PATTERN})(?![A-Za-z0-9\-_.]|[ \t]*[=:])",
+            re.IGNORECASE,
+        ),
+        # Обычное key=value / key: value (в т.ч. в одинарных/двойных кавычках и MDC).
+        re.compile(
+            rf"\b(?P<key>{keys})\b\s*[=:]\s*[\"']?(?P<value>{_CORRELATION_VALUE_PATTERN})",
+            re.IGNORECASE,
+        ),
+        # XML (в т.ч. с префиксом и атрибутами: ``<ns:rqUID xmlns:ns="...">1234</ns:rqUID>``).
+        re.compile(
+            rf"<(?P<ns>(?:[\w-]+:)?)(?P<key>{keys})(?:\s+[^<>]{{1,200}})?>"
+            rf"(?P<value>{_CORRELATION_VALUE_PATTERN})"
+            rf"</(?P=ns)(?P=key)>",
+            re.IGNORECASE,
+        ),
+    )
+
+
+_DEFAULT_OPERATION_REGEXES = _compile_operation_regexes(_KEY_ALTERNATION)
+# Для extract_correlation_pairs_from_text: все текстовые форматы без голых JSON-чисел.
+_TEXT_CORRELATION_REGEXES = (
+    _DEFAULT_OPERATION_REGEXES[0],
+    _DEFAULT_OPERATION_REGEXES[2],
+    _DEFAULT_OPERATION_REGEXES[3],
+    _DEFAULT_OPERATION_REGEXES[4],
+    _DEFAULT_OPERATION_REGEXES[5],
+    _DEFAULT_OPERATION_REGEXES[6],
 )
 
 
@@ -110,15 +162,15 @@ def _is_placeholder_value(value: str) -> bool:
 def extract_correlation_pairs_from_text(text: str) -> dict[str, str]:
     """Извлечь correlation ID пары из произвольного текста.
 
-    Применяет JSON/KV/XML regex-ы. Ключи возвращаются как в исходном тексте;
-    нормализация display-вида выполняется в ``format_correlation_pairs``.
-    Первое встретившееся значение для ключа выигрывает.
+    Применяет JSON (в т.ч. экранированный), типизированные KV, обычные KV и XML regex-ы.
+    Ключи возвращаются как в исходном тексте; нормализация display-вида выполняется в
+    ``format_correlation_pairs``. Первое встретившееся значение для ключа выигрывает.
     """
     if not text:
         return {}
 
     matches: list[tuple[int, int, str, str]] = []
-    for order, regex in enumerate((_CORR_ID_JSON_RE, _CORR_ID_KV_RE, _CORR_ID_XML_RE)):
+    for order, regex in enumerate(_TEXT_CORRELATION_REGEXES):
         for match in regex.finditer(text):
             matches.append(
                 (
@@ -149,21 +201,12 @@ def _operation_regexes(
 ) -> tuple[dict[str, str], tuple[re.Pattern[str], ...]]:
     """Ключи показа и регекспы id операции: реестр и ключи проекта (``ALLURE_OPERATION_ID_KEYS``)."""
     if not extra_keys:
-        return _CANONICAL_CORRELATION_KEYS, (
-            _CORR_ID_JSON_RE, _CORR_ID_JSON_NUMBER_RE, _CORR_ID_KV_RE, _CORR_ID_XML_RE)
+        return _CANONICAL_CORRELATION_KEYS, _DEFAULT_OPERATION_REGEXES
     display = dict(_CANONICAL_CORRELATION_KEYS)
     for key in extra_keys:
         display.setdefault(key.lower(), key)
     keys = "|".join(re.escape(key) for key in display)
-    return display, (
-        re.compile(rf"\"(?P<key>{keys})\"\s*:\s*\"(?P<value>{_CORRELATION_VALUE_PATTERN})\"",
-                   re.IGNORECASE),
-        re.compile(rf"\"(?P<key>{keys})\"\s*:\s*(?P<value>\d{{4,64}})\b", re.IGNORECASE),
-        re.compile(rf"\b(?P<key>{keys})\b\s*[=:]\s*\"?(?P<value>{_CORRELATION_VALUE_PATTERN})",
-                   re.IGNORECASE),
-        re.compile(rf"<(?P<key>{keys})>(?P<value>{_CORRELATION_VALUE_PATTERN})</(?:{keys})>",
-                   re.IGNORECASE),
-    )
+    return display, _compile_operation_regexes(keys)
 
 
 def operation_ids(text: str, extra_keys: tuple[str, ...] = ()) -> frozenset[tuple[str, str]]:
@@ -191,6 +234,55 @@ def operation_ids(text: str, extra_keys: tuple[str, ...] = ()) -> frozenset[tupl
 def operation_values(pairs: frozenset[tuple[str, str]] | set[tuple[str, str]]) -> frozenset[str]:
     """Значения id для сверки: регистр не важен, ключ — нет (один id в разных полях)."""
     return frozenset(value.lower() for _key, value in pairs)
+
+
+# Пороги для fallback-поиска значения id без имени ключа в тексте события лога.
+# Короткие числа (1234, 8080, 20261014), даты/время и слова без цифр не ищутся без ключа,
+# чтобы не цеплять чужие порты, годы, таймауты, timestamps, суммы и обычные слова.
+_MIN_ALNUM_VALUE_LEN = 8
+_MIN_DIGIT_VALUE_LEN = 10
+_DATE_LIKE_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}(?:[tT_.-].*)?|\d{8}[tT]\d{2,6}(?:[.-]\d+)?)$"
+)
+
+
+def is_specific_operation_value(value: str) -> bool:
+    """Достаточно ли уникально значение id, чтобы искать его в логе без имени ключа."""
+    if not value or set(value) <= {"0", "-", "_", "."}:
+        return False
+    if _DATE_LIKE_RE.match(value):
+        return False
+    digits = sum(ch.isdigit() for ch in value)
+    if digits == 0:
+        return False
+    if any(ch.isalpha() for ch in value):
+        return len(value) >= _MIN_ALNUM_VALUE_LEN
+    return digits >= _MIN_DIGIT_VALUE_LEN and "." not in value
+
+
+@functools.lru_cache(maxsize=64)
+def _value_fallback_regex(ids: frozenset[str]) -> re.Pattern[str] | None:
+    specific = sorted(
+        (value for value in ids if is_specific_operation_value(value)),
+        key=len,
+        reverse=True,
+    )
+    if not specific:
+        return None
+    alt = "|".join(re.escape(value) for value in specific)
+    return re.compile(
+        rf"(?<![A-Za-z0-9_.-])(?:{alt})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
+
+def contains_operation_value(text: str, ids: frozenset[str]) -> bool:
+    """В тексте встречается хотя бы одно достаточно уникальное значение из ``ids``
+    по границам токена — независимо от имени ключа в логе."""
+    if not text or not ids:
+        return False
+    regex = _value_fallback_regex(ids)
+    return regex is not None and regex.search(text) is not None
 
 
 def format_operation_ids(pairs: frozenset[tuple[str, str]] | set[tuple[str, str]]) -> str | None:

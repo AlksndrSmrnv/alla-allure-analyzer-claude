@@ -19,12 +19,19 @@ paths:
   corrId, corr, traceId, trace_id, traceparent, и ключи
   проекта `ALLURE_OPERATION_ID_KEYS` — `Settings.operation_keys` →
   `LogExtractionConfig.operation_id_keys` → `AttachmentContext.operation_keys`; регекспы —
-  `log_utils._operation_regexes`, показ ключа — как в настройке; пример: `businessId`
+  `log_utils._operation_regexes`, поддерживают JSON, экранированный JSON `\"key\":\"val\"`,
+  типизированные значения `key: String "val"` / `key: String(val)` / `key: Long 1234`,
+  `key=val`/`key: val` (в т.ч. в одинарных кавычках) и XML с опциональным namespace
+  `<ns:key>val</ns:key>`, показ ключа — как в настройке; пример: `businessId`
   не из реестра, записи своей операции не находились) — **все**
   значения (`log_utils.operation_ids`) из сообщения и трейса и из вложений, которые не лог
   (`attachment_handlers.log_operation_ids` → `None`: запрос и ответ HTTP, JSON, XML, HTML;
   файл с `> 3` разных значений одного ключа на разных строках в `own_ids` не добавляется —
-  защита от нераспознанного общего лога).
+  защита от нераспознанного общего лога). В `belongs_to_operation` помимо совпадения по ключу
+  работает fallback по значению (`log_utils.contains_operation_value`): достаточно уникальные
+  id (≥ 8 символов с буквами и цифрами либо ≥ 10 цифр без точек) матчатся по границам токена
+  независимо от имени ключа в логе; короткие числа (`1234`, `8080`) и слова без цифр матчатся
+  только по ключу.
   Лог — журнал `StructuredErrorLogHandler` или текст, где `iter_events` распознаёт хоть одно
   событие не `plain` (`log_events.is_log_text`, ленивая построчная проверка без полного
   прохода `_collector_prefixes` и без вызова `ijson` на `text/plain`): запись со временем или
