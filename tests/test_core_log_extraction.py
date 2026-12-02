@@ -969,6 +969,52 @@ class TestOperationLog:
         assert summary.log_snippet is None
         assert summary.operation_logs == [] and summary.foreign_log_events == 0
 
+    @pytest.mark.asyncio
+    async def test_own_non_error_events_keep_distinct_numbers_and_collapse_exact_repeats(self):
+        """Обычные записи операции с разными суммами/числами не сворачиваются в одну,
+        а точные повторы с разным временем сворачиваются."""
+        content = (
+            b"2026-10-03 11:00:00.100 [http-nio-8080-exec-1] [operUID=op-own-1] INFO  Transfer amount=1500.00 RUB\n"
+            b"2026-10-03 11:00:00.200 [http-nio-8080-exec-1] [operUID=op-own-1] INFO  Transfer amount=2500.00 RUB\n"
+            b"2026-10-03 11:00:00.300 [http-nio-8080-exec-1] [operUID=op-own-1] INFO  Waiting for ABS response\n"
+            b"2026-10-03 11:00:01.300 [http-nio-8080-exec-2] [operUID=op-own-1] INFO  Waiting for ABS response\n"
+            b"2026-10-03 11:00:02.000 [http-nio-8080-exec-3] [operUID=op-other-2] INFO  Transfer amount=9999.00 RUB\n"
+        )
+        log = AttachmentMeta(id=1, name="payhub.log", type="text/plain")
+        request = AttachmentMeta(id=2, name="Request", type="application/json")
+        summary, _ = await self._enrich([
+            (log, content),
+            (request, b'{"headers": {"operUID": "op-own-1"}}'),
+        ])
+
+        snippet = summary.log_snippet or ""
+        assert "Transfer amount=1500.00 RUB" in snippet
+        assert "Transfer amount=2500.00 RUB" in snippet
+        assert "повторялось 2 раза" in snippet
+        assert "9999.00" not in snippet
+
+    @pytest.mark.asyncio
+    async def test_multiline_own_info_event_stays_atomic_with_its_header(self):
+        """Многоабзацная INFO-запись с пустой строкой остаётся одним блоком со своим заголовком."""
+        content = (
+            b"2026-10-03 11:00:00.100 [operUID=op-own-1] INFO  Payload:\n"
+            b'{"step": "prepare",\n'
+            b"\n"
+            b'"detail": "OrderService payload body"}\n'
+            b"2026-10-03 11:00:00.200 [operUID=op-other-2] ERROR Foreign failure\n"
+        )
+        log = AttachmentMeta(id=1, name="service.log", type="text/plain")
+        request = AttachmentMeta(id=2, name="Request", type="application/json")
+        summary, _ = await self._enrich([
+            (log, content),
+            (request, b'{"headers": {"operUID": "op-own-1"}}'),
+        ])
+
+        snippet = summary.log_snippet or ""
+        assert snippet.count("[строк") == 1
+        assert "INFO  Payload:" in snippet and "OrderService payload body" in snippet
+        assert "Foreign failure" not in snippet
+
 
 class TestDetailsAttachmentAugmentation:
     """Details-вложение Expected/Actual поднимается в status_message."""

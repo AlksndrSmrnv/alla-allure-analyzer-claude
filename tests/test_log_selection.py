@@ -362,3 +362,70 @@ def test_error_events_outrank_matching_info_events_in_streaming_and_focus():
     assert len(focused) <= 750
     assert "rule DR-5 missing" in focused
     assert '"errorCode":6' in focused
+
+
+def test_two_stage_truncation_keeps_error_above_shrunk_info_tail():
+    """Повторная обрезка StreamingLogSelector → focus_log не отдаёт хвосту сокращённого INFO
+    после внутриблочного «[…]» приоритет ошибки."""
+    from alla_core.utils.log_focus import StreamingLogSelector, focus_log
+
+    filler = "\n".join(f"  field_{i}: value_{i} " + "a" * 35 for i in range(25))
+    big_info = (
+        "[строки 1–30]\n"
+        "2026-10-03 11:00:00.100 [INFO] [operUID=op-1] Request accepted\n"
+        f"{filler}\n"
+        "  OrderService createOrder ORD-11 status mismatch payload detail " + "b" * 100
+    )
+    error_block = (
+        "[строка 31]\n"
+        "2026-10-03 11:00:01.000 [ERROR] [operUID=op-1] DiscountEngine: rule DR-5 missing"
+    )
+    error_text = "OrderService createOrder ORD-11 status mismatch payload detail"
+
+    selector = StreamingLogSelector(error_text, 1000)
+    selector.add_section("--- [файл: service.log] ---", f"{big_info}\n\n{error_block}")
+    streamed = selector.render()
+    assert selector.truncated is True
+    assert "rule DR-5 missing" in streamed
+    assert "[…]" in streamed
+
+    focused = focus_log(streamed, error_text, 450, log_selection_truncated=True)
+    assert len(focused) <= 450
+    assert "rule DR-5 missing" in focused
+
+
+@pytest.mark.parametrize("budget", [1000, 2000, 4000])
+def test_structured_json_journal_keeps_error_over_matching_info_entries(budget: int):
+    """В структурированном JSON-журнале ERROR-запись в конце не вытесняется ранними INFO,
+    совпавшими по словам с текстом ассерта (и при потоковом отборе, и в focus_log)."""
+    from alla_core.utils.log_focus import StreamingLogSelector, focus_log
+
+    entries = [
+        {
+            "deploymentUnit": "orders",
+            "tenantCode": "t1",
+            "operUID": "op-1",
+            "logLevel": "INFO",
+            "message": f"OrderService createOrder step {i} payload " + "x" * 40,
+        }
+        for i in range(20)
+    ]
+    entries.append({
+        "deploymentUnit": "orders",
+        "tenantCode": "t1",
+        "operUID": "op-1",
+        "logLevel": "ERROR",
+        "message": "NullPointerException: discount table is null",
+    })
+    body = json.dumps(entries, ensure_ascii=False, indent=2)
+    error_text = "OrderService createOrder step payload"
+
+    selector = StreamingLogSelector(error_text, budget)
+    selector.add_section("--- [журнал: journal.json] ---", body)
+    streamed = selector.render()
+    assert len(streamed) <= budget
+    assert "NullPointerException: discount table is null" in streamed
+
+    focused = focus_log(f"--- [журнал: journal.json] ---\n{body}", error_text, budget)
+    assert len(focused) <= budget
+    assert "NullPointerException: discount table is null" in focused

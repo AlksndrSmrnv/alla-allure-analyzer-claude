@@ -197,6 +197,22 @@ def test_lowercase_level_words_in_info_lines_are_not_errors() -> None:
     assert _signature(ASSERT_500, ASSERT_TRACE, noise) == _signature(ASSERT_500, ASSERT_TRACE, "")
 
 
+def test_info_lines_mentioning_error_or_failed_words_do_not_change_signature() -> None:
+    """Обычные INFO-записи из общего лога со словами error/failed не становятся строками-ошибками."""
+    from alla_skill_lib.signature import log_error_lines
+
+    noise = (
+        "--- [файл: service.log] ---\n"
+        "[строка 1]\n"
+        "2026-10-03 10:00:00 [INFO] [operUID=op-1] Request processed without error, "
+        "failed retries: 0\n"
+    )
+    assert _signature(ASSERT_500, ASSERT_TRACE, noise) == _signature(ASSERT_500, ASSERT_TRACE, "")
+    assert log_error_lines(FailedTestSummary(
+        test_result_id=1, name="t", status="failed", log_snippet=noise,
+    )) == frozenset()
+
+
 def _journal(*records: dict[str, Any]) -> str:
     """Секция журнала, как её строит извлечение лога (JSON с отступами)."""
     entries = [{"deploymentUnit": "billing-prod", "tenantCode": "tenant-42", **record}

@@ -140,7 +140,11 @@ def focus_log(
                     continue
                 position = len(blocks)
                 if log_selection_truncated and _is_gap_marker(piece):
-                    in_non_error = False
+                    # Внутрисобытийный «[…]» из _shrink_lines не меняет принадлежность
+                    # продолжения к текущей обычной записи; сбрасывают только межблочные
+                    # пропуски («[… пропущено блоков: …]» или самостоятельный блок «[…]»).
+                    if piece.strip() != "[…]" or original.strip() == "[…]":
+                        in_non_error = False
                     blocks.append(_Block(section_index, position, "", 0.0, None, gap=True))
                     continue
                 block_priority, in_non_error = _classify_block(piece, in_non_error=in_non_error)
@@ -328,12 +332,45 @@ def _shrink_lines(text: str, tokens: dict[str, float], limit: int) -> str:
     if limit <= 4:
         return text[:max(0, limit - 1)] + ("…" if limit > 0 else "")
     lines = text.split("\n")
-    anchors = [i for i, line in enumerate(lines) if _score(line, tokens) > 0]
-    if not anchors:
-        anchors = [i for i, line in enumerate(lines) if _has_error_hint(line)]
+    error_anchors = [i for i, line in enumerate(lines) if _has_error_hint(line)]
+    token_anchors = [i for i, line in enumerate(lines) if _score(line, tokens) > 0]
+    if error_anchors:
+        # Внутри большого блока (например, JSON-журнала) строки с явной ошибкой имеют
+        # приоритет над обычными совпадениями по словам ассерта: сначала гарантируем окна
+        # вокруг ошибок, а остальные совпадения добавляем только если хватает лимита.
+        anchors = list(error_anchors)
+        error_set = set(error_anchors)
+        extra = [i for i in token_anchors if i not in error_set]
+        keep: set[int] = {0}
+        for index in anchors:
+            keep.update(range(max(0, index - CONTEXT_LINES),
+                              min(len(lines), index + CONTEXT_LINES + 1)))
+        used = sum(
+            min(len(lines[i]), LINE_HEAD_CHARS if i < anchors[0] else len(lines[i])) + 5
+            for i in keep
+        )
+        for index in extra:
+            window = [
+                i for i in range(max(0, index - CONTEXT_LINES),
+                                 min(len(lines), index + CONTEXT_LINES + 1))
+                if i not in keep
+            ]
+            added = sum(len(lines[i]) + 5 for i in window)
+            if used + added <= limit - 20:
+                keep.update(window)
+                anchors.append(index)
+                used += added
+        anchors.sort()
+    else:
+        anchors = token_anchors
+        keep = {0}
+        for index in anchors:
+            keep.update(range(max(0, index - CONTEXT_LINES),
+                              min(len(lines), index + CONTEXT_LINES + 1)))
     signaled = bool(anchors)
     if not anchors:
         anchors = list(range(len(lines)))  # начало блока, дальше отрежет лимит
+        keep = set(anchors)
     # Последующие signal lines получают место даже когда первая строка сама
     # является anchor с огромным payload. Для длинных строк резервируем fragment.
     signal_costs = [0] * (len(anchors) + 1) if signaled else []
@@ -342,9 +379,6 @@ def _shrink_lines(text: str, tokens: dict[str, float], limit: int) -> str:
             signal_costs[offset] = min(limit // 2, signal_costs[offset + 1]
                                        + min(len(lines[anchors[offset]]), MIN_FRAGMENT_CHARS) + 6)
     anchor_cursor = 0
-    keep = {0}
-    for index in anchors:
-        keep.update(range(index - CONTEXT_LINES, index + CONTEXT_LINES + 1))
     kept: list[str] = []
     previous = -1
     size = 0

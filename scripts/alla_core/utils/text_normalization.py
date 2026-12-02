@@ -256,6 +256,21 @@ def repeat_key(text: str) -> str:
     return normalize_text(unthreaded) + "\0" + "|".join(numeric_codes(text))
 
 
+def exact_repeat_key(text: str) -> str:
+    """Ключ повтора для обычных (не-ошибочных) записей операции: только время и имена потоков.
+
+    Числа, суммы, UUID и IP сохраняются, чтобы различающиеся бизнес-данные одной операции
+    (например ``amount=1500.00`` и ``amount=2500.00``) не сворачивались в одну запись.
+    """
+    unthreaded = _SHORT_EXEC_THREAD_RE.sub("<THREAD>", replace_thread_names(text))
+    normalized = _DATETIME_ISO_RE.sub("<TS>", unthreaded)
+    normalized = _DATETIME_NAMED_MONTH_RE.sub("<TS>", normalized)
+    normalized = _DATE_SLASH_RE.sub("<TS>", normalized)
+    normalized = _DATE_DOT_RE.sub("<TS>", normalized)
+    normalized = _DATE_ISO_RE.sub("<TS>", normalized)
+    return _TIME_ONLY_RE.sub("<TS>", normalized)
+
+
 # Строк сообщения в ключе :func:`message_key`.
 MESSAGE_KEY_LINES = 20
 

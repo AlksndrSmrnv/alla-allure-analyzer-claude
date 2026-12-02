@@ -67,7 +67,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from alla_core.utils.text_normalization import repeat_key
+from alla_core.utils.text_normalization import exact_repeat_key, repeat_key
 
 ERROR_LEVELS = frozenset({
     "ERROR", "ERR", "FATAL", "SEVERE", "CRITICAL", "CRIT", "ALERT", "EMERG", "EMERGENCY",
@@ -582,9 +582,16 @@ def _marked_event(event: LogEvent, repeats: list[tuple[int, int]]) -> str:
     """Текст события; каждый его абзац начинается своей пометкой строк.
 
     У первого абзаца — ещё и места повторов. Блок, отобранный без соседних абзацев,
-    так всё равно знает свои строки.
+    так всё равно знает свои строки. Для обычных (не-ошибочных) событий внутренние
+    пустые строки убираются, чтобы многоабзацная INFO-запись оставалась одним атомарным
+    блоком со своим заголовком уровня и её продолжение не могло оторваться при обрезке.
     """
     shown = event.shown
+    if not event.reports_error:
+        body = [line for line in shown if not _is_blank(line)]
+        if not body:
+            return ""
+        return f"{source_mark(_event_span(event), repeats)}\n" + "\n".join(body)
     starts = {start: (index, end) for index, (start, end) in enumerate(_paragraphs(shown))}
     out: list[str] = []
     for offset, line in enumerate(shown):
@@ -617,16 +624,24 @@ def render_error_blocks(text: str) -> str:
 
 
 def render_event_blocks(events: Iterable[LogEvent]) -> str:
-    """Блоки :func:`render_error_blocks` из уже отобранных событий-ошибок.
+    """Блоки :func:`render_error_blocks` из уже отобранных событий.
 
     Отбор по операции теста идёт **до** свёртки: ``repeat_key`` не различает id, и
-    первым вхождением повтора иначе осталась бы ошибка чужой операции.
+    первым вхождением повтора иначе осталась бы запись чужой операции. Для обычных
+    (не-ошибочных) записей используется :func:`exact_repeat_key`, чтобы не терять
+    различающиеся бизнес-числа, суммы и id.
     """
     first_events: dict[str, LogEvent] = {}
     places: dict[str, list[tuple[int, int]]] = {}
     for event in events:
-        # Коды ошибок различают события, хотя normalize_text сводит числа к <NUM>.
-        key = repeat_key(event.text)
+        if event.reports_error:
+            # Коды ошибок различают события, хотя normalize_text сводит числа к <NUM>.
+            key = "E\0" + repeat_key(event.text)
+        else:
+            key = "N\0" + exact_repeat_key(event.text)
         first_events.setdefault(key, event)
         places.setdefault(key, []).append(_event_span(event))
-    return "\n\n".join(_marked_event(event, places[key]) for key, event in first_events.items())
+    return "\n\n".join(
+        block for key, event in first_events.items()
+        if (block := _marked_event(event, places[key]))
+    )

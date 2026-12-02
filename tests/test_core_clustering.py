@@ -1686,3 +1686,36 @@ def test_shared_info_events_do_not_break_log_gate_or_trigger_log_override() -> N
     )
     assert report.cluster_count == 1
     assert len(report.clusters[0].examples) == 1
+
+
+def test_truncated_multiline_info_does_not_merge_different_errors() -> None:
+    """Многоабзацный INFO-блок после извлечения и обрезки StreamingLogSelector не
+    оставляет безымянный plain-payload, который склеил бы POOL_LOG и NPE_LOG."""
+    from alla_core.utils.log_events import iter_events, render_event_blocks
+    from alla_core.utils.log_focus import StreamingLogSelector
+
+    def build_snippet(error_body: str, oper: str) -> tuple[str, bool]:
+        raw_log = (
+            f"2026-10-14 12:30:09,104 INFO  [ru.finplat.payhub] [operUID={oper}] Request:\n"
+            '{"stage": "init",\n\n'
+            '"detail": "OrderService expected 200 payload ' + "x" * 350 + '"}\n'
+            + error_body
+        )
+        rendered = render_event_blocks(iter_events(raw_log))
+        selector = StreamingLogSelector("OrderService expected 200 payload detail", 1000)
+        selector.add_section("--- [файл: payhub.log] ---", rendered)
+        return selector.render(), selector.truncated
+
+    pool_snippet, pool_trunc = build_snippet(_log(POOL_LOG), "op-1")
+    npe_snippet, npe_trunc = build_snippet(_log(NPE_LOG), "op-2")
+    failures = [
+        make_failed_test_summary(
+            test_result_id=1, status_message=ASSERT_500, failed_step_path="POST /orders",
+            log_snippet=pool_snippet, log_selection_truncated=pool_trunc,
+        ),
+        make_failed_test_summary(
+            test_result_id=2, status_message=ASSERT_500, failed_step_path="POST /orders",
+            log_snippet=npe_snippet, log_selection_truncated=npe_trunc,
+        ),
+    ]
+    assert _groups(failures) == [[1], [2]]

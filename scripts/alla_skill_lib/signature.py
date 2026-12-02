@@ -476,6 +476,11 @@ def _log_anchor(log: str) -> _LogAnchor:
                     (errors if failed else plain).append(line)
             continue
         for event in iter_events(body):
+            # Обычные (не-ошибочные) записи лога уровня INFO/WARN/DEBUG не становятся
+            # строками-ошибками сигнатуры, даже если в их тексте есть слово «error» или «failed».
+            if event.kind == "level" and not event.reports_error:
+                plain.extend(_error_lines(event.text))
+                continue
             # Строки заголовка записи: у JUL причина — во второй строке («ALERT: database
             # unavailable»), под «дата класс метод»; у .NET — сообщение под «fail: Category[1]».
             # Ошибка у записи любого уровня — и строки с полями ошибки ответа: «error» внутри
