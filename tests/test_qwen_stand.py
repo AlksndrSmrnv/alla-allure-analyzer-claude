@@ -44,7 +44,7 @@ from skill_fake_testops import (
     wide_test_class,
 )
 from skill_fixtures import project_fixture  # noqa: F401
-from test_skill_flow import _prepare
+from test_skill_flow import _prepare, _run
 
 
 @skill_fixtures.loopback_test
@@ -109,8 +109,11 @@ def test_wide_scenario_is_nine_clusters_with_their_test_classes(
     run_dir, run, out = _prepare(project, capsys, launch_id=794)
 
     clusters = [entry for entry in run["clusters"] if not entry["auto"]]
-    assert len(clusters) == len(WIDE_CASES) == PARALLEL_MIN_PENDING - 1
-    assert out.startswith("STATUS: analyze\n"), out
+    assert len(clusters) == len(WIDE_CASES) == 9
+    assert PARALLEL_MIN_PENDING <= len(clusters)
+    assert out.startswith("STATUS: analyze_batch\n"), out
+    code_serial, out_serial = _run(["next", str(run_dir), "--serial"], capsys)
+    assert code_serial == 0 and out_serial.startswith("STATUS: analyze\n"), out_serial
     tasks = "\n".join((run_dir / "clusters" / f"{entry['file_id']}.md").read_text(encoding="utf-8")
                       for entry in clusters)
     for case in WIDE_CASES:

@@ -209,6 +209,32 @@ class TestDecodeText:
         result = _decode_text(content)
         assert result is None
 
+    def test_nul_byte_binary_returns_none(self):
+        assert _decode_text(b"\x00" * 100) is None
+        assert _decode_text(b"hello\x00world") is None
+
+    def test_truncated_multibyte_utf8_tail_decoded_cleanly(self):
+        # Срез на середине 2-, 3- и 4-байтового UTF-8 символа не уводит в charset_normalizer
+        for text, cut in [("Ошибка подключения", 1), ("Сумма 100€", 1), ("Статус 🔥", 2)]:
+            raw = text.encode("utf-8")[:-cut]
+            decoded = _decode_text(raw)
+            assert decoded == text[:-1]
+
+    def test_utf8_bom_truncated_tail_decoded_cleanly(self):
+        text = "Ошибка подключения"
+        raw = b"\xef\xbb\xbf" + text.encode("utf-8")[:-1]
+        assert _decode_text(raw) == text[:-1]
+
+    def test_cp1251_falls_back_to_charset_normalizer(self):
+        text = "Ошибка подключения к базе данных сервера"
+        decoded = _decode_text(text.encode("cp1251"))
+        assert decoded is not None and "Ошибка подключения" in decoded
+
+    def test_utf16_with_bom_decoded(self):
+        text = "Ошибка подключения"
+        decoded = _decode_text(text.encode("utf-16"))
+        assert decoded is not None and "Ошибка подключения" in decoded
+
 
 class TestExtractTextHttpInfo:
     def test_extracts_rquid_from_json_text(self):
@@ -1014,6 +1040,93 @@ class TestOperationLog:
         assert snippet.count("[строк") == 1
         assert "INFO  Payload:" in snippet and "OrderService payload body" in snippet
         assert "Foreign failure" not in snippet
+
+    @pytest.mark.asyncio
+    async def test_unrecognized_multi_operation_blob_does_not_poison_own_ids(self):
+        """Файл, не распознанный как лог, но с >3 разных значений одного ключа на разных строках,
+        не должен добавлять чужие id в own_ids."""
+        custom_log = (
+            b"line-a operUID=op-foreign-1 ok\n"
+            b"line-b operUID=op-foreign-2 ok\n"
+            b"line-c operUID=op-foreign-3 ok\n"
+            b"line-d operUID=op-foreign-4 ok\n"
+        )
+        atts = [
+            (AttachmentMeta(id=1, name="custom.txt", type="text/plain"), custom_log),
+            (AttachmentMeta(id=2, name="service.log", type="text/plain"), _SHARED_LOG),
+            (AttachmentMeta(id=3, name="Request", type="application/json"),
+             b'{"headers": {"operUID": "op-own-1"}}'),
+        ]
+        summary, _ = await self._enrich(atts)
+        assert summary.operation_ids == ["operUID=op-own-1"]
+        assert "op-foreign" not in (summary.correlation_hint or "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    async def test_one_step_transitivity_links_second_shared_log(self, reverse_order: bool):
+        """1-шаговая транзитивность: request.json знает rqUID, payhub.log связывает rqUID с operUID,
+        а abs-adapter.clef содержит только operUID (работает в любом порядке вложений)."""
+        payhub = (
+            b"2026-10-14 12:30:01,100 INFO  [Transfer] [rqUID=rq-own-1, operUID=op-own-1] started\n"
+            b"2026-10-14 12:30:02,200 INFO  [Transfer] [rqUID=rq-other-2, operUID=op-other-2] started\n"
+        )
+        clef = (
+            b'{"@t":"2026-10-14T12:30:01.500Z","@mt":"Limit check failed","@l":"Error","OperUID":"op-own-1"}\n'
+            b'{"@t":"2026-10-14T12:30:02.500Z","@mt":"Foreign failure","@l":"Error","OperUID":"op-other-2"}\n'
+        )
+        request = b'{"headers": {"rqUID": "rq-own-1"}}'
+        att_payhub = (AttachmentMeta(id=1, name="payhub.log", type="text/plain"), payhub)
+        att_clef = (AttachmentMeta(id=2, name="abs-adapter.clef", type="text/plain"), clef)
+        att_req = (AttachmentMeta(id=3, name="request.json", type="application/json"), request)
+        items = [att_clef, att_payhub, att_req] if reverse_order else [att_payhub, att_req, att_clef]
+
+        summary, _ = await self._enrich(items)
+        snippet = summary.log_snippet or ""
+        assert "Limit check failed" in snippet
+        assert "Foreign failure" not in snippet
+        assert "rqUID=rq-own-1" in summary.operation_ids
+        assert "operUID=op-own-1" in summary.operation_ids
+        assert summary.foreign_log_events == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    async def test_transitive_id_retries_partially_matched_earlier_log(self, reverse_order: bool):
+        """Частично совпавший ранний лог (INFO по rqUID + ERROR по operUID) переобрабатывается
+        после обнаружения operUID во втором логе независимо от порядка вложений."""
+        first_log = (
+            b"2026-10-14 12:30:01,100 INFO  [Gateway] [rqUID=rq-own-1] accepted request\n"
+            b"2026-10-14 12:30:01,400 ERROR [Gateway] [operUID=op-own-1] downstream timeout\n"
+            b"2026-10-14 12:30:02,000 ERROR [Gateway] [operUID=op-other-2] foreign crash\n"
+        )
+        bridge_log = (
+            b"2026-10-14 12:30:01,200 INFO  [PayHub] [rqUID=rq-own-1, operUID=op-own-1] routed\n"
+            b"2026-10-14 12:30:02,200 INFO  [PayHub] [rqUID=rq-other-2, operUID=op-other-2] routed\n"
+        )
+        request = b'{"headers": {"rqUID": "rq-own-1"}}'
+        att_first = (AttachmentMeta(id=1, name="gateway.log", type="text/plain"), first_log)
+        att_bridge = (AttachmentMeta(id=2, name="payhub.log", type="text/plain"), bridge_log)
+        att_req = (AttachmentMeta(id=3, name="request.json", type="application/json"), request)
+        items = [att_bridge, att_first, att_req] if reverse_order else [att_first, att_bridge, att_req]
+
+        summary, _ = await self._enrich(items)
+        snippet = summary.log_snippet or ""
+        assert "downstream timeout" in snippet
+        assert "foreign crash" not in snippet
+        assert snippet.count("--- [файл: gateway.log] ---") == 1
+        assert summary.foreign_log_events == 2
+
+    @pytest.mark.asyncio
+    async def test_single_operation_per_test_log_with_request_id_keeps_errors(self):
+        """Однооперационный лог (1 request_id в файле) при пустых own_ids остаётся обычным логом."""
+        content = (
+            b"ERROR    2026-10-14 11:09:40,260 [poller] certificate has expired\n"
+            b"INFO     2026-10-14 11:10:00,000 [exec-1] POST /v2/quotes request_id=f162b493dd9bf56e\n"
+        )
+        summary, _ = await self._enrich([
+            (AttachmentMeta(id=1, name="fx-quote.log", type="text/plain"), content),
+        ])
+        assert "certificate has expired" in (summary.log_snippet or "")
+        assert summary.operation_logs == []
 
 
 class TestDetailsAttachmentAugmentation:

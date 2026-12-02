@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import codecs
 import logging
 from collections import Counter
 import os
@@ -87,11 +88,39 @@ def _detect_content_type(content: bytes, *, fallback_mime: str = "") -> str:
     return "binary"
 
 
-def _decode_text(content: bytes) -> str | None:
-    """Декодировать байты в строку через charset-normalizer.
+_UTF_BOMS = (
+    codecs.BOM_UTF16_LE,
+    codecs.BOM_UTF16_BE,
+    codecs.BOM_UTF32_LE,
+    codecs.BOM_UTF32_BE,
+)
 
-    Возвращает None если содержимое нераспознано как текст.
+
+def _decode_text(content: bytes) -> str | None:
+    """Декодировать байты в строку: быстрый UTF-8 (с защитой от среза многобайтового
+    символа на хвосте), иначе charset-normalizer.
+
+    Возвращает None для бинарных данных (``\\x00`` без UTF-16/32 BOM) или если
+    содержимое не распознано как текст.
     """
+    if not content:
+        return ""
+    if b"\x00" in content:
+        if not content.startswith(_UTF_BOMS):
+            return None
+        best = _cn_from_bytes(content).best()
+        return str(best) if best is not None else None
+    body = content.removeprefix(codecs.BOM_UTF8)
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError as err:
+        if (
+            err.start > 0
+            and err.end == len(body)
+            and err.start >= len(body) - 3
+            and err.reason == "unexpected end of data"
+        ):
+            return body[:err.start].decode("utf-8")
     best = _cn_from_bytes(content).best()
     if best is None:
         return None
@@ -443,6 +472,46 @@ def _augment_status_message_with_details(
     return True
 
 
+def _has_multiple_operations(pairs: frozenset[tuple[str, str]]) -> bool:
+    """В логе больше одного значения хотя бы у одного ключа корреляции (общий лог)."""
+    by_key: dict[str, set[str]] = {}
+    for key, value in pairs:
+        values = by_key.setdefault(key.lower(), set())
+        values.add(value.lower())
+        if len(values) > 1:
+            return True
+    return False
+
+
+def _is_multi_operation_blob(
+    pairs: frozenset[tuple[str, str]],
+    text: str,
+    *,
+    min_distinct: int = 4,
+) -> bool:
+    """Нераспознанный как лог файл похож на общий многооперационный лог: у одного ключа
+    корреляции >= ``min_distinct`` разных значений на разных строках.
+
+    Из такого файла значения в ``own_ids`` не добавляются, чтобы не отравить отбор.
+    """
+    if len(pairs) < min_distinct:
+        return False
+    by_key: dict[str, set[str]] = {}
+    for key, value in pairs:
+        by_key.setdefault(key.lower(), set()).add(value.lower())
+    hot_values = [values for values in by_key.values() if len(values) >= min_distinct]
+    if not hot_values:
+        return False
+    lines_lower = [line.lower() for line in text.splitlines() if line.strip()]
+    if len(lines_lower) < min_distinct:
+        return False
+    for values in hot_values:
+        matched_lines = sum(1 for line in lines_lower if any(v in line for v in values))
+        if matched_lines >= min_distinct:
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Сервис LogExtractionService
 # ---------------------------------------------------------------------------
@@ -638,21 +707,28 @@ class LogExtractionService:
             # просмотрены все вложения.
             own_ids = set(operation_ids("\n".join(
                 part for part in (summary.status_message, summary.status_trace) if part), keys))
-            operation_logs: list[AttachmentMeta] = []
+            operation_logs: list[tuple[AttachmentMeta, frozenset[tuple[str, str]]]] = []
 
-            async def process(att: AttachmentMeta, ids: frozenset[str] | None) -> None:
+            async def process(
+                att: AttachmentMeta,
+                ids: frozenset[str] | None,
+                *,
+                check_operation_log: bool = True,
+                collect_transitive: bool = False,
+                buffer_output: bool = False,
+            ) -> tuple[list[tuple[str, str]], int, set[tuple[str, str]]]:
                 nonlocal abort, section_count, correlation_hint
                 assert att.id is not None
                 async with semaphore:
                     if abort is not None:
-                        return
+                        return [], 0, set()
                     try:
                         content_bytes = await self._provider.get_attachment_content(att.id)
                     except Exception as exc:
                         if is_fatal_testops_error(exc):
                             if abort is None:
                                 abort = exc
-                            return
+                            return [], 0, set()
                         logger.warning(
                             "Логи: не удалось скачать аттачмент %d (%s) для теста %d: %s",
                             att.id,
@@ -660,14 +736,14 @@ class LogExtractionService:
                             summary.test_result_id,
                             exc,
                         )
-                        return
+                        return [], 0, set()
 
                 att_name = labels[att.id] if att.id in labels else _attachment_label(att)
                 fallback_mime = (att.type or att.content_type or "").lower()
                 detected_type = _detect_content_type(content_bytes, fallback_mime=fallback_mime)
 
                 if detected_type == "binary":
-                    return
+                    return [], 0, set()
 
                 # Декодируем текст один раз для тех handlers, которым он нужен.
                 # JSON/XML/text — все с большой вероятностью текст; декод дешёвый
@@ -683,14 +759,11 @@ class LogExtractionService:
                     operation_keys=keys,
                 )
 
-                try:
-                    if ids is None:
-                        found = log_operation_ids(ctx)
-                        if found is None:
-                            own_ids.update(operation_ids(decoded_text or "", keys))
-                        elif found:
-                            operation_logs.append(att)
-                            return
+                def _run_handlers() -> tuple[list[tuple[str, str]], int, set[tuple[str, str]]]:
+                    nonlocal correlation_hint
+                    local_sections: list[tuple[str, str]] = []
+                    local_foreign = 0
+                    local_extra: set[tuple[str, str]] = set()
                     for handler in self._handlers:
                         try:
                             result = handler.handle(ctx)
@@ -706,19 +779,55 @@ class LogExtractionService:
                             continue
                         if result is None:
                             continue
-                        summary.foreign_log_events += result.foreign
+                        local_foreign += result.foreign
                         if result.correlation_hint and correlation_hint is None and ids is None:
                             correlation_hint = result.correlation_hint
                         if result.section.strip():
-                            selector.add_section(
-                                f"--- [{result.label}: {att_name}] ---", result.section,
+                            local_sections.append(
+                                (f"--- [{result.label}: {att_name}] ---", result.section),
                             )
+                            if collect_transitive and result.label == "журнал":
+                                local_extra.update(operation_ids(result.section, keys))
+                        if result.consumed:
+                            break
+                    if collect_transitive and ctx.own_events:
+                        for event in ctx.own_events:
+                            local_extra.update(operation_ids(event.text, keys))
+                    return local_sections, local_foreign, local_extra
+
+                buffered_sections: list[tuple[str, str]] = []
+                buffered_foreign = 0
+                extra_ids: set[tuple[str, str]] = set()
+                try:
+                    if ids is None and check_operation_log:
+                        found = log_operation_ids(ctx)
+                        if found is None:
+                            candidate = operation_ids(decoded_text or "", keys)
+                            if candidate and not _is_multi_operation_blob(
+                                candidate, decoded_text or "",
+                            ):
+                                own_ids.update(candidate)
+                        elif found:
+                            operation_logs.append((att, found))
+                            return [], 0, set()
+                    buffered_sections, buffered_foreign, extra_ids = _run_handlers()
+                    # Внутри одного общего лога: если совпавшие записи (например INFO с rqUID)
+                    # открыли связанный id (operUID), переотбираем уже распарсенные события в памяти.
+                    if collect_transitive and ids is not None and extra_ids:
+                        expanded_vals = ids | operation_values(extra_ids)
+                        if expanded_vals != ids:
+                            ctx.operation_ids = expanded_vals
+                            ctx.own_events = None
+                            ctx.foreign_events = 0
+                            buffered_sections, buffered_foreign, extra_ids = _run_handlers()
+                    if not buffer_output:
+                        summary.foreign_log_events += buffered_foreign
+                        for sec_header, sec_body in buffered_sections:
+                            selector.add_section(sec_header, sec_body)
                             section_count += 1
                             if not any(ref.id == att.id for ref in summary.log_attachments):
                                 summary.log_attachments.append(
                                     LogAttachmentRef(id=att.id, name=att_name))
-                        if result.consumed:
-                            break
                 finally:
                     # Освобождаем сырые байты и декодированный текст сразу после
                     # обработки handler-ами, чтобы не держать их в памяти до
@@ -726,9 +835,12 @@ class LogExtractionService:
                     # аттачментов под памятным лимитом).
                     ctx.content = b""
                     ctx.decoded_text = None
+                    ctx.parsed_events = None
+                    ctx.own_events = None
+                    ctx._journal_items = None
                     content_bytes = b""
                     decoded_text = None
-                    result = None  # HandlerResult.section тоже может держать полный лог.
+                return buffered_sections, buffered_foreign, extra_ids
 
             for att in processable:
                 if abort is not None:
@@ -739,16 +851,81 @@ class LogExtractionService:
                 return
             # Второй проход: общий лог скачивается заново (байты первого прохода не
             # держим) и отбирается по своим id; своих id нет — из него ничего.
-            own_values = operation_values(own_ids)
-            for att in operation_logs:
+            # Однооперационный лог (1 id на ключ) при пустых own_ids — лог самого теста.
+            shared_logs: list[AttachmentMeta] = []
+            single_op_logs: list[AttachmentMeta] = []
+            for att, found in operation_logs:
+                if own_ids or _has_multiple_operations(found):
+                    shared_logs.append(att)
+                else:
+                    single_op_logs.append(att)
+            for att in single_op_logs:
                 if abort is not None:
                     return
-                await process(att, own_values)
+                await process(att, None, check_operation_log=False)
+            if abort is not None:
+                return
+            own_values = operation_values(own_ids)
+            if len(shared_logs) == 1:
+                _, _, extra_ids = await process(
+                    shared_logs[0], own_values,
+                    check_operation_log=False, collect_transitive=True,
+                )
+                if abort is not None:
+                    return
+                if extra_ids:
+                    own_ids.update(extra_ids)
+            elif len(shared_logs) > 1:
+                # Несколько общих логов: буферизуем секции, чтобы при 1-шаговой транзитивности
+                # (rqUID -> operUID) переобработать ВСЕ более ранние логи (включая частично
+                # совпавшие) с итоговым набором id, не дублируя секции и foreign_log_events.
+                buffered: list[tuple[AttachmentMeta, frozenset[str], list[tuple[str, str]], int]] = []
+                discovered_any = False
+                for att in shared_logs:
+                    if abort is not None:
+                        return
+                    used_values = own_values
+                    secs, foreign_delta, extra_ids = await process(
+                        att, used_values,
+                        check_operation_log=False, collect_transitive=True, buffer_output=True,
+                    )
+                    if abort is not None:
+                        return
+                    buffered.append((att, used_values, secs, foreign_delta))
+                    if extra_ids:
+                        new_pairs = extra_ids - own_ids
+                        if new_pairs:
+                            own_ids.update(new_pairs)
+                            own_values = operation_values(own_ids)
+                            discovered_any = True
+                if discovered_any:
+                    for idx, (att, used_values, _secs, _foreign_delta) in enumerate(buffered):
+                        if used_values == own_values:
+                            continue
+                        if abort is not None:
+                            return
+                        secs, foreign_delta, _ = await process(
+                            att, own_values,
+                            check_operation_log=False, collect_transitive=False, buffer_output=True,
+                        )
+                        if abort is not None:
+                            return
+                        buffered[idx] = (att, own_values, secs, foreign_delta)
+                for att, _used, secs, foreign_delta in buffered:
+                    assert att.id is not None
+                    att_name = labels[att.id] if att.id in labels else _attachment_label(att)
+                    summary.foreign_log_events += foreign_delta
+                    for sec_header, sec_body in secs:
+                        selector.add_section(sec_header, sec_body)
+                        section_count += 1
+                        if not any(ref.id == att.id for ref in summary.log_attachments):
+                            summary.log_attachments.append(
+                                LogAttachmentRef(id=att.id, name=att_name))
             if abort is not None:
                 return
             summary.operation_ids = sorted(f"{key}={value}" for key, value in own_ids)
             summary.operation_logs = [labels.get(att.id or -1, _attachment_label(att))
-                                      for att in operation_logs]
+                                      for att in shared_logs]
             if own_ids:
                 correlation_hint = format_operation_ids(own_ids)
 

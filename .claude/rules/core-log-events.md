@@ -9,8 +9,14 @@ paths:
 
 # Ядро: события лога
 
-- Текстовый лог делится на события (`utils/log_events.py`): запись начинается строкой со
-  временем (ISO, `dd.MM.yyyy`, `yyyy/MM/dd`, `HH:mm:ss.SSS`, Serilog `[HH:mm:ss ERR]` без долей секунды, syslog, JUL, в `[]`), logfmt
+- Текстовый лог делится на события (`utils/log_events.py`): при проверке заголовка и показе
+  снимаются ANSI CSI escape-последовательности (`\x1b\[[0-9;]*m`, номера строк сохраняются).
+  Запись начинается строкой со временем (ISO, `dd.MM.yyyy`, `yyyy/MM/dd`, `yyyy.MM.dd`
+  ClickHouse, `MM/DD/YYYY` Akka/NestJS, `[Day Mon DD HH:MM:SS YYYY]` Apache httpd,
+  `[DD-Mon-YYYY HH:MM:SS]` PHP-FPM, `HH:mm:ss.SSS`, Serilog `[HH:mm:ss ERR]` без долей
+  секунды, syslog, JUL, в `[]`, с опциональным префиксом `[service]` / `[Nest] pid -`),
+  уровнем **перед** временем (`ERROR 2026-…`, `ERROR [ReadStage-3] 2026-…`, `[ERROR] [10/14/2026 …]`),
+  WebLogic `####<…> <Error>`, `PHP Fatal error:`/`PHP Warning:`, logfmt
   `time=`, заголовком klog/glog `E1003 10:00:00.123456 12 file.go:42]` (уровень — первая
   буква: `I`/`W`/`E`/`F` → INFO/WARNING/ERROR/FATAL), Ruby `Logger` (Rails)
   `E, [2026-10-04T11:00:00.126776 #52] ERROR -- : …` (уровень — слово после `]`), .NET
@@ -19,12 +25,16 @@ paths:
   продолжение), Go `panic: …` и `fatal error: …` с
   колонки 0 (уровни `PANIC`, `FATAL`; `[signal …]`, дамп goroutine, кадры
   `\tfile.go:42 +0x…`, пустые строки и вложенный `\tpanic:` — продолжение до следующей
-  записи), Java `Exception in thread "…" класс` (событие-исключение без времени), Python
-  `ERROR:root:`, `Traceback` или строкой исключения перед кадрами `at`; остальные строки —
-  продолжение. Уровень — только в позиции уровня (первые 6 мест после времени, в скобках
-  регистр любой; группа `[…]` из нескольких слов — MDC, поток с пробелами — одно место, её
-  первое слово проверяется: `[INFO ]`) или самостоятельное поле logfmt `level=`/`lvl=`/
-  `severity=` (значения в кавычках читаются целиком: `msg="… level=info …"` уровнем не
+  записи), Java `Exception in thread "…" класс` (событие-исключение без времени), строками
+  ошибок консоли браузера (`net::ERR_*`, `Uncaught … Error:`), событиями `kubectl get events`
+  (`Normal` → INFO, `Warning` с причиной отказа `Failed`/`OOMKilling`/`BackOff`… → ERROR),
+  Python `ERROR:root:`, `Traceback` или строкой исключения перед кадрами `at`; остальные
+  строки — продолжение (включая PostgreSQL `DETAIL:`/`HINT:`/`CONTEXT:`/`STATEMENT:` с тем же
+  `[pid]` после `ERROR:`). Уровень — только в позиции уровня (первые 6 мест после времени, в
+  скобках регистр любой; группа `[…]` из нескольких слов — MDC, поток с пробелами — одно место,
+  её первое слово проверяется: `[INFO ]`; поддерживаются `channel.LEVEL:` Monolog,
+  `[module:level]` Apache httpd, `<Error>` ClickHouse, `PHP Fatal error:`) или самостоятельное
+  поле logfmt `level=`/`lvl=`/`severity=` (значения в кавычках читаются целиком: `msg="… level=info …"` уровнем не
   считается): `ERROR` в тексте INFO не ошибка, WARN не ошибка. Уровни ошибки —
   `log_events.ERROR_LEVELS`, включая `PANIC`/`DPANIC` (logrus, zap, zerolog). JUL «дата класс метод» + `SEVERE:` — одно событие
   (`LogEvent.level_line` = 1: уровень и причина во второй строке); Traceback кончается строкой
@@ -52,10 +62,12 @@ paths:
   же бонус и якоря, что ERROR-блокам. Разные бизнес-ошибки при одном сообщении разделяет
   gate по логу по кодам ошибки ответа (`error_field_codes`, `core-clustering.md`, «Кластеризация», п. 3).
 - JSON-запись строкой (NDJSON: zap, zerolog, slog, logrus, logstash-logback-encoder, ECS,
-  Log4j2 JsonTemplateLayout) — тоже начало записи, и в текстовом логе, и во вложении,
+  Log4j2 JsonTemplateLayout, Serilog CLEF `@l`/`@t`+`@mt`/`@x`, MongoDB `"s": "E"|"F"|"W"|"I"|"D*"`
+  при наличии `"t"` и `"msg"`) — тоже начало записи, и в текстовом логе, и во вложении,
   определённом как json (`ErrorBlocksHandler` берёт `text` и `json`): строка с `{` (отступ из
   пробелов и табов допустим, показ — исходная строка), объект с
-  полем уровня `level`/`lvl`/`severity`/`log.level` или `{"log": {"level": …}}`. Уровень —
+  полем уровня `level`/`lvl`/`severity`/`log.level`, `@l` (или `@t`+`@mt`/`@m` → `INFO`),
+  MongoDB `s` (с `t` и `msg`) или `{"log": {"level": …}}`. Уровень —
   строка из уровней `log_events` в любом регистре; целое под `level` — шкала zerolog
   (−1…5: 3 — ERROR, 4 — FATAL, 5 — PANIC; 2 — WARN) или pino (10…60: 50 — ERROR, 60 — FATAL,
   40 — WARN); иное значение — уровень неизвестен,
@@ -63,7 +75,7 @@ paths:
   вложении) — как раньше: продолжение, событий-ошибок нет. Показ ошибки
   (`LogEvent.rendered`/`shown`): без многострочного стека — строка дословно; со стеком
   (многострочное поле на любой глубине, последняя часть имени — `stack_trace`,
-  `stacktrace`, `stack`, `exception`, `extendedStackTrace`: `error.stack_trace`,
+  `stacktrace`, `stack`, `exception`, `extendedStackTrace`, `@x`: `error.stack_trace`,
   `exception.stacktrace`) — заголовок `json.dumps` записи без этих полей и их строки ниже
   без пустых; пометка — строка записи. Многострочное сообщение (`msg`, `message`…) остаётся
   в заголовке с `\n`: строки под записью сигнатура берёт, только если в них есть признак

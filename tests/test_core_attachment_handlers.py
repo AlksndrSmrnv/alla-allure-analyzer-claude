@@ -389,3 +389,80 @@ class TestDefaultHandlersRegistry:
         assert priorities == sorted(priorities)
         names = [h.name for h in handlers]
         assert names[0] == "structured-error-log"
+
+
+class TestHandlerPerformanceAndCaching:
+    def test_log_operation_ids_skips_ijson_for_plain_text(self, monkeypatch: Any) -> None:
+        from alla_core.services import attachment_handlers as ah
+
+        def boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("ijson must not be called on text/plain log")
+
+        monkeypatch.setattr(ah.ijson, "items", boom)
+        text = "2026-10-14 10:00:00 [ERROR] [operUID=op-1234] something failed\n"
+        ctx = AttachmentContext(
+            att=AttachmentMeta(id=1, name="app.log", type="text/plain"),
+            content=text.encode("utf-8"),
+            detected_type="text",
+            decoded_text=text,
+        )
+        assert ah.log_operation_ids(ctx) == {("operUID", "op-1234")}
+        assert StructuredErrorLogHandler().handle(ctx) is None
+
+    def test_error_blocks_and_http_handlers_reuse_parsed_and_own_events(
+        self, monkeypatch: Any,
+    ) -> None:
+        from alla_core.services import attachment_handlers as ah
+
+        calls = {"iter_events": 0, "belongs": 0}
+        real_iter = ah.iter_events
+        real_belongs = ah.belongs_to_operation
+
+        def counting_iter(text: str) -> Any:
+            calls["iter_events"] += 1
+            return real_iter(text)
+
+        def counting_belongs(text: str, ids: frozenset[str], keys: tuple[str, ...] = ()) -> bool:
+            calls["belongs"] += 1
+            return real_belongs(text, ids, keys)
+
+        monkeypatch.setattr(ah, "iter_events", counting_iter)
+        monkeypatch.setattr(ah, "belongs_to_operation", counting_belongs)
+
+        text = (
+            '2026-10-14 10:00:00 [ERROR] [operUID=op-own-1] HTTP/1.1 503 "error": "down"\n'
+            '2026-10-14 10:00:01 [ERROR] [operUID=op-other-2] HTTP/1.1 500 "error": "foreign"\n'
+        )
+        ctx = AttachmentContext(
+            att=AttachmentMeta(id=1, name="service.log", type="text/plain"),
+            content=text.encode("utf-8"),
+            detected_type="text",
+            decoded_text=text,
+            operation_ids=frozenset({"op-own-1"}),
+        )
+        err_res = ErrorBlocksHandler().handle(ctx)
+        http_res = HttpSignalsHandler().handle(ctx)
+        assert err_res is not None and "op-own-1" in err_res.section
+        assert http_res is not None and "503" in http_res.section and "500" not in http_res.section
+        assert calls["iter_events"] == 1
+        assert calls["belongs"] == 2
+
+    def test_belongs_to_operation_prefilters_by_substring_before_regex(
+        self, monkeypatch: Any,
+    ) -> None:
+        from alla_core.services import attachment_handlers as ah
+
+        regex_calls = 0
+        real_op_ids = ah.operation_ids
+
+        def counting_op_ids(text: str, extra_keys: tuple[str, ...] = ()) -> Any:
+            nonlocal regex_calls
+            regex_calls += 1
+            return real_op_ids(text, extra_keys)
+
+        monkeypatch.setattr(ah, "operation_ids", counting_op_ids)
+        ids = frozenset({"op-own-1"})
+        assert ah.belongs_to_operation("2026-10-14 INFO [operUID=op-other-9] ok", ids) is False
+        assert regex_calls == 0
+        assert ah.belongs_to_operation("2026-10-14 INFO [operUID=OP-OWN-1] ok", ids) is True
+        assert regex_calls == 1

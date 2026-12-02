@@ -90,7 +90,7 @@ def test_signature_is_stable_across_runs_and_pinned() -> None:
     assert first != other_cause  # общий ассерт: причину называет лог
     # Смена хэша значит, что записи alla-kb перестанут узнаваться точно: менять материал
     # только осознанно, с новой версией (SIGNATURE_VERSION).
-    assert first == "v12:a8f30c9d04d43a90264c0429c5aa25cfade19d7f72132634920484aacb1de65c"
+    assert first == "v13:5ec2bf36c5862c790b7c5e3d24089b1c0532a72a18c9e4b50ee848c34a63a707"
 
 
 def test_fingerprint_matching_is_number_and_id_agnostic() -> None:

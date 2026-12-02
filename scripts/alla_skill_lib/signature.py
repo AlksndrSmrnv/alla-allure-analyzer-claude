@@ -54,7 +54,7 @@ from alla_core.utils.text_normalization import (
 )
 
 # Префикс версии не даёт старому хэшу совпасть с новым при смене материала.
-SIGNATURE_VERSION = 12
+SIGNATURE_VERSION = 13
 
 # Признаки общего ассерта: ошибка проверки, которая не называет причину. Проверяются по
 # строкам сообщения и трейса (без кадров и префикса pytest «E »); Hamcrest — через строку.
@@ -94,6 +94,8 @@ SYMPTOM_EXCEPTION_RE = re.compile(
     r"(?:\$\w+)?"
     r"|org\.springframework\.web\.reactive\.function\.client\.WebClientResponseException"
     r"(?:\$\w+)?"
+    r"|aiohttp\.client_exceptions\.ServerDisconnectedError"
+    r"|httpx\.RemoteProtocolError|http\.client\.RemoteDisconnected"
     r"|socket\.timeout|TimeoutError|ConnectionResetError"
     r")(?![\w$.])",
 )

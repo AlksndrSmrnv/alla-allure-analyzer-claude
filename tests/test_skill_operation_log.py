@@ -49,7 +49,7 @@ def test_shared_log_gives_each_test_only_its_operation(
     assert f"[{LOG_NOT_FOUND}: id операции теста" in task and "shop-service.log" in task
     assert "DR-5" not in task and "DECLINED" not in task
     # Обязательного начала «лог операции не найден» нет: пометка уже стоит в «Данных».
-    assert "Записей операции этого теста в общем логе не нашлось" in " ".join(task.split())
+    assert "Записей операции этого теста в общем логе нет:" in " ".join(task.split())
 
 
 def test_analysis_without_the_operation_log_in_missing_is_sent_back(
@@ -122,8 +122,8 @@ def test_log_note_only_when_an_operation_log_gave_nothing() -> None:
 def test_task_variant_for_a_missing_operation_log() -> None:
     task = " ".join(build_task_text(has_symptom=True, has_log=False, low_evidence=False,
                                     has_kb=False, log_not_found=True).split())
-    assert "Начни с" not in task and "Записей операции этого теста в общем логе не нашлось" in task
-    assert "Лог операции этого теста не найден — в «НЕ ХВАТАЕТ» назови его" in task
+    assert "Начни с" not in task and "Записей операции этого теста в общем логе нет:" in task
+    assert "Лог операции не найден — назови его в «НЕ ХВАТАЕТ»" in task
     assert "Что лога в данных нет" not in task
 
 
@@ -201,9 +201,9 @@ def test_http_response_does_not_replace_the_operation_log() -> None:
     assert task.log_not_found
     assert "HTTP статус: 500" in task.text and f"[{LOG_NOT_FOUND}: в service.log" in task.text
     text = " ".join(task.text.split())
-    assert "Лог операции этого теста не найден — в «НЕ ХВАТАЕТ» назови его" in text
+    assert "Лог операции не найден — назови его в «НЕ ХВАТАЕТ»" in text
     # Вариант задания — «лога нет»: HTTP-ответ — симптом, а не лог сервиса.
-    assert "Записей операции этого теста в общем логе не нашлось" in text
+    assert "Записей операции этого теста в общем логе нет:" in text
     assert "500 и другие 5xx без текста ошибки сервиса" in text
 
 
@@ -277,4 +277,4 @@ def test_shared_log_with_only_own_info_records_is_shown_not_marked_missing() -> 
     data_section = task.text.split("## Задание")[0]
     assert LOG_NOT_FOUND not in data_section
     assert "Transfer executed, ABS document 0042-118207" in task.text
-    assert "Если явной ошибки в логе нет" in " ".join(task.text.split())
+    assert "явной ошибки в логе нет" in " ".join(task.text.split())

@@ -313,8 +313,11 @@ def test_focus_log_without_overlap_keeps_earliest_blocks() -> None:
     )
     focused = focus_log(log, "expected: <200> but was: <500>", 2000)
 
+    # При равном score сохраняются и самые ранние блоки, и хвост лога (момент падения),
+    # а середина пропускается.
     assert "10:00:00 [ERROR] NullPointerException customer 0" in focused
-    assert "10:59:00" not in focused
+    assert "10:59:00 [ERROR] NullPointerException customer 59" in focused
+    assert "10:30:00" not in focused
     assert len(focused) <= 2000
 
 

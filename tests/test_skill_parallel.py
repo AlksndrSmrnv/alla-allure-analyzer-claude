@@ -172,13 +172,26 @@ def test_waves_cover_all_clusters_then_go_to_summary(
 def test_remaining_clusters_below_threshold_go_one_by_one(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    FakeTestOps(many_launch(30)).install(monkeypatch)
+    FakeTestOps(many_launch(29)).install(monkeypatch)
     run_dir, run, _ = _prepare(project, capsys, launch_id=900)
     manual = _manual_ids(run)
-    _answer(run_dir, manual[:24])  # осталось 6 < 10
+    _answer(run_dir, manual[:24])  # осталось 5 < 6 (PARALLEL_MIN_PENDING)
     out = _next(run_dir, capsys)
     assert out.startswith("STATUS: analyze\n")
-    assert "Кластер 25 из 30" in out
+    assert "Кластер 25 из 29" in out
+
+
+def test_default_threshold_six_clusters_triggers_batch_and_five_stays_serial(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    assert cli.PARALLEL_MIN_PENDING == 6
+    FakeTestOps(many_launch(5)).install(monkeypatch)
+    code_five, out_five = _run(["prepare", "900", "--fresh", "--project-root", str(project)], capsys)
+    assert code_five == 0 and out_five.startswith("STATUS: analyze\n")
+
+    FakeTestOps(many_launch(6)).install(monkeypatch)
+    code_six, out_six = _run(["prepare", "900", "--fresh", "--project-root", str(project)], capsys)
+    assert code_six == 0 and out_six.startswith("STATUS: analyze_batch\n")
 
 
 def test_invalid_batch_answer_is_repaired_one_by_one(

@@ -9,7 +9,7 @@ paths:
 
 ## Пакетный разбор больших прогонов (`cli.next_step`, `batch_task`)
 
-- Когда кластеров без разбора ≥ `PARALLEL_MIN_PENDING` (10) и рабочих > 1, `next` отвечает
+- Когда кластеров без разбора ≥ `PARALLEL_MIN_PENDING` (6) и рабочих > 1, `next` отвечает
   `STATUS: analyze_batch` вместо `analyze`.
 - Неразобранные кластеры (в порядке номеров, не `auto`) режутся по `BATCH_SIZE` (6) в пакеты;
   за одну волну — не больше `DEFAULT_WORKERS` (4) пакетов.

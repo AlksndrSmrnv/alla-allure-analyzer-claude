@@ -1449,3 +1449,75 @@ def test_failed_reinitialize_does_not_bump_generation_for_concurrent_waiters(
     assert len(errors) == 1 and isinstance(errors[0], AllureApiError) and errors[0].status_code == 500
     assert len(ok) == 1 and ok[0].id in (101, 102)
     assert gen_delta == 1
+
+
+def test_utf8_text_attachment_truncation_never_splits_multibyte_char(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Обрезка текстового вложения сверх лимита не рвёт многобайтовый символ UTF-8."""
+    fixture = default_launch()
+    # Каждая буква кириллицы — 2 байта, эмодзи — 4 байта.
+    text = "Ошибка оплаты: " + "Ж" * 200 + "🔥" * 50
+    fixture.contents[9001] = text.encode("utf-8")
+    FakeTestOps(fixture).install(monkeypatch)
+
+    async def action(client: TestOpsMcpClient) -> list[bytes]:
+        await client.get_attachments_for_test_result(101)
+        return [
+            await client.get_attachment_content(9001, max_bytes=cap)
+            for cap in (15, 16, 17, 425, 426, 427, 428)
+        ]
+
+    chunks = _run(_settings(logs_max_attachment_bytes=2048), action)
+    for chunk in chunks:
+        decoded = chunk.decode("utf-8")  # не должно быть UnicodeDecodeError
+        assert text.startswith(decoded)
+
+
+def test_large_multiline_text_log_preserves_prefix_and_line_numbering_under_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Многострочный лог сверх лимита режется безопасно по UTF-8 от начала файла, сохраняя
+    точную нумерацию строк источника (отбор head+tail делает focus_log после нумерации)."""
+    fixture = default_launch()
+    lines = ["2026-10-14 10:00:00 INFO startup banner line"]
+    lines += [f"2026-10-14 10:01:{i % 60:02d} INFO кириллица #{i:04d} " + "а" * 40 for i in range(120)]
+    lines.append("2026-10-14 10:09:59 ERROR final crash: DB pool exhausted")
+    full_text = "\n".join(lines) + "\n"
+    fixture.contents[9001] = full_text.encode("utf-8")
+    FakeTestOps(fixture).install(monkeypatch)
+
+    async def action(client: TestOpsMcpClient) -> bytes:
+        await client.get_attachments_for_test_result(101)
+        return await client.get_attachment_content(9001)
+
+    capped = _run(_settings(logs_max_attachment_bytes=4096), action)
+    assert len(capped) <= 4096
+    decoded = capped.decode("utf-8")
+    assert full_text.startswith(decoded)
+    assert "startup banner line" in decoded
+
+
+def test_binary_attachment_with_explicit_max_bytes_keeps_exact_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Бинарное вложение режется ровно по ``max_bytes`` (важно для images_max_bytes + 1)."""
+    payload = PNG + b"\xd0\x9e" * 3000
+    fixture = _full_fixture({
+        "attachments": {
+            "2": {
+                "name": "screen.png",
+                "contentType": "image/png",
+                "content": base64.b64encode(payload).decode(),
+            },
+        },
+    })
+    FakeTestOps(fixture).install(monkeypatch)
+
+    async def action(client: TestOpsMcpClient) -> bytes:
+        await client.get_attachments_for_test_result(101)
+        return await client.get_attachment_content(2, max_bytes=101)
+
+    sliced = _run(_settings(), action)
+    assert len(sliced) == 101
+    assert sliced == payload[:101]

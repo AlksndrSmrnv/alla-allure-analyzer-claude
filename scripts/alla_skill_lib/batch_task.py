@@ -35,14 +35,21 @@ def render_batch_task(
     number: int,
     entries: list[dict[str, Any]],
     launch_id: int,
+    *,
+    single_batch: bool = False,
 ) -> str:
     """Текст ``batches/N.md`` для пакета ``entries`` (записи ``run.json``)."""
     ids = [entry["file_id"] for entry in entries]
+    role_line = (
+        "Ты — субагент: разбираешь кластеры этого пакета. Основной агент ждёт твоего ответа."
+        if single_batch else
+        "Ты — субагент: разбираешь только кластеры этого пакета, остальные разбирают другие. "
+        "Основной агент ждёт твоего ответа."
+    )
     lines = [
         f"# Пакет {number}: кластеры {', '.join(ids)} · прогон #{launch_id}",
         "",
-        "Ты — субагент: разбираешь только кластеры этого пакета, остальные разбирают другие. "
-        "Основной агент ждёт твоего ответа.",
+        role_line,
         "",
         UNTRUSTED_NOTE,
         "",

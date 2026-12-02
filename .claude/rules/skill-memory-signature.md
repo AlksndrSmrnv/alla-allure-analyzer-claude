@@ -9,7 +9,7 @@ paths:
 
 ## Сигнатура
 
-- `alla_skill_lib/signature.py`, версия `v12` (`SIGNATURE_VERSION`). Golden-тест
+- `alla_skill_lib/signature.py`, версия `v13` (`SIGNATURE_VERSION`). Golden-тест
   (`test_signature_is_stable_across_runs_and_pinned`) фиксирует хэш: материал меняется только
   осознанно и с новой версией — префикс не даёт старому хэшу совпасть с новым. Чтения и учёта
   старых версий нет: хэши с другим префиксом не совпадают; запись с тестами узнаётся точно
@@ -30,7 +30,11 @@ paths:
   `same_exception_split_log_causes`, `spring_client_error_log_causes` — 404 клиента Spring:
   `signature_shared_wrong` 3 → 0, `kb_offers_wrong` 3 → 0; `kb_offers_found`, `kb_exact_kept`,
   `kb_auto` не упали, `signature_log_unstable` 22 → 23 — смешанный кластер
-  `same_exception_two_log_causes`).
+  `same_exception_two_log_causes`). `v13` — расширение парсера логов (`log_events.py`), ключей
+  корреляции (`traceparent`, `corr`, `corrid`, `request_id`, `trace_id`), ресурсов (`Espresso`,
+  `TestCafe`, Rust DNS) и исключений-симптомов (`aiohttp.client_exceptions.ServerDisconnectedError`,
+  `httpx.RemoteProtocolError`, `http.client.RemoteDisconnected`: обрыв соединения при OOM vs панике
+  сервиса в `same_symptom_causes_v3`, `signature_shared_wrong` 1 → 0).
 - Материал — то, что называет причину, и то, что различают gates кластеризации
   (`signature_material`: основа `message+trace+resources+log`… и нормализованные части):
   - трейс есть, ошибка называет причину (исключение не-ассерт или `Caused by`) — сообщение и

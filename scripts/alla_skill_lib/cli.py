@@ -192,7 +192,7 @@ RUN_IN_BACKGROUND = os.name != "nt"
 # Папка задания, если команда сама идёт фоновым заданием (``--job``): туда пишется её стадия.
 _JOB_DIR: Path | None = None
 # Много неразобранных кластеров раздаются субагентам пакетами (SKILL.md, STATUS: analyze_batch).
-PARALLEL_MIN_PENDING = 10  # с такого числа кластеров без разбора включается пакетный режим
+PARALLEL_MIN_PENDING = 6  # с такого числа кластеров без разбора включается пакетный режим
 BATCH_SIZE = 6  # кластеров в пакете одного субагента
 DEFAULT_WORKERS = 4  # пакетов (субагентов) за одну волну; 1 — кластеры по одному
 MAX_WORKERS = 8
@@ -1926,19 +1926,34 @@ def _batch_body(
     by_id = {entry["file_id"]: entry for entry in run["clusters"]}
     paths.batch(1).parent.mkdir(parents=True, exist_ok=True)
     taken = sum(len(ids) for ids in batches)
+    single = len(batches) == 1
     lines = [
-        f"Кластеров без разбора много: {fresh_count} из {manual_total}. Разбери их параллельно, "
-        "раздав пакеты субагентам; сам эти кластеры не разбирай и скрипты-обёртки не пиши.",
+        (
+            f"Кластеров без разбора много: {fresh_count} из {manual_total}. Передай этот пакет "
+            "субагенту; сам эти кластеры не разбирай и скрипты-обёртки не пиши."
+            if single else
+            f"Кластеров без разбора много: {fresh_count} из {manual_total}. Разбери их параллельно, "
+            "раздав пакеты субагентам; сам эти кластеры не разбирай и скрипты-обёртки не пиши."
+        ),
         f"В этой волне: пакетов — {len(batches)}, кластеров — {taken}"
         + (f"; остальные ({fresh_count - taken}) — в следующей." if taken < fresh_count else "."),
-        "1. Запусти субагентов инструментом agent — по одному на пакет, ВСЕ вызовы в одном "
-        f"сообщении, с subagent_type: {BATCH_AGENT} и run_in_background: false (agent ответил, "
-        "что такого типа нет, — те же вызовы без subagent_type). prompt каждого — дословно:",
+        (
+            f"1. Запусти субагента инструментом agent с subagent_type: {BATCH_AGENT} и "
+            "run_in_background: false (agent ответил, что такого типа нет, — тот же вызов без "
+            "subagent_type). prompt — дословно:"
+            if single else
+            "1. Запусти субагентов инструментом agent — по одному на пакет, ВСЕ вызовы в одном "
+            f"сообщении, с subagent_type: {BATCH_AGENT} и run_in_background: false (agent ответил, "
+            "что такого типа нет, — те же вызовы без subagent_type). prompt каждого — дословно:"
+        ),
     ]
     for number, ids in enumerate(batches, start=1):
         ws.write_text(
             paths.batch(number),
-            render_batch_task(paths, number, [by_id[file_id] for file_id in ids], run["launch_id"]),
+            render_batch_task(
+                paths, number, [by_id[file_id] for file_id in ids], run["launch_id"],
+                single_batch=single,
+            ),
         )
         lines += [
             f"   Пакет {number} (кластеры {', '.join(ids)}):",

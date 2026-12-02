@@ -18,15 +18,17 @@
   сервисы; в TF-IDF сообщения четырёхзначные порты сливаются в ``<NUM>``). Регистр имени
   хоста не важен (DNS).
 * Ошибка разрешения имени (``UnknownHostException``, ``Could not resolve host``,
-  ``ENOTFOUND``, Go ``dial tcp: lookup h on …: server misbehaving``…) хостов не даёт:
+  ``ENOTFOUND``, Go ``dial tcp: lookup h on …: server misbehaving``, Rust ``dns error`` /
+  ``failed to lookup address information``…) хостов не даёт:
   отказывает обычно общий резолвер, а не сервис хоста, и сбой DNS бьёт по всем хостам
   сразу. По той же причине кластеризация сравнивает такие сообщения без имён хостов
   (:func:`without_resolved_hosts`).
 * Локатор — Selenide ``Element not found {…}``, Selenium ``Unable to locate element: {…}`` и
   ``By.xxx: …``, Playwright ``waiting for locator(…)``/``getByXxx(…)``, Cypress
   ``Expected to find element: `…` ``, Puppeteer ``waiting for selector "…"``, WebdriverIO
-  ``element ("…") still not displayed`` (закрывает та же кавычка, что открыла: внутри бывают
-  другие — ``'[data-test="submit"]'``). Пробелы
+  ``element ("…") still not displayed``, TestCafe ``Selector('…')``, Android Espresso
+  ``view.getId() is <…/id/name>`` / ``with id: …`` (закрывает та же кавычка, что открыла:
+  внутри бывают другие — ``'[data-test="submit"]'``). Пробелы
   схлопнуты, цифры — ``#`` (``:nth-child(2)`` и ``(3)`` — один список); регистр сохраняется:
   ``#Login`` и ``#login`` — разные id.
 """
@@ -49,7 +51,8 @@ _HOST_RES = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
 _NAME_RESOLUTION_RE = re.compile(
     r"UnknownHostException|Could not resolve host|\bENOTFOUND\b|\bEAI_AGAIN\b|Failed to resolve"
     r"|Name or service not known|nodename nor servname|Temporary failure in name resolution"
-    r"|No such host is known|\bno such host\b|\bdial tcp: lookup\b|server misbehaving",
+    r"|No such host is known|\bno such host\b|\bdial tcp: lookup\b|server misbehaving"
+    r"|\bdns error\b|failed to lookup address information",
     re.IGNORECASE,
 )
 _LOCATOR_RES = tuple(re.compile(pattern, re.MULTILINE) for pattern in (
@@ -60,6 +63,10 @@ _LOCATOR_RES = tuple(re.compile(pattern, re.MULTILINE) for pattern in (
     r"Expected to find element: `(?P<loc>[^`]+)`",
     r"(?i:waiting for selector) (?P<quote>[`\"'])(?P<loc>.+?)(?P=quote)",
     r"\belement \((?P<quote>[\"'])(?P<loc>.+?)(?P=quote)\) still not \w+",
+    r"\bSelector\((?P<quote>[\"'])(?P<loc>.+?)(?P=quote)\)",
+    r"view\.getId\(\)\s+is\s+<(?:\d+/)?(?P<loc>[^>\n]+)>",
+    r"\bwith id(?::|\s+is)\s*<?(?:\d+/)?(?P<loc>[\w.$]+:id/[\w.$]+|id/[\w.$]+)>?",
+    r"No views in hierarchy found matching:[^\n]*?\bwith id:\s*(?P<loc>[^\s,)\n]+)",
 ))
 # Имя, которое не разрешилось: в сообщении о сбое DNS сравнению текстов не мешает.
 _RESOLVED_HOST_RES = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (

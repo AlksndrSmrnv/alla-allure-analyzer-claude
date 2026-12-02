@@ -429,3 +429,49 @@ def test_structured_json_journal_keeps_error_over_matching_info_entries(budget: 
     focused = focus_log(f"--- [журнал: journal.json] ---\n{body}", error_text, budget)
     assert len(focused) <= budget
     assert "NullPointerException: discount table is null" in focused
+
+
+def test_error_tokens_keeps_three_letter_domain_terms_and_short_composite_ids():
+    from alla_core.utils.log_focus import ID_WEIGHT, error_tokens
+
+    tokens = error_tokens("HSM key error for ORD-11 and D-4410 via SQL on 2026-10-14 for the user")
+    assert tokens["hsm"] == 1.0
+    assert tokens["key"] == 1.0
+    assert tokens["sql"] == 1.0
+    assert tokens["ord-11"] == ID_WEIGHT
+    assert tokens["d-4410"] == ID_WEIGHT
+    assert "for" not in tokens and "the" not in tokens
+    assert "2026-10-14" not in tokens
+
+
+def test_focus_log_equal_score_keeps_both_head_and_tail_blocks():
+    """При равном score без пересечения с ошибкой сохраняются и начало, и хвост лога."""
+    from alla_core.utils.log_focus import focus_log
+
+    blocks = [
+        f"[строка {i + 1}]\n2026-10-14 10:00:{i:02d} [ERROR] Background failure #{i} " + "z" * 45
+        for i in range(10)
+    ]
+    snippet = "--- [файл: app.log] ---\n" + "\n\n".join(blocks)
+    focused = focus_log(snippet, "unrelated assertion", 500)
+    assert len(focused) <= 500
+    assert "Background failure #0" in focused
+    assert "Background failure #9" in focused
+
+
+def test_focus_log_block_overhead_enforces_total_budget_in_one_pass():
+    """``block_overhead`` учитывает стоимость заголовка каждого куска за один проход."""
+    from alla_core.utils.log_focus import focus_log, log_pieces
+
+    blocks = [
+        f"[строка {i + 1}]\n2026-10-14 10:00:{i:02d} [ERROR] Short err {i}"
+        for i in range(25)
+    ]
+    snippet = "--- [файл: app.log] ---\n" + "\n\n".join(blocks)
+    overhead = 60
+    budget = 900
+    # Сам snippet меньше budget (или близок), но с 25 заголовками по 60 символов сильно превышает его.
+    focused = focus_log(snippet, "unrelated", budget, block_overhead=overhead)
+    data_pieces = [piece for piece in log_pieces(focused) if not piece.meta]
+    assert data_pieces
+    assert len(focused) + len(data_pieces) * overhead <= budget

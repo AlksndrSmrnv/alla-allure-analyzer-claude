@@ -61,6 +61,7 @@ JSON-ошибка показывается строкой записи; мног
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from collections.abc import Iterable, Iterator
@@ -75,23 +76,73 @@ ERROR_LEVELS = frozenset({
     "FTL",  # Serilog
 })
 LEVELS = ERROR_LEVELS | frozenset({
-    "WARN", "WARNING", "INFO", "DEBUG", "TRACE", "NOTICE", "FINE", "FINER", "FINEST", "CONFIG",
+    "WARN", "WARNING", "INFO", "INFORMATION", "DEBUG", "TRACE", "NOTICE",
+    "FINE", "FINER", "FINEST", "CONFIG",
     "INF", "WRN", "DBG", "VRB",  # Serilog
 })
 _LEVEL_SCAN_TOKENS = 6
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
-_TIMESTAMP_RE = re.compile(
-    r"^\[?(?:"
-    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"          # 2026-10-03T10:00:00, 2026-10-03 10:00:00
-    r"|\d{2}\.\d{2}\.\d{4}[T ]\d{2}:\d{2}:\d{2}"      # 03.10.2026 10:00:00
-    r"|\d{4}/\d{2}/\d{2}[T ]\d{2}:\d{2}:\d{2}"        # 2026/10/03 10:00:00 (nginx)
+_WEEKDAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+_DATE_OR_TIME_BODY = (
+    r"\d{4}[-/.]\d{2}[-/.]\d{2}[T ]\d{2}:\d{2}:\d{2}"          # ISO, nginx, ClickHouse
+    r"|\d{2}\.\d{2}\.\d{4}[T ]\d{2}:\d{2}:\d{2}"              # 03.10.2026 10:00:00
+    r"|\d{2}/\d{2}/\d{4}[T ,]+\d{1,2}:\d{2}:\d{2}"            # 10/14/2026 11:02:00, NestJS
+    r"|\d{1,2}-" + _MONTH + r"-\d{4} \d{2}:\d{2}:\d{2}"       # PHP-FPM: 14-Oct-2026 10:09:13
+    r"|" + _WEEKDAY + r" " + _MONTH + r"\s+\d{1,2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \d{4}"  # Apache
     r"|" + _MONTH + r" \d{1,2}, \d{4} \d{1,2}:\d{2}:\d{2} [AP]M"  # JUL
-    r"|" + _MONTH + r"\s+\d{1,2} \d{2}:\d{2}:\d{2}"    # syslog
-    r"|\d{2}:\d{2}:\d{2}[.,]\d{3}"                    # logback: 10:00:00.123
-    r"|(?<=\[)\d{2}:\d{2}:\d{2}(?= )"                  # Serilog: [10:00:00 ERR]
+    r"|" + _MONTH + r"\s+\d{1,2} \d{2}:\d{2}:\d{2}"            # syslog
+    r"|\d{2}:\d{2}:\d{2}[.,]\d{3}"                            # logback: 10:00:00.123
+)
+_TIMESTAMP_RE = re.compile(
+    r"^(?:\[[^\]\n]+\]\s+(?:\d+\s+-\s+)?)?\[?(?:"
+    + _DATE_OR_TIME_BODY
+    + r"|(?<=\[)\d{2}:\d{2}:\d{2}(?= )"                       # Serilog: [10:00:00 ERR]
     r")"
 )
+# Уровень перед временем: ``ERROR 2026-...``, ``ERROR [ReadStage-3] 2026-...``,
+# ``[ERROR] [10/14/2026 ...]``.
+_LEVEL_BEFORE_TS_RE = re.compile(
+    r"^(?P<bracket>\[)?(?P<level>[A-Za-z]+)(?(bracket)\])"
+    r"(?:\s+\[[^\]\n]+\])?\s+\[?(?:" + _DATE_OR_TIME_BODY + r")"
+)
+_WEBLOGIC_RE = re.compile(r"^####<[^>\n]+>\s+<(?P<level>[A-Za-z]+)>")
+_PHP_LEVEL_RE = re.compile(
+    r"^PHP (?P<level>Fatal error|Parse error|Recoverable fatal error|Core error|Compile error"
+    r"|Warning|Notice|Deprecated):\s"
+)
+_PHP_LEVELS = {
+    "Fatal error": "FATAL",
+    "Parse error": "ERROR",
+    "Recoverable fatal error": "ERROR",
+    "Core error": "FATAL",
+    "Compile error": "FATAL",
+    "Warning": "WARNING",
+    "Notice": "NOTICE",
+    "Deprecated": "WARN",
+}
+_APACHE_MODULE_LEVEL_RE = re.compile(r"^\[[\w.-]+:(?P<level>[A-Za-z]+)\]$")
+_PG_PID_TAG_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s+[A-Z]{2,5})?"
+    r"\s+\[(?P<pid>\d+)\]\s+(?P<tag>[A-Z]+):\s"
+)
+_PG_CONT_TAGS = frozenset({"DETAIL", "HINT", "CONTEXT", "STATEMENT", "QUERY", "LOCATION"})
+_BROWSER_NET_ERR_RE = re.compile(
+    r"^(?:(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+https?://\S+"
+    r"|Failed to load resource:|https?://\S+\s+\d+:\d+)\s+.*\bnet::ERR_[A-Z0-9_]+\b"
+)
+_BROWSER_UNCAUGHT_RE = re.compile(r"^Uncaught (?:\(in promise\) )?[\w$.]*Error(?::|\s|$)")
+_KUBECTL_EVENT_RE = re.compile(
+    r"^(?:\d+[smhd](?:\d+[smhd])*|<unknown>)\s+(?P<type>Normal|Warning)\s+"
+    r"(?P<reason>[A-Z][A-Za-z0-9]+)\s+[a-z][a-z0-9.-]*/\S+\s+\S"
+)
+_KUBECTL_ERROR_REASONS = frozenset({
+    "Failed", "FailedScheduling", "FailedMount", "FailedAttachVolume", "FailedCreate",
+    "FailedSync", "FailedValidation", "FailedCreatePodSandBox", "FailedKillPod",
+    "OOMKilling", "OOMKilled", "BackOff", "CrashLoopBackOff", "ErrImagePull",
+    "ImagePullBackOff", "Evicted", "Unhealthy", "NodeNotReady",
+})
 _LOGFMT_START_RE = re.compile(r"^(?:time|ts|timestamp|t)=\S")
 # Пара logfmt: значение в кавычках (с экранированием) читается целиком, поэтому
 # «level=…» внутри msg="…" за поле уровня не принимается.
@@ -110,10 +161,31 @@ _GO_CRASH_RE = re.compile(r"^(?P<crash>panic|fatal error): \S")
 _GO_CRASH_LEVELS = {"panic": "PANIC", "fatal error": "FATAL"}
 _UNCAUGHT_RE = re.compile(r'^Exception in thread "[^"]*" [\w.$]+')
 _JSON_LEVEL_KEYS = ("level", "lvl", "severity", "log.level")
-# Поля стека: последняя часть имени (``error.stack_trace`` → ``stack_trace``). Многострочное
-# значение такого поля идёт строками под записью; остальные (сообщение) остаются в заголовке.
+_CLEF_LEVELS = {
+    "VERBOSE": "TRACE",
+    "DEBUG": "DEBUG",
+    "INFORMATION": "INFO",
+    "WARNING": "WARN",
+    "ERROR": "ERROR",
+    "FATAL": "FATAL",
+}
+_MONGO_LEVELS = {
+    "F": "FATAL",
+    "E": "ERROR",
+    "W": "WARN",
+    "I": "INFO",
+    "D": "DEBUG",
+    "D1": "DEBUG",
+    "D2": "DEBUG",
+    "D3": "DEBUG",
+    "D4": "DEBUG",
+    "D5": "DEBUG",
+}
+# Поля стека: последняя часть имени (``error.stack_trace`` → ``stack_trace``) или CLEF ``@x``.
+# Многострочное значение такого поля идёт строками под записью; остальные (сообщение) остаются
+# в заголовке.
 _JSON_STACK_KEYS = frozenset({"stack_trace", "stacktrace", "stack", "exception",
-                              "extendedstacktrace"})
+                              "extendedstacktrace", "@x"})
 # Число под ``level``: zerolog (-1…5) и pino (10…60) — диапазоны не пересекаются.
 _NUMERIC_LEVELS = {-1: "TRACE", 0: "DEBUG", 1: "INFO", 2: "WARN", 3: "ERROR", 4: "FATAL",
                    5: "PANIC",
@@ -253,15 +325,24 @@ def error_field_codes(text: str) -> list[str]:
     return list(dict.fromkeys(codes))
 
 
+def _strip_ansi(line: str) -> str:
+    """Снять ANSI CSI escape-последовательности (цвета), не тратя время без ESC."""
+    return _ANSI_CSI_RE.sub("", line) if "\x1b[" in line else line
+
+
 def _level_after_timestamp(rest: str) -> str | None:
     """Первый уровень среди первых слов после времени; дальше — уже сообщение.
 
     Группа в ``[]`` из нескольких слов (MDC, поток с пробелами) занимает одно место:
-    проверяется её первое слово (``[INFO ]``), остальные пропускаются.
+    проверяется её первое слово (``[INFO ]``), остальные пропускаются. Поддерживаются
+    ``channel.LEVEL:`` (Monolog), ``[module:level]`` (Apache httpd), ``<Error>``
+    (ClickHouse) и ``PHP Fatal error:``/``PHP Warning:``.
     """
+    rest = _strip_ansi(rest)
+    tokens = rest.split()
     places = 0
     in_group = False
-    for token in rest.split():
+    for index, token in enumerate(tokens):
         if in_group:
             in_group = not token.endswith("]")
             continue
@@ -269,10 +350,24 @@ def _level_after_timestamp(rest: str) -> str | None:
             break
         places += 1
         in_group = token.startswith("[") and "]" not in token
+        if token == "PHP" and index + 1 < len(tokens):
+            php_tail = " ".join(tokens[index : index + 4])
+            php_match = _PHP_LEVEL_RE.match(php_tail + " ")
+            if php_match:
+                return _PHP_LEVELS[php_match.group("level")]
+        apache = _APACHE_MODULE_LEVEL_RE.match(token)
+        if apache:
+            level = apache.group("level").upper()
+            if level in LEVELS:
+                return level
         decorated = token != token.strip(_TOKEN_STRIP) or "/" in token
         word = token.strip(_TOKEN_STRIP).split("/", 1)[0]
         if not word:
             continue
+        if "." in word and token.endswith(":"):
+            suffix = word.rsplit(".", 1)[1]
+            if suffix.isupper() and suffix in LEVELS:
+                return suffix
         if word.upper() in LEVELS and (decorated or word.isupper()):
             return word.upper()
     return None
@@ -294,6 +389,23 @@ def _json_level(record: dict[str, Any]) -> tuple[bool, str | None]:
             value = record[key]
             break
     else:
+        if "@l" in record:
+            raw_clef = record["@l"]
+            if isinstance(raw_clef, str):
+                upper = raw_clef.upper()
+                mapped = _CLEF_LEVELS.get(upper, upper if upper in LEVELS else None)
+                return True, mapped
+            return True, None
+        if "@t" in record and ("@mt" in record or "@m" in record):
+            return True, "INFO"  # Serilog CLEF: записи Information опускают @l
+        if (
+            "s" in record
+            and isinstance(record["s"], str)
+            and record["s"] in _MONGO_LEVELS
+            and "t" in record
+            and "msg" in record
+        ):
+            return True, _MONGO_LEVELS[record["s"]]
         if record.get("type") == "pageerror":
             return True, "ERROR"  # Playwright, Puppeteer: необработанное исключение страницы
         if not isinstance(nested, dict) or "level" not in nested:
@@ -370,9 +482,23 @@ def json_array_lines(text: str) -> str | None:
 
 def _start(line: str) -> tuple[str | None, str | None]:
     """Вид записи, которую начинает строка (``None`` — продолжение), и её уровень."""
+    line = _strip_ansi(line)
+    before_ts = _LEVEL_BEFORE_TS_RE.match(line)
+    if before_ts:
+        raw_level = before_ts.group("level")
+        upper = raw_level.upper()
+        if upper in LEVELS and (bool(before_ts.group("bracket")) or raw_level.isupper()):
+            return "level", upper
     match = _TIMESTAMP_RE.match(line)
     if match:
         return "level", _level_after_timestamp(line[match.end():])
+    weblogic = _WEBLOGIC_RE.match(line)
+    if weblogic:
+        level = weblogic.group("level").upper()
+        return "level", level if level in LEVELS else None
+    php = _PHP_LEVEL_RE.match(line)
+    if php:
+        return "level", _PHP_LEVELS[php.group("level")]
     if _LOGFMT_START_RE.match(line):
         return "level", _logfmt_level(line)
     klog = _KLOG_RE.match(line)
@@ -388,8 +514,17 @@ def _start(line: str) -> tuple[str | None, str | None]:
     crash = _GO_CRASH_RE.match(line)
     if crash:
         return "level", _GO_CRASH_LEVELS[crash.group("crash")]
-    if _UNCAUGHT_RE.match(line):
+    if _UNCAUGHT_RE.match(line) or _BROWSER_UNCAUGHT_RE.match(line):
         return "exception", None
+    if _BROWSER_NET_ERR_RE.match(line):
+        return "level", "ERROR"
+    kubectl = _KUBECTL_EVENT_RE.match(line)
+    if kubectl:
+        ev_type = kubectl.group("type")
+        if ev_type == "Warning":
+            reason = kubectl.group("reason")
+            return "level", "ERROR" if reason in _KUBECTL_ERROR_REASONS else "WARNING"
+        return "level", "INFO"
     python = _PYTHON_LEVEL_RE.match(line)
     if python and python.group("level") in LEVELS:
         return "level", python.group("level")
@@ -436,6 +571,17 @@ def _jul_level(current: LogEvent | None, line: str) -> str | None:
     return None
 
 
+def _pg_continuation(current: LogEvent | None, line: str) -> bool:
+    """Продолжение ошибки PostgreSQL: ``DETAIL:``/``HINT:``/``STATEMENT:`` с тем же ``[pid]``."""
+    if current is None or not current.is_error or current.closed or not current.lines:
+        return False
+    cont = _PG_PID_TAG_RE.match(line)
+    if cont is None or cont.group("tag") not in _PG_CONT_TAGS:
+        return False
+    head = _PG_PID_TAG_RE.match(current.lines[0])
+    return head is not None and head.group("pid") == cont.group("pid")
+
+
 def iter_events(text: str) -> Iterator[LogEvent]:
     """События лога по порядку; каждая строка принадлежит ровно одному событию.
 
@@ -456,21 +602,26 @@ def iter_events(text: str) -> Iterator[LogEvent]:
     current: LogEvent | None = None
     for index, rest in enumerate(body):
         number = index + 1
-        line = rest if own else lines[index]
-        started, level = _start(rest)
+        clean_rest = _strip_ansi(rest)
+        line = _strip_ansi(rest if own else lines[index])
+        if _pg_continuation(current, clean_rest):
+            assert current is not None
+            current.lines.append(line)
+            continue
+        started, level = _start(clean_rest)
         rendered: list[str] = []
-        if started is None and (record := _json_record(rest)) is not None:
+        if started is None and (record := _json_record(clean_rest)) is not None:
             started = "level"
             level, rendered = record
-        if started is None and prefixes is not None and not _jul_level(current, rest):
+        if started is None and prefixes is not None and not _jul_level(current, clean_rest):
             # Время сборщика — граница записи. Строка с уровнем в позиции уровня — запись, как
             # до сборщика, кроме продолжения стека идущей ошибки (``Caused by: … ERROR: …``);
             # без своих записей — и любая строка, которая не продолжение.
-            level = _level_after_timestamp(rest)
-            continues = _continues(rest)
+            level = _level_after_timestamp(clean_rest)
+            continues = _continues(clean_rest)
             in_error = current is not None and current.is_error and not current.closed
             if (level is not None and not (continues and in_error)) or (not own and not continues):
-                started, line = "level", lines[index]
+                started, line = "level", _strip_ansi(lines[index])
         if started is not None:
             if current is not None:
                 yield current
@@ -478,10 +629,10 @@ def iter_events(text: str) -> Iterator[LogEvent]:
             continue
         in_error = current is not None and current.is_error and not current.closed
         kind = None
-        if not in_error and _TRACEBACK_RE.match(rest):
+        if not in_error and _TRACEBACK_RE.match(clean_rest):
             kind = "traceback"
-        elif (not in_error and _EXCEPTION_RE.match(rest)
-                and index + 1 < len(body) and _FRAME_RE.match(body[index + 1])):
+        elif (not in_error and _EXCEPTION_RE.match(clean_rest)
+                and index + 1 < len(body) and _FRAME_RE.match(_strip_ansi(body[index + 1]))):
             kind = "exception"
         elif current is None or current.closed:
             kind = "plain"
@@ -491,7 +642,7 @@ def iter_events(text: str) -> Iterator[LogEvent]:
             current = LogEvent(number, None, kind, [line])
             continue
         assert current is not None
-        jul = _jul_level(current, rest)
+        jul = _jul_level(current, clean_rest)
         if jul:
             current.lines.append(line)  # JUL: «дата класс метод» + «SEVERE: …»
             current.level = jul
@@ -500,7 +651,7 @@ def iter_events(text: str) -> Iterator[LogEvent]:
         if len(current.lines) == 1 and _DOTNET_RE.match(current.lines[0]):
             current.level_line = 1  # .NET: заголовок — категория, сообщение строкой ниже
         current.lines.append(line)
-        if current.kind == "traceback" and rest.strip() and not rest[0].isspace():
+        if current.kind == "traceback" and clean_rest.strip() and not clean_rest[0].isspace():
             current.closed = True  # строка исключения завершает Traceback
     if current is not None:
         yield current
@@ -609,8 +760,48 @@ def is_log_text(text: str) -> bool:
     уровень, klog…), Traceback или исключение со стеком — вывод stderr бывает без времени.
 
     Запрос и ответ HTTP, JSON-документ, XML — не лог: id операций в них — свои id теста.
+    Проверка ленивая: останавливается на первой распознанной строке, не разбивая и не
+    прогоняя ``_collector_prefixes`` по всему файлу без надобности.
     """
-    return any(event.kind != "plain" for event in iter_events(text))
+    if not text:
+        return False
+    prev_exception = False
+    saw_collector_continuation = False
+    for raw in io.StringIO(text):
+        clean = _strip_ansi(raw.rstrip("\r\n"))
+        if prev_exception and _FRAME_RE.match(clean):
+            return True
+        if not clean:
+            prev_exception = False
+            continue
+        if clean[0] in (" ", "\t"):
+            prev_exception = False
+            if clean.lstrip(" \t").startswith("{") and _json_record(clean) is not None:
+                return True
+            continue
+        collector = _COLLECTOR_PREFIX_RE.match(clean)
+        if collector and len(collector.group("fraction") or "") >= _COLLECTOR_FRACTION:
+            rest = _strip_ansi(clean[collector.end():])
+            if (
+                _start(rest)[0] is not None
+                or _json_record(rest) is not None
+                or _TRACEBACK_RE.match(rest)
+                or not _continues(rest)
+            ):
+                return True
+            saw_collector_continuation = True
+            prev_exception = bool(_EXCEPTION_RE.match(rest))
+            continue
+        if (
+            _start(clean)[0] is not None
+            or _json_record(clean) is not None
+            or _TRACEBACK_RE.match(clean)
+        ):
+            return True
+        prev_exception = bool(_EXCEPTION_RE.match(clean))
+    if saw_collector_continuation:
+        return any(event.kind != "plain" for event in iter_events(text))
+    return False
 
 
 def render_error_blocks(text: str) -> str:

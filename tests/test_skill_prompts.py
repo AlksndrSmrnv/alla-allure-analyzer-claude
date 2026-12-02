@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import skill_fixtures  # noqa: F401  # добавляет scripts/ в sys.path
 
 from alla_skill_lib.agent_rules import EXECUTOR_RULES
 from alla_skill_lib.analysis_format import (
@@ -277,7 +278,8 @@ def test_every_variant_asks_for_quoted_observations_and_what_is_missing(variant:
     for phrase in (
         "дословная цитата именно из этого куска", "не короче 8 букв и цифр", "одной строкой",
         "пропуск внутри строки — «…»", "бери из заголовка куска",
-        "Цитируй только куски с таким заголовком", "кадры стека, шаг теста",
+        "Цитируй только куски с таким заголовком",
+        "разделы «Кадры стека из кода проекта» и «Строки стек-трейса без файлов», шаг теста",
         "пометки «[… пропущено …]» и «[лог операции не найден: …]» не цитируй",
         "Скрипт сверяет цитаты с данными", "причину, которой в данных нет, она не подтвердит",
         "Без наблюдений — только при категории «неизвестно»",
@@ -409,3 +411,221 @@ def test_symptom_and_log_task_preserves_502_503_504_environment_rule() -> None:
     task = " ".join(_task("symptom+log").split())
     assert "502, 503 и 504 — «окружение»" in task
     assert "500 и другие коды — «неизвестно»" in task
+
+
+def test_single_cluster_long_trace_uses_short_trace_and_avoids_duplicate_frames() -> None:
+    from alla_core.config import Settings
+    from alla_core.models.clustering import ClusterSignature, FailureCluster
+    from alla_core.models.testops import FailedTestSummary
+    from alla_skill_lib.cluster_task import build_cluster_task_with_sources, project_frames
+
+    framework_noise = "".join(
+        f'  File "/usr/lib/python3.11/site-packages/requests/adapters.py", line {n}, in send\n'
+        f"    response = self.pool.urlopen(request_{n})\n"
+        for n in range(1, 50)
+    )
+    py_trace = (
+        "Traceback (most recent call last):\n"
+        '  File "/ci/tests/api/test_orders.py", line 42, in test_create_order\n'
+        "    resp = client.create_order(payload)\n"
+        + framework_noise
+        + "AssertionError: expected 200 but got 500: warehouse is null\n"
+    )
+    assert len(py_trace) > 2000
+    test = FailedTestSummary(
+        test_result_id=1, name="test_create_order", status="failed",
+        status_message="AssertionError: expected 200 but got 500", status_trace=py_trace,
+    )
+    cluster = FailureCluster(
+        cluster_id="c1", label="orders", signature=ClusterSignature(),
+        member_test_ids=[1], member_count=1, representative_test_id=1,
+        example_message=test.status_message, example_trace_snippet=py_trace[:400],
+    )
+    frames = project_frames(py_trace)
+    task = build_cluster_task_with_sources(
+        cluster=cluster, position=1, total=1, launch_id=1, answer_path="/a.md",
+        next_command="next", tests_by_id={1: test}, log_snippet=None,
+        full_trace=py_trace, frames=frames, hints=[], settings=Settings(),
+    )
+    s2, = [s.text for s in task.sources if s.kind == "trace"]
+    assert "AssertionError: expected 200 but got 500: warehouse is null" in s2
+    assert 'File "/ci/tests/api/test_orders.py", line 42, in test_create_order' in s2
+    assert "site-packages" not in s2
+    assert "--- Кадры стека из кода проекта ---" not in task.text
+
+    # Если в S2 поместились не все кадры проекта, отдельный раздел сохраняется.
+    extra_frames = [*frames, 'File "/ci/tests/api/extra_helper.py", line 99, in extra']
+    task_with_overflow = build_cluster_task_with_sources(
+        cluster=cluster, position=1, total=1, launch_id=1, answer_path="/a.md",
+        next_command="next", tests_by_id={1: test}, log_snippet=None,
+        full_trace=py_trace, frames=extra_frames, hints=[], settings=Settings(),
+    )
+    assert "--- Кадры стека из кода проекта ---" in task_with_overflow.text
+
+
+def test_short_trace_preserves_pytest_short_tb_error_line() -> None:
+    from alla_skill_lib.cluster_task import short_trace
+
+    trace = (
+        "tests/test_x.py:58: in test_y\n"
+        "    helper()\n"
+        "/venv/lib/python3.11/site-packages/pkg/mod.py:10: in call\n"
+        "    raise RuntimeError('boom')\n"
+        "E   RuntimeError: boom\n"
+    )
+    compact = short_trace(trace, 400)
+    assert compact is not None
+    assert "tests/test_x.py:58: in test_y" in compact
+    assert "E   RuntimeError: boom" in compact
+    assert "site-packages" not in compact
+
+
+def test_safety_message_ceiling_cuts_giant_messages_head_and_tail() -> None:
+    from alla_core.models.clustering import ClusterSignature, FailureCluster
+    from alla_core.services.prompt_builder_service import (
+        SAFETY_MESSAGE_MAX_CHARS,
+        PromptExample,
+        build_cluster_analysis_prompt,
+        build_cluster_examples_prompt,
+    )
+
+    normal = "START " + ("x" * 10_000) + " END"
+    giant = "HEAD_MARKER\n" + ("y" * 100_000) + "\nTAIL_MARKER"
+    cluster_normal = FailureCluster(
+        cluster_id="c1", label="x", signature=ClusterSignature(),
+        member_test_ids=[1], member_count=1, representative_test_id=1,
+        example_message=normal,
+    )
+    cluster_giant = FailureCluster(
+        cluster_id="c2", label="x", signature=ClusterSignature(),
+        member_test_ids=[1], member_count=1, representative_test_id=1,
+        example_message=giant,
+    )
+    assert build_cluster_analysis_prompt(cluster_normal, message_max_chars=0, source_ids=True).sources[0].text == normal
+    assert build_cluster_analysis_prompt(cluster_normal, message_max_chars=None, source_ids=True).sources[0].text == normal
+
+    for limit in (0, None):
+        prompt = build_cluster_analysis_prompt(cluster_giant, message_max_chars=limit, source_ids=True)
+        msg = prompt.sources[0].text
+        assert len(msg) <= SAFETY_MESSAGE_MAX_CHARS
+        assert "HEAD_MARKER" in msg and "TAIL_MARKER" in msg
+        assert f"...[обрезано: было {len(giant)} символов]..." in msg
+
+        ex_prompt = build_cluster_examples_prompt(
+            cluster_giant,
+            [PromptExample(role="typical", test_result_id=1, test_name="t1", step=None,
+                           message=giant, trace=None, log=None)],
+            message_max_chars=limit,
+        )
+        ex_msg = ex_prompt.sources[0].text
+        assert len(ex_msg) <= SAFETY_MESSAGE_MAX_CHARS
+        assert "HEAD_MARKER" in ex_msg and "TAIL_MARKER" in ex_msg
+        assert f"...[обрезано: было {len(giant)} символов]..." in ex_msg
+
+
+def test_operation_line_is_capped_at_eight_ids() -> None:
+    from alla_core.models.clustering import ClusterSignature, FailureCluster
+    from alla_core.services.prompt_builder_service import (
+        MAX_OPERATION_IDS,
+        PromptExample,
+        build_cluster_analysis_prompt,
+        build_cluster_examples_prompt,
+    )
+
+    assert MAX_OPERATION_IDS == 8
+    eight = ", ".join(f"operUID=op-{i}" for i in range(1, 9))
+    twelve = ", ".join(f"operUID=op-{i}" for i in range(1, 13))
+    cluster = FailureCluster(
+        cluster_id="c", label="x", signature=ClusterSignature(),
+        member_test_ids=[1], member_count=1, representative_test_id=1,
+        example_message="boom",
+    )
+    p8 = build_cluster_analysis_prompt(cluster, operation=eight, source_ids=True)
+    assert f"Операция теста: {eight}" in p8.user_prompt
+    p12 = build_cluster_analysis_prompt(cluster, operation=twelve, source_ids=True)
+    assert f"Операция теста: {eight}, … и ещё 4" in p12.user_prompt
+    assert "op-9" not in p12.user_prompt
+
+    ex_prompt = build_cluster_examples_prompt(
+        cluster,
+        [PromptExample(role="typical", test_result_id=1, test_name="t1", step=None,
+                       message="m1", trace=None, log=None, operation=twelve),
+         PromptExample(role="different", test_result_id=2, test_name="t2", step=None,
+                       message="m2", trace=None, log=None, operation=eight)],
+    )
+    assert f"Операция теста: {eight}, … и ещё 4" in ex_prompt.user_prompt
+    assert f"Операция теста: {eight}\n" in ex_prompt.user_prompt
+
+
+def test_examples_redistribute_unused_log_and_trace_budgets() -> None:
+    from alla_core.config import Settings
+    from alla_core.models.clustering import ClusterExample, ClusterSignature, FailureCluster
+    from alla_core.models.testops import FailedTestSummary
+    from alla_core.services.prompt_builder_service import redistributed_shares
+    from alla_skill_lib.cluster_task import build_cluster_task_with_sources
+
+    assert redistributed_shares([False, True]) == [0.0, 1.0]
+    assert redistributed_shares([True, False, True]) == pytest.approx([2 / 3, 0.0, 1 / 3])
+
+    big_log = "--- [файл: app.log] ---\n" + "\n\n".join(
+        f"[строка {n}]\n2026-10-03 10:00:00 [ERROR] OrderService fail {n} " + ("x" * 180)
+        for n in range(1, 60)
+    )
+    big_trace = (
+        "java.lang.AssertionError: boom\n"
+        + "".join(f"\tat ru.company.OrderStep{n}.run(OrderStep{n}.java:{n})\n" for n in range(1, 60))
+    )
+    # Пример 1: без лога, с длинным трейсом; пример 2: с большим логом, с тем же трейсом.
+    t1 = FailedTestSummary(
+        test_result_id=1, name="t1", status="failed",
+        status_message="expected 200", status_trace=big_trace, log_snippet=None,
+    )
+    t2 = FailedTestSummary(
+        test_result_id=2, name="t2", status="failed",
+        status_message="expected 200", status_trace=big_trace, log_snippet=big_log,
+    )
+    cluster = FailureCluster(
+        cluster_id="c", label="x", signature=ClusterSignature(),
+        member_test_ids=[1, 2], member_count=2, representative_test_id=1,
+        example_message="expected 200",
+        examples=[ClusterExample(role="typical", test_result_id=1),
+                  ClusterExample(role="log", test_result_id=2)],
+    )
+    settings = Settings()
+    task = build_cluster_task_with_sources(
+        cluster=cluster, position=1, total=1, launch_id=1, answer_path="/a.md",
+        next_command="next", tests_by_id={1: t1, 2: t2}, log_snippet=big_log,
+        full_trace=big_trace, frames=[], hints=[], settings=settings,
+    )
+    log_chars = sum(len(s.text) for s in task.sources if s.kind == "log" and s.test_result_id == 2)
+    trace_chars = sum(len(s.text) for s in task.sources if s.kind == "trace" and s.test_result_id == 1)
+    # Пример 2 получил полную долю лога (> половины), пример 1 — полную долю трейса (> половины).
+    assert log_chars > settings.llm_prompt_log_max_chars // 2
+    assert trace_chars > settings.llm_prompt_trace_max_chars // 2
+
+
+def test_short_trace_preserves_chained_python_exceptions() -> None:
+    from alla_skill_lib.cluster_task import short_trace
+
+    fw_frames = "".join(
+        f'  File "/usr/lib/python3.11/site-packages/pkg/mod{i}.py", line {i}, in wrap{i}\n'
+        f"    return fn({i})\n"
+        for i in range(40)
+    )
+    chained = (
+        "Traceback (most recent call last):\n"
+        '  File "/app/tests/test_pay.py", line 12, in test_submit\n'
+        "    client.submit()\n"
+        + fw_frames
+        + "ValueError: invalid currency code ZZZ\n\n"
+        "The above exception was the direct cause of the following exception:\n\n"
+        "Traceback (most recent call last):\n"
+        '  File "/app/tests/test_pay.py", line 40, in test_submit\n'
+        "    raise RuntimeError('submit failed') from exc\n"
+        "RuntimeError: submit failed\n"
+    )
+    compacted = short_trace(chained, budget=1200)
+    assert compacted is not None
+    assert "ValueError: invalid currency code ZZZ" in compacted
+    assert "The above exception was the direct cause of the following exception:" in compacted
+    assert "RuntimeError: submit failed" in compacted

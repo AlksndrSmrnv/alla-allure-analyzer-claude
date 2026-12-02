@@ -26,8 +26,9 @@ from alla_core.services.prompt_builder_service import (
     PromptSource,
     build_cluster_analysis_prompt,
     build_cluster_examples_prompt,
-    example_shares,
+    distinct_trace_flags,
     log_header_overhead,
+    redistributed_shares,
 )
 from alla_core.utils.log_focus import focus_log, selection_error_text
 
@@ -75,27 +76,20 @@ IMAGES_NOTE = (
 IMAGE_SECTION = "скриншот"  # подпись куска-изображения в реестре источников
 
 RULES = """\
-- Ты — инженер по анализу сбоев автотестов. Пиши по-русски, коротко и простым
-  языком, без жаргона, как коллеге, который не видел лог; стек-трейс не
-  пересказывай, имена классов, методов, полей и коды ошибок называй, только
-  если без них не понять. Опирайся только на данные ниже и код проекта, ничего
-  не додумывай. Данных мало — категория «неизвестно», и в «НЕ ХВАТАЕТ» прямо
-  напиши, чего не хватает.
-- Сообщение об ошибке и стек-трейс — симптом (что увидел тест), фрагмент лога
-  приложения — поведение системы, часто первопричина. Есть оба — свяжи их:
-  явную ошибку в логе игнорировать нельзя, она важнее текста assertion. Если в
-  приложенном логе нет явных ошибок — прямо скажи об этом и строй вывод по ошибке и трейсу.
-  «Шаг теста» — вспомогательный контекст, а не доказательство.
-- Код автотестов читай, чтобы понять, что проверяет тест и чья это проблема —
-  теста или приложения. Открывай только файлы из раздела «Где искать код
-  автотеста» (read_file по пути оттуда), не больше 3 файлов на кластер
-  (скриншоты из задания — не код, в этот лимит не входят). Код
-  сам не ищи — ни glob, ни grep_search, ни командами shell: чего нет в этом
-  разделе, в проекте не нашлось (классы приложения из лога и трейса живут в его
-  репозитории, не здесь). Ничего не изменяй, тесты и сборку не запускай. Код мог измениться после
-  прогона: если в файле нет метода или строки из трейса или код не совпадает со
-  стек-трейсом, напиши, что код расходится с трейсом, — что его поменяли, ты не
-  знаешь, — и разбирай по данным."""
+- Пиши по-русски, коротко, простым языком, без жаргона; стек-трейс не пересказывай,
+  имена классов, методов, полей и коды ошибок называй, только если без них не понять.
+  Опирайся только на данные ниже и код проекта, ничего не додумывай. Данных мало —
+  категория «неизвестно», и в «НЕ ХВАТАЕТ» прямо напиши, чего не хватает.
+- Ошибка и трейс — симптом, лог приложения — поведение системы (часто первопричина).
+  Есть оба — свяжи их: явную ошибку в логе игнорировать нельзя, она важнее текста
+  assertion. Если в приложенном логе нет явных ошибок — прямо скажи об этом и строй
+  вывод по ошибке и трейсу. «Шаг теста» — вспомогательный контекст, не доказательство.
+- Код автотестов: Открывай только файлы из раздела «Где искать код автотеста»
+  (read_file), не больше 3 файлов на кластер (скриншоты — не код, в лимит не входят).
+  Код сам не ищи — ни glob, ни grep_search, ни командами shell (классы приложения из
+  лога и трейса живут в его репозитории, не здесь). Ничего не изменяй, тесты и сборку
+  не запускай. Код мог измениться после прогона: при несовпадении с трейсом напиши,
+  что код расходится с трейсом (что его поменяли, ты не знаешь), и разбирай по данным."""
 
 # Подсказок нет — значит, и кадры стека не сопоставились с файлами проекта
 # (hints_for_cluster пробует и их). Отсылка «открой файлы из кадров» вела к поиску: модель
@@ -107,94 +101,90 @@ CODE_NOT_FOUND_NOTE = (
 )
 
 KB_LINE_NOTE = (
-    "БАЗА ЗНАНИЙ: <id записи> | нет   (id записи из раздела «База знаний проекта», "
-    "если она подтверждает причину; если ни одна не подходит — нет)"
+    "БАЗА ЗНАНИЙ: <id записи> | нет   (id из «База знаний проекта», если подтверждает "
+    "причину; иначе — нет)"
 )
 
 _STEPS_NOTE = (
-    "Шаги — конкретные действия (что изменить, перезапустить, обновить), 1–3 штуки; "
-    "каждый начинай с глагола и привязывай к деталям из ошибки, лога или кода"
-    "{log_detail}. Не пиши «проверьте»/«посмотрите», если из данных уже понятно, что "
-    "исправлять, и абстрактных советов вроде «проверьте сервер» или «спросите "
-    "команду». Не выдумывай причины, сервисы, конфиги, классы, методы и команды."
+    "Шаги — 1–3 конкретных действия, каждое начинай с глагола и привязывай к деталям "
+    "из ошибки, лога или кода{log_detail}. Без «проверьте»/«посмотрите», когда понятно, "
+    "что чинить, и без абстрактных советов («проверьте сервер», «спросите команду»). "
+    "Не выдумывай причины, сервисы, конфиги, классы, методы и команды."
 )
 _CLOSING_NOTE = (
-    "Последняя строка файла — «ПРИМЕЧАНИЕ: …», скопированная из формата выше без пометки "
-    "в скобках, даже когда строк «КОД» и «БАЗА ЗНАНИЙ» нет: по ней коллеги, которые видят "
-    "запрос подтверждения записи, понимают, что ты сохраняешь отчёт, а не правишь код."
+    "Последняя строка файла — «ПРИМЕЧАНИЕ: …» из формата выше без пометки в скобках, "
+    "даже без строк «КОД» и «БАЗА ЗНАНИЙ»."
 )
 _OBSERVATIONS_NOTE = (
-    "НАБЛЮДЕНИЯ — 1–3 строки: в скобках id куска «Данных» (S1, S2, S3… — бери из "
-    "заголовка куска «--- [S… · …] ---»), в кавычках — дословная цитата именно из этого "
-    "куска, не короче 8 букв и цифр, одной строкой; пропуск внутри строки — «…». "
-    "Цитируй только куски с таким заголовком: кадры стека, шаг теста, операцию теста{kb_block}, "
-    "повторы, список тестов и пометки «[… пропущено …]» и «[лог операции не найден: …]» не цитируй. Первой ставь строку, на "
-    "которой держится причина{first}{kb_cause}. Пояснение после цитаты — через «—» или без "
-    "него. Скрипт "
-    "сверяет цитаты с данными: строка из другого куска или пересказ не примутся. Цитата "
-    "показывает только, что строка есть в данных, — причину, которой в данных нет, она "
-    "не подтвердит. Без наблюдений — только при категории «неизвестно»: тогда строку "
-    "«НАБЛЮДЕНИЯ:» не пиши совсем."
+    "НАБЛЮДЕНИЯ — 1–3 строки: id бери из заголовка куска «--- [S… · …] ---» и дословная "
+    "цитата именно из этого куска (не короче 8 букв и цифр, одной строкой; пропуск внутри "
+    "строки — «…»); пояснение после кавычек — через «—» или без него. Цитируй только куски "
+    "с таким заголовком: разделы «Кадры стека из кода проекта» и «Строки стек-трейса без "
+    "файлов», шаг теста, операцию теста{kb_block}, повторы, список тестов и пометки "
+    "«[… пропущено …]» и «[лог операции не найден: …]» не цитируй. Первой "
+    "— строка причины{first}{kb_cause}. Скрипт сверяет цитаты с данными: чужой кусок или "
+    "пересказ не примутся; причину, которой в данных нет, она не подтвердит. Без "
+    "наблюдений — только при категории «неизвестно» (строку «НАБЛЮДЕНИЯ:» не пиши совсем)."
 )
 _FIRST_FROM_LOG = " (есть явная ошибка в логе — строка из лога)"
 _KB_BLOCK = ", «База знаний проекта»"
-_KB_CAUSE = "; причина из записи базы знаний — строка куска, совпавшая с её признаком"
+_KB_CAUSE = "; по записи базы знаний — строка, совпавшая с её признаком"
 _MISSING_NOTE = (
-    "НЕ ХВАТАЕТ — каких данных нет, чтобы подтвердить причину, и какая проверка различит "
-    "версии; если всего хватает — «нет». При категории «неизвестно» — обязательно по "
-    "существу."
+    "НЕ ХВАТАЕТ — каких данных нет и какая проверка различит версии; хватает — «нет». "
+    "При категории «неизвестно» — обязательно по существу."
 )
 _LOG_NOT_FOUND_MISSING = (
-    " Лог операции этого теста не найден — в «НЕ ХВАТАЕТ» назови его («нет» тут не подходит): "
-    "лог сервиса за время теста с записями его операции (id — из строки «Операция теста», "
-    "если она есть)."
+    " Лог операции не найден — назови его в «НЕ ХВАТАЕТ» («нет» тут не подходит): лог "
+    "сервиса за время теста с id из «Операция теста», если он есть."
 )
 CONSISTENCY_LINE = (
     "СОГЛАСОВАННОСТЬ: одна причина | разные проблемы — <чем отличаются примеры> | "
     "недостаточно данных"
 )
 _CONSISTENCY_NOTE = (
-    "СОГЛАСОВАННОСТЬ — в данных несколько примеров из этой группы тестов: сравни их. "
-    "«одна причина» — ошибки в сообщениях и логах всех примеров сводятся к одной; "
-    "«разные проблемы — …» — у примеров разные ошибки (например, в логах разные "
-    "исключения; лог есть не у всех примеров — само по себе не отличие): после «—» назови, "
-    "чем они отличаются, не повторяя слов других вариантов. При «разные проблемы» в ПРИЧИНЕ "
-    "одной строкой назови причину каждого примера («у одного теста — …, у другого — …») и "
-    "не выдавай одну из них за причину всей группы; категория — общая, если совпадает, иначе "
-    "по первому (типичному) примеру; в КАК ИСПРАВИТЬ — шаг на каждую причину. «недостаточно "
-    "данных» — сравнить нечем. Наблюдения — из любого примера, с id его куска; «такое же, "
-    "как в примере 1» — цитируй кусок примера 1."
+    "СОГЛАСОВАННОСТЬ — в данных несколько примеров, сравни их: «одна причина» — ошибки "
+    "всех примеров сводятся к одной; «разные проблемы — …» — разные ошибки (отсутствие "
+    "лога у части примеров само по себе не отличие), после «—» назови отличие без слов "
+    "других вариантов; «недостаточно данных» — сравнить нечем. При «разные проблемы» "
+    "в ПРИЧИНЕ одной строкой назови причину каждого примера (не выдавай одну из них за "
+    "причину всей группы); категория — общая или по первому примеру; в КАК ИСПРАВИТЬ — "
+    "шаг на каждую причину. Наблюдения — из любого примера, с id его куска; при «такое "
+    "же, как в примере 1» — цитируй пример 1."
 )
 _LOG_DETAIL = (
     " (первый шаг — с конкретикой из лога: класс, метод, сервис, запрос, "
     "только если лог подтверждает причину)"
 )
 _CAUSE_EXAMPLES = (
-    "Примеры: assertEquals 200 != 500 + серверный stack trace в логе → приложение; "
-    "тот же assertion без ошибок в логе и при явной проблеме в самом тесте → тест; "
-    "ConnectionRefused / DNS / таймаут в логе → окружение; ошибка валидации входных "
-    "данных в логе → данные."
+    "Примеры: assert 200!=500 + stack trace в логе → приложение; без ошибок в логе и "
+    "дефект в тесте → тест; ConnectionRefused/DNS/таймаут в логе → окружение; ошибка "
+    "валидации в логе → данные."
 )
 _CONFIRMED_CATEGORY_NOTE = (
     "«приложение» и «данные» — только если сбой на стороне сервиса однозначно показывает "
-    "цитата в НАБЛЮДЕНИЯХ: строка лога операции теста (кусок «лог …» или «журнал …»: в нём "
-    "только записи операции своего теста) или текст ошибки самого сервиса в сообщении, "
-    "трейсе или HTTP-ответе (исключение сервиса, ответ валидации, «не найдено»){kb}. "
-    "Скриншот, голый код ответа или расхождение ожидаемого и полученного этого не "
-    "показывают (и вместе тоже): тогда это версия, а не причина — «неизвестно». Неверный "
-    "запрос собрал сам тест (видно в его коде) — «тест», а не «данные»."
+    "цитата в НАБЛЮДЕНИЯХ: строка лога операции теста («лог …»/«журнал …») или текст "
+    "ошибки самого сервиса в сообщении, трейсе или HTTP-ответе (исключение, валидация, "
+    "«не найдено»){kb}. Скриншот, голый код ответа (кроме 502/503/504 — «окружение») и "
+    "расхождение expected/actual этого не показывают — «неизвестно». Неверный запрос "
+    "собрал сам тест (видно в коде) — «тест», а не «данные»."
 )
 _CONFIRMED_BY_KB = (
-    " или точная запись базы знаний той же категории (пометка «ТОЧНОЕ» и строка "
-    "«БАЗА ЗНАНИЙ: <id>»)"
+    " или точная запись базы знаний той же категории («ТОЧНОЕ» и «БАЗА ЗНАНИЙ: <id>»)"
 )
 _LOW_EVIDENCE_NOTE = (
-    "Данных об ошибке немного: при выборе категории и формулировке учитывай «Шаг "
-    "теста» (на какой стадии сбой), но не выдумывай по нему деталей, которых нет в "
-    "данных."
+    "Данных об ошибке немного: учитывай «Шаг теста» (на какой стадии сбой), но не "
+    "выдумывай по нему деталей, которых нет в данных."
 )
 LOW_EVIDENCE_CHARS = 500
-_FRAME_RE = re.compile(r"^\s*(at\s|File\s\")")
+_FRAME_RE = re.compile(
+    r"^\s*(?:"
+    r"at\s"
+    r'|File\s"'
+    r"|(?:from\s+)?(?:[A-Za-z]:)?[^\s:()]+\.\w+:\d+:\s*in\s+"
+    r"|(?:[A-Za-z]:)?[^\s:()]+\.go:\d+(?:\s+\+0x[0-9a-fA-F]+)?\s*$"
+    r"|(?:[A-Za-z]:)?[^\s:()]+\.rs:\d+(?::\d+)?\s*$"
+    r")"
+)
 _CAUSED_BY_RE = re.compile(r"^\s*Caused by:")
 _JAVA_FRAMEWORK_PREFIXES = (
     "java.", "javax.", "jdk.", "sun.", "com.sun.", "kotlin.", "kotlinx.", "scala.",
@@ -206,6 +196,7 @@ _JAVA_FRAMEWORK_PREFIXES = (
     "org.gradle.", "worker.org.gradle.", "com.intellij.", "org.slf4j.", "ch.qos.",
     "org.awaitility.", "io.cucumber.", "cucumber.", "com.google.", "org.jboss.",
     "jakarta.", "io.micrometer.", "org.jetbrains.", "javafx.",
+    "System.", "Microsoft.", "Xunit.", "NUnit.",
 )
 # Java StackTraceElement.toString(): «[загрузчик/][модуль[@версия]/]класс.метод(файл:строка)»,
 # например «java.base/java.lang.Thread.run», «javafx.graphics@21.0.1/com.sun.javafx…»,
@@ -216,6 +207,8 @@ _PATH_FRAMEWORK_MARKERS = (
     "site-packages", "dist-packages", "/lib/python", "\\lib\\python", "<frozen",
     "_pytest", "pluggy", "node_modules", "node:internal", "internal/",
     "<generated>", "$$Lambda", "jdk.proxy", "com.sun.proxy",
+    "/lib/ruby/", "/ruby/gems/", "/go/src/runtime/", "/go/src/testing/",
+    "/rustc/", ".cargo/registry/",
 )
 
 
@@ -319,6 +312,62 @@ def project_frames(trace: str | None, limit: int = MAX_FRAME_LINES) -> list[str]
     return deduped
 
 
+_PY_CHAIN_RE = re.compile(
+    r"^(?:The above exception was the direct cause of the following exception:"
+    r"|During handling of the above exception, another exception occurred:)$"
+)
+
+
+def _python_traceback_summary(lines: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Разобрать Python Traceback (включая цепочки ``raise ... from ...``).
+
+    Возвращает ``(head, chain_exceptions, final_tail)``:
+    - ``head`` — первая строка ``Traceback ...``;
+    - ``chain_exceptions`` — строки исключений и разделители цепочек всех промежуточных
+      сегментов (чтобы исходное ``ValueError`` не пропадало при обёртке в ``RuntimeError``);
+    - ``final_tail`` — строки финального исключения последнего сегмента.
+    """
+    segments: list[list[str]] = []
+    separators: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if _PY_CHAIN_RE.match(line):
+            if current:
+                segments.append(current)
+                current = []
+            separators.append(line)
+        elif line.startswith("Traceback") and current:
+            segments.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        segments.append(current)
+
+    def _segment_exception(seg: list[str]) -> list[str]:
+        last = max((idx for idx, ln in enumerate(seg) if _FRAME_RE.match(ln)), default=-1)
+        if last < 0:
+            return [ln for ln in seg if not ln.startswith("Traceback")]
+        if last + 1 < len(seg) and seg[last + 1][:1].isspace():
+            last += 1
+        return seg[last + 1:]
+
+    if len(segments) <= 1:
+        seg = segments[0] if segments else lines
+        tail = _segment_exception(seg)
+        if not tail and len(lines) > 1:
+            tail = lines[1:]
+        return lines[:1], [], tail
+
+    chain: list[str] = []
+    for idx, seg in enumerate(segments[:-1]):
+        chain.extend(_segment_exception(seg))
+        if idx < len(separators):
+            chain.append(separators[idx])
+    final_tail = _segment_exception(segments[-1])
+    return lines[:1], chain, final_tail
+
+
 def short_trace(trace: str | None, budget: int | None = None) -> str | None:
     """Трейс без кадров JDK, фреймворков и библиотек: исключение, ``Caused by``, кадры проекта.
 
@@ -326,44 +375,57 @@ def short_trace(trace: str | None, budget: int | None = None) -> str | None:
     строку исключения и кадры JUnit, а кадр теста терялся. Сообщение исключения
     сохраняется целиком — все строки до первого кадра (expected/actual у AssertJ бывают на
     следующих строках, а другого сообщения у теста может не быть). У Python-трейса сообщение
-    в конце, после кадров. ``budget`` — доля лимита примера: кадров берётся столько, сколько
-    влезает рядом с сообщением, иначе обрезка с начала до доли отрезала бы сообщение Python.
+    в конце, после кадров (при цепочке исключений сохраняются сообщения всех звеньев).
+    ``budget`` — доля лимита примера: кадров берётся столько, сколько влезает рядом с
+    сообщением, иначе обрезка с начала до доли отрезала бы сообщение Python.
     """
     lines = [line.rstrip() for line in (trace or "").strip().splitlines() if line.strip()]
     if not lines:
         return None
+    chain_lines: list[str] = []
     if lines[0].startswith("Traceback"):
-        # Сообщение — после последнего «File …» и строки его кода (она с отступом).
-        last = max((index for index, line in enumerate(lines) if _FRAME_RE.match(line)),
-                   default=0)
-        if last and last + 1 < len(lines) and lines[last + 1][:1].isspace():
-            last += 1
-        head, tail = lines[:1], lines[max(last + 1, 1):]
+        head, chain_lines, tail = _python_traceback_summary(lines)
     else:
         first_frame = next((index for index, line in enumerate(lines)
                             if _FRAME_RE.match(line) or _CAUSED_BY_RE.match(line)), len(lines))
-        head, tail = lines[:max(first_frame, 1)], []
-    shown = {line.strip() for line in head}
+        if first_frame == 0:
+            # pytest --tb=short: кадры начинаются с первой строки, ошибка («E   …») — в конце.
+            last = max((index for index, line in enumerate(lines) if _FRAME_RE.match(line)),
+                       default=0)
+            if last + 1 < len(lines) and lines[last + 1][:1].isspace():
+                last += 1
+            after = lines[last + 1:]
+            if after and any(line.startswith(("E ", "E\t")) for line in after):
+                head, tail = [], after
+            else:
+                head, tail = lines[:1], []
+        else:
+            head, tail = lines[:first_frame], []
+    shown = {line.strip() for line in [*head, *chain_lines, *tail]}
     frames = [line if _CAUSED_BY_RE.match(line) else f"\t{line}"
               for line in project_frames(trace) if line.strip() not in shown]
-    used = len("\n".join([*head, *tail]))
+    used = len("\n".join([*head, *chain_lines, *tail]))
     kept: list[str] = []
     for frame in frames:
         if budget is not None and used + 1 + len(frame) > budget:
             break
         kept.append(frame)
         used += 1 + len(frame)
-    return "\n".join([*head, *kept, *tail])
+    return "\n".join([*head, *kept, *chain_lines, *tail])
 
 
-# Файловая позиция кадра: «(OrderTest.java:6)», «(/app/orders.ts:12:3)» или
-# «File "x.py", line 12». «(Unknown Source)» и «(Native Method)» — без файла.
-# В пути могут быть пробелы: «(/ci/tests/My Orders.spec.ts:12:3)»; кадр JS без имени
-# функции — «at /ci/tests/orders.spec.ts:12:3».
+# Файловая позиция кадра: «(OrderTest.java:6)», «(/app/orders.ts:12:3)»,
+# «File "x.py", line 12», C# («in /src/Test.cs:line 52»), Ruby/pytest («f.rb:19:in …»,
+# «tests/test_x.py:58: in test_y»), Go («/app/foo_test.go:42 +0x…»), Rust («tests/sync.rs:74:9»).
+# «(Unknown Source)» и «(Native Method)» — без файла.
 _FRAME_FILE_RE = re.compile(
     r"\([^()]*\.\w+:\d+(?::\d+)?\)"
     r"|^\s*at\s+[^()]*\.\w+:\d+(?::\d+)?\s*$"
-    r"|File \"[^\"]+\", line \d+"
+    r'|File "[^"]+", line \d+'
+    r"|\bin\s+.+\.\w+:line\s+\d+"
+    r"|(?:[A-Za-z]:)?[^\s:()]+\.\w+:\d+:\s*in\s+"
+    r"|(?:[A-Za-z]:)?[^\s:()]+\.go:\d+(?:\s+\+0x[0-9a-fA-F]+)?\s*$"
+    r"|(?:[A-Za-z]:)?[^\s:()]+\.rs:\d+(?::\d+)?\s*$"
 )
 
 
@@ -425,18 +487,52 @@ EXAMPLE_ROLES = {
 MIN_LOG_BUDGET = 200
 
 
+def _block_header_overhead(log: str, test_label: str = "") -> int:
+    """Верхняя оценка заголовка одного куска лога ``--- [S99 · …] ---``."""
+    from alla_core.utils.log_focus import log_pieces
+
+    max_name = 0
+    for piece in log_pieces(log):
+        if piece.meta or not piece.header:
+            continue
+        inner = piece.header.strip("-[] ")
+        _, _, name = inner.partition(": ")
+        max_name = max(max_name, min(len(" ".join(name.split())), MAX_HEADER_LABEL_CHARS))
+    overhead = len("--- [S99 · журнал  · ] ---") + max_name + 2
+    if test_label:
+        overhead += len(" · тест ") + min(len(" ".join(test_label.split())), MAX_HEADER_LABEL_CHARS)
+    return overhead
+
+
 def fit_log(log: str, error: str, budget: int, *, truncated: bool, test_label: str = "") -> str:
     """Отобрать лог так, чтобы вместе с заголовками кусков (``--- [S3 · …] ---``) он
     уложился в ``budget``: на логе из сотни коротких ошибок заголовки иначе в разы
     превышают лимит задания."""
+    overhead = _block_header_overhead(log, test_label)
+    try:
+        text = focus_log(
+            log, error, budget,
+            log_selection_truncated=truncated,
+            block_overhead=overhead,
+        )
+    except TypeError:
+        text = focus_log(log, error, budget, log_selection_truncated=truncated)
+    # Защитная доводка на случай, если реальный overhead (например, нестандартных секций)
+    # оказался чуть выше оценки: обычно выполняется 0 дополнительных проходов.
     target = budget
-    text = focus_log(log, error, target, log_selection_truncated=truncated)
-    for _ in range(4):
+    for _ in range(2):
         excess = len(text) + log_header_overhead(text, test_label) - budget
         if excess <= 0 or target <= MIN_LOG_BUDGET:
             break
         target = max(MIN_LOG_BUDGET, target - excess)
-        text = focus_log(log, error, target, log_selection_truncated=truncated)
+        try:
+            text = focus_log(
+                log, error, target,
+                log_selection_truncated=truncated,
+                block_overhead=overhead,
+            )
+        except TypeError:
+            text = focus_log(log, error, target, log_selection_truncated=truncated)
     return text
 
 
@@ -545,6 +641,14 @@ def build_cluster_task_with_sources(
             truncated=bool(log_test is not None and log_test.log_selection_truncated),
             test_label=other_test,
         )
+    raw_trace = full_trace or cluster.example_trace_snippet
+    compact_trace = (
+        short_trace(raw_trace, settings.llm_prompt_trace_max_chars)
+        if raw_trace
+        and settings.llm_prompt_trace_max_chars > 0
+        and len(raw_trace) > settings.llm_prompt_trace_max_chars
+        else None
+    )
     prompt = build_cluster_analysis_prompt(
         cluster,
         log_snippet=log_snippet,
@@ -560,7 +664,20 @@ def build_cluster_task_with_sources(
         log_test_id=log_test.test_result_id if log_test else None,
         operation=representative.correlation_hint if representative else None,
         log_note=log_note_for(representative) if representative else None,
+        short_trace=compact_trace,
     )
+    # Если длинный трейс заменён сжатым short_trace и все кадры проекта уже вошли в S2,
+    # отдельный нецитируемый раздел «Кадры стека из кода проекта» дублировал бы S2.
+    shown_frames = frames
+    if compact_trace and frames:
+        trace_lines = {
+            line.strip()
+            for source in prompt.sources
+            if source.kind == "trace"
+            for line in source.text.splitlines()
+        }
+        if all(frame.strip() in trace_lines for frame in frames):
+            shown_frames = []
     evidence_chars = prompt.message_chars + prompt.trace_chars + prompt.log_chars
     log_not_found = not _quotes_service_log(prompt) and representative is not None \
         and log_note_for(representative) is not None
@@ -577,7 +694,7 @@ def build_cluster_task_with_sources(
         shown.append({"role": "typical", "test_result_id": representative.test_result_id})
     if log_test is not None and log_test is not representative:
         shown.append({"role": "log", "test_result_id": log_test.test_result_id})
-    return _assemble(cluster, prompt, task, tests_by_id, frames, hints, kb_matches, recurrence,
+    return _assemble(cluster, prompt, task, tests_by_id, shown_frames, hints, kb_matches, recurrence,
                      (position, total, launch_id, answer_path, next_command), shown, blocks=1,
                      log_not_found=log_not_found, images=shown_images)
 
@@ -596,22 +713,33 @@ def _examples_task(
     images: list[TaskImage],
 ) -> ClusterTask:
     """Задание по нескольким примерам: у каждого свой блок данных и своя доля лимитов."""
+    raw_logs = [
+        test.log_snippet if test.log_snippet and test.log_snippet.strip() else None
+        for _role, test in examples
+    ]
+    log_shares = redistributed_shares([bool(log) for log in raw_logs])
+    trace_shares = redistributed_shares(
+        distinct_trace_flags([test.status_trace for _role, test in examples])
+    )
     prompt_examples: list[PromptExample] = []
-    for number, (role, test) in enumerate(examples, start=1):
-        share = example_shares(len(examples), number)
-        log = test.log_snippet if test.log_snippet and test.log_snippet.strip() else None
+    for index, (role, test) in enumerate(examples):
+        log = raw_logs[index]
         if log:
-            budget = int(settings.llm_prompt_log_max_chars * share)
+            budget = max(1, int(settings.llm_prompt_log_max_chars * log_shares[index]))
             error = (test.log_selection_error if test.log_selection_error is not None
                      else selection_error_text(test.status_message, test.status_trace,
                                                test.correlation_hint))
             log = fit_log(log, error, budget, truncated=test.log_selection_truncated)
+        trace_budget = (
+            max(1, int(settings.llm_prompt_trace_max_chars * trace_shares[index]))
+            if trace_shares[index] > 0.0
+            else None
+        )
         prompt_examples.append(PromptExample(
             role=EXAMPLE_ROLES.get(role, role), test_result_id=test.test_result_id,
             test_name=test.name, step=test.failed_step_path, message=test.status_message,
             trace=test.status_trace, log=log,
-            short_trace=short_trace(test.status_trace,
-                                    max(1, int(settings.llm_prompt_trace_max_chars * share))),
+            short_trace=short_trace(test.status_trace, trace_budget) if trace_budget else None,
             operation=test.correlation_hint, log_note=log_note_for(test),
         ))
     prompt = build_cluster_examples_prompt(
@@ -765,17 +893,16 @@ def build_task_text(
     """
     if has_symptom and has_log:
         what = (
-            "2 предложения. Первое — симптом из ошибки или трейса (что увидел тест: "
-            "assertion, HTTP-код, исключение в клиенте). Если в логе есть явная ошибка "
-            "и она подтверждает причину, второе — связь с ней (саму строку лога — "
-            "дословной цитатой в НАБЛЮДЕНИЯ). Если явной ошибки в логе нет, прямо скажи "
-            "об этом и строй вывод по ошибке, трейсу и коду."
+            "2 предложения. Первое — симптом из ошибки или трейса. "
+            "Если в логе есть явная ошибка и она подтверждает причину — связь с ней "
+            "(строку лога — дословной цитатой в НАБЛЮДЕНИЯ), иначе прямо скажи, что "
+            "явной ошибки в логе нет, и строй вывод по ошибке, трейсу и коду."
         )
         how = (
-            "Категорию выбирай по подтверждённой причине: явная ошибка в логе важнее "
-            "текста assertion, но непустой лог сам по себе причину не доказывает. "
-            "Если в логе нет явной ошибки и есть только голый код ответа без текста ошибки "
-            "сервиса: 502, 503 и 504 — «окружение», а 500 и другие коды — «неизвестно». "
+            "Явная ошибка в логе важнее текста assertion, но непустой лог сам по себе "
+            "причину не доказывает. Без явной ошибки в логе при голом коде ответа: "
+            "502, 503 и 504 — «окружение», 500 и другие коды — «неизвестно»; кто отдал "
+            "ответ — сервис или прокси — по коду не видно, не утверждай этого. "
             f"{_CAUSE_EXAMPLES}"
         )
     elif has_log:
@@ -783,18 +910,17 @@ def build_task_text(
         if has_kb:
             missing_cause += " и точная запись базы знаний не подтверждает причину"
         what = (
-            "1–2 предложения по логу приложения. Начни с «сообщения об ошибке и "
-            "стек-трейса нет, анализ построен по логу приложения». Если в логе есть "
-            "явная ошибка — назови её (дословная цитата ключевой строки — в НАБЛЮДЕНИЯ). "
-            f"{missing_cause}, прямо скажи об этом: категория «неизвестно», а чего не хватает — "
-            "в «НЕ ХВАТАЕТ». "
-            "Симптом со стороны теста не выдумывай."
+            "1–2 предложения по логу. Начни с «сообщения об ошибке и стек-трейса нет, "
+            "анализ построен по логу приложения». Назови явную ошибку из лога "
+            "(дословная цитата — в НАБЛЮДЕНИЯ). "
+            f"{missing_cause} — прямо скажи об этом: категория «неизвестно», а чего не "
+            "хватает — в «НЕ ХВАТАЕТ». Симптом со стороны теста не выдумывай."
         )
         how = (
-            "Категорию определи по подтверждённой ошибке в логе или точной записи базы знаний; "
-            "если ни одна не подтверждает причину — «неизвестно»."
+            "Определи по подтверждённой ошибке в логе или точной записи базы знаний; "
+            "иначе — «неизвестно»."
             if has_kb else
-            "Категорию определи по подтверждённой ошибке в логе, без неё — «неизвестно»."
+            "Определи по подтверждённой ошибке в логе, без неё — «неизвестно»."
         )
     else:
         by = ("ошибке, трейсу и ответу сервиса, если он есть в данных"
@@ -802,38 +928,34 @@ def build_task_text(
         # Обязательного начала «лога в данных нет» больше нет: в проектах без логов оно
         # повторялось у каждой проблемы и ничего не добавляло к выводу.
         what = (
-            f"1–2 предложения по {by}. Записей операции этого теста в общем логе не нашлось, "
-            "записей других операций в данных нет: не пиши, что лог пуст или без ошибок, и "
-            "ошибок других тестов не додумывай."
+            f"1–2 предложения по {by}. Записей операции этого теста в общем логе нет: "
+            "не пиши, что лог пуст или без ошибок, и ошибок других тестов не додумывай."
         ) if log_not_found else (
-            f"1–2 предложения по {by}. Что лога в данных нет, здесь не пиши; был ли лог и что "
-            "в нём — неизвестно: не пиши, что лог пуст или без ошибок, и содержимое лога не "
-            "выдумывай."
+            f"1–2 предложения по {by}. Что лога в данных нет, здесь не пиши; был ли лог и "
+            "что в нём — неизвестно: не пиши, что лог пуст или без ошибок, и содержимое "
+            "лога не выдумывай."
         )
         missing_log = (
-            "В «НЕ ХВАТАЕТ» обязательно укажи недостающий лог операции теста "
-            "(при 502/503/504 — и балансировщика): «нет» тут не подходит."
+            "В «НЕ ХВАТАЕТ» укажи лог операции теста (при 502/503/504 — и балансировщика): "
+            "«нет» тут не подходит."
             if log_not_found else
-            "Лог сервиса (при 502/503/504 — и балансировщика) называй в «НЕ ХВАТАЕТ», "
+            "Лог сервиса (при 502/503/504 — и балансировщика) пиши в «НЕ ХВАТАЕТ», "
             "только если без него причину не подтвердить; причина видна из данных — «нет»."
         )
         how = (
-            "Категорию определи по сообщению ошибки и трейсу, при нехватке данных — с "
-            "учётом «Шага теста». Лог не обязателен: если сообщение, трейс или HTTP-ответ "
-            "однозначно показывают причину, вывод делай по ним. Код ответа сервера: 502, 503 "
-            "и 504 — «окружение»: сервис был недоступен или не ответил; 500 и другие 5xx без "
-            "текста ошибки сервиса (только код или «expected 200 but was 500») — "
-            "«неизвестно»: что сломалось в сервисе, по одному коду не подтвердить. Кто отдал "
-            "ответ — сам сервис (перегрузка, обслуживание) или прокси и балансировщик, — по "
-            f"коду не видно, не утверждай этого. {missing_log}"
+            "Определи по ошибке и трейсу (при нехватке данных — с учётом «Шага теста»). "
+            "Лог не обязателен: при однозначной ошибке в сообщении, трейсе или HTTP-ответе "
+            "вывод делай по ним. 502, 503 и 504 — «окружение»; 500 и другие 5xx без текста "
+            "ошибки сервиса — «неизвестно» (по одному коду не подтвердить). Кто отдал ответ "
+            f"— сервис или прокси/балансировщик — по коду не видно, не утверждай этого. {missing_log}"
         )
     lines = [
         "Ответ — строго в таком формате, без вступления и markdown-заголовков:",
         "",
         f"ЧТО СЛОМАЛОСЬ: {what}",
-        "ПРИЧИНА: <тест|приложение|окружение|данные|неизвестно> — <предполагаемая причина "
-        "одной фразой>. «неизвестно» — только если ни одну из четырёх остальных нельзя "
-        f"обосновать данными и кодом. {how} "
+        "ПРИЧИНА: <тест|приложение|окружение|данные|неизвестно> — <причина одной фразой>. "
+        "«неизвестно» — только если ни одну из четырёх остальных нельзя обосновать "
+        f"данными и кодом. {how} "
         + _CONFIRMED_CATEGORY_NOTE.format(kb=_CONFIRMED_BY_KB if has_kb else ""),
         "НАБЛЮДЕНИЯ:",
         "- [S<номер>] «<дословная цитата из этого куска данных>»",
@@ -841,9 +963,8 @@ def build_task_text(
         *([CONSISTENCY_LINE] if examples > 1 else []),
         "КАК ИСПРАВИТЬ:",
         "1. <шаг>",
-        "КОД: <путь от корня проекта>:<строка> — <что там происходит>   (после "
-        "шагов и только если ты открывал код проекта и он подтвердил вывод; иначе "
-        "строку не добавляй)",
+        "КОД: <путь от корня проекта>:<строка> — <что там происходит>   (после шагов, "
+        "только если ты открывал код проекта и он подтвердил вывод; иначе не пиши)",
     ]
     if has_kb:
         lines.append(KB_LINE_NOTE)

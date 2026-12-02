@@ -51,8 +51,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import sparse
 from scipy.cluster.hierarchy import fcluster, linkage
-from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.preprocessing import normalize
 
 from alla_core.models.clustering import (
@@ -80,6 +79,7 @@ from alla_core.utils.message_resources import (
 from alla_core.utils.step_paths import normalize_step_path
 from alla_core.utils.text_normalization import (
     normalize_text,
+    normalize_text_for_llm,
     numeric_codes,
     replace_thread_names,
 )
@@ -138,11 +138,29 @@ class ClusteringConfig:
 # Извлечение actual-значения из assertion
 # ---------------------------------------------------------------------------
 
-# Матчит: "but was: <Y>", "but was: [Y]", "but was: \"Y\"", "but was:<Y>"
-# и русский вариант: "но было: <Y>", "но было: [Y]", "но было: \"Y\""
+# Матчит actual-значение в типовых assertion-форматах:
+# - JUnit/AssertJ/Hamcrest/Kotest/NUnit: "but was: <Y>", "but was: [Y]", "but was: \"Y\"",
+#   "но было: <Y>"
+# - inline MSTest/NUnit: "Expected:<X>. Actual:<Y>."
+# - Karate: "status code was: 503, expected: 200"
+# - Vitest/Chai: "expected 'X' to be 'Y'", "expected 500 to equal 200"
+# - Jest: "Expected: X\nReceived: Y"
+# - Rust assert_eq! / Elixir ExUnit: "left: X\nright: Y"
+# - многострочный Details/RSpec/xUnit: "Actual: Y" / "Фактическое: Y"
 _ASSERTION_ACTUAL_RE = re.compile(
     r"(?:but\s+was|но\s+было)\s*:?\s*"
     r"(?:<([^>]+)>|\[([^\]]+)\]|\"([^\"]+)\")"
+    r"|"
+    r"\bexpected\s*:[^\n]*?\bactual\s*:\s*(?:<([^>]+)>|\[([^\]]+)\]|\"([^\"]+)\")"
+    r"|"
+    r"\bstatus\s+code\s+was\s*:\s*([^\s,;]+)(?=\s*,\s*expected\s*:)"
+    r"|"
+    r"\bexpected\s+(?:'([^'\n]+)'|\"([^\"\n]+)\"|(-?\d+(?:\.\d+)?|true|false|null|undefined))"
+    r"\s+to\s+(?:(?:strictly|deeply)\s+)?(?:be|equal)\b"
+    r"|"
+    r"\bexpected\s*:[^\n]*?(?:\n+\s*|[,;]\s+)received\s*:\s*(.+?)\s*(?:\n|$)"
+    r"|"
+    r"(?:^|\n)\s*left\s*:\s*(?:`([^`\n]+)`|([^\n]+?))(?=,?\s*\n\s*right\s*:)"
     r"|"
     r"(?:^|\n)\s*(?:actual|фактическое)\s*:\s*(.+?)\s*(?:\n|$)",
     re.IGNORECASE,
@@ -157,7 +175,7 @@ def _extract_assertion_actual(message: str) -> str | None:
     m = _ASSERTION_ACTUAL_RE.search(message)
     if m is None:
         return None
-    raw = m.group(1) or m.group(2) or m.group(3) or m.group(4)
+    raw = next((group for group in m.groups() if group is not None), None)
     return " ".join(raw.split()) if raw else raw
 
 
@@ -304,11 +322,58 @@ def _filter_file_error_sections(log_snippet: str) -> str:
     return "\n\n".join(kept_parts)
 
 
+@dataclass(frozen=True)
+class _PreparedLog:
+    """Кэш разбора секций ``log_snippet``: ``_file_error_text`` вызывается один раз."""
+
+    filtered: str
+    file_error_bodies: tuple[str, ...]
+
+
+def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
+    """Отфильтровать HTTP-корреляции и обычные INFO/WARN записи секций ``файл``."""
+    if not failure.log_snippet:
+        return _PreparedLog("", ())
+    snippet = strip_source_marks(failure.log_snippet)
+    if failure.log_selection_truncated:
+        snippet = strip_log_selection_metadata(snippet)
+
+    headers = list(_LOG_SECTION_HEADER_RE.finditer(snippet))
+    if not headers:
+        err_body = _file_error_text(snippet)
+        return _PreparedLog(err_body, (err_body,) if err_body else ())
+
+    kept_parts: list[str] = []
+    file_error_bodies: list[str] = []
+    for idx, match in enumerate(headers):
+        header_line = match.group(0)
+        body_start = match.end()
+        body_end = headers[idx + 1].start() if idx + 1 < len(headers) else len(snippet)
+        body = snippet[body_start:body_end].strip()
+
+        if "[HTTP:" in header_line:
+            body_lines = [line for line in body.splitlines() if line.strip()]
+            if body_lines and all(line.strip().startswith("Корреляция:") for line in body_lines):
+                continue
+            kept_parts.append(f"{header_line}\n{body}")
+        elif match.group("section_type") == "файл":
+            err_body = _file_error_text(body)
+            if not err_body:
+                continue
+            file_error_bodies.append(err_body)
+            kept_parts.append(f"{header_line}\n{err_body}")
+        else:
+            kept_parts.append(f"{header_line}\n{body}")
+
+    return _PreparedLog("\n\n".join(kept_parts), tuple(file_error_bodies))
+
+
 def _build_log_document(
     failure: FailedTestSummary,
     *,
     head_lines: int,
     tail_lines: int,
+    _prepared: _PreparedLog | None = None,
 ) -> str:
     """Собрать log-документ из log_snippet с предварительной компактацией.
 
@@ -317,17 +382,11 @@ def _build_log_document(
     они одинаковы после нормализации и создают ложную схожесть между
     несвязанными тестами.
     """
-    if not failure.log_snippet:
-        return ""
-    # Строки источника — метаданные: в лог-канал кластеризации не входят.
-    snippet = strip_source_marks(failure.log_snippet)
-    if failure.log_selection_truncated:
-        snippet = strip_log_selection_metadata(snippet)
-    filtered = _filter_file_error_sections(_strip_correlation_only_http_sections(snippet))
-    if not filtered.strip():
+    prepared = _prepared if _prepared is not None else _prepare_log(failure)
+    if not prepared.filtered.strip():
         return ""
     compacted = _compact_trace(
-        filtered,
+        prepared.filtered,
         head_lines=head_lines,
         tail_lines=tail_lines,
     )
@@ -347,6 +406,54 @@ _EXCEPTION_CLASS_RE = re.compile(
     r"\b(?:[A-Za-z_$][\w$]*\.)*([A-Z][\w$]*(?:Exception|Error|Throwable))\b")
 # Как token_pattern TfidfVectorizer: документ без таких слов дал бы нулевой вектор.
 _TOKEN_RE = re.compile(r"(?u)\b\w\w+\b")
+
+# Шапка нормализованной строки лога: <TS>, уровень (ERROR/FATAL/…), пакет логгера в
+# [...]/dotted.Class, пул потоков (default task-#), MDC [rqUID=<ID>, operUID=<ID>].
+# Снимается перед векторизацией _LogErrorGate, чтобы на коротких однострочных ошибках
+# одного сервиса обёртка логгера не поднимала TF-IDF cosine выше log_split_threshold.
+_LOG_LEVEL_UPPER = (
+    r"(?:ERROR|FATAL|CRITICAL|SEVERE|WARN(?:ING)?|INFO|DEBUG|TRACE|ERR|CRIT|EMERG|ALERT|NOTICE)"
+)
+_LOG_LEVEL_BRACKETED = (
+    r"(?:\[(?i:" + _LOG_LEVEL_UPPER + r")\]|<(?i:" + _LOG_LEVEL_UPPER + r")>)"
+)
+_LOG_TS_TOKEN = r"\[?<TS>(?:\s+(?:<TS>|[+-](?:#|\d+)|##|\d{2,4}|AM|PM|UTC|GMT))?\]?"
+_LOG_HEADER_META = (
+    r"(?:"
+    r"\[[^\]]+\]"
+    r"|\((?!.*(?i:exception|error|throwable))[^)\n]+\)"
+    r"|(?!(?:\w+\.)+\w*(?:Exception|Error|Throwable)\b)(?:\w+\.)+\w+(?::(?:#|\d+))?"
+    r"|--\s*:"
+    r")"
+)
+_LOG_ENVELOPE_RE = re.compile(
+    r"^(?:"
+    r"\[<TS>[^\]\n]*?\b" + _LOG_LEVEL_UPPER + r"\b[^\]\n]*\]\s*"
+    r"|"
+    r"(?:[A-Z],\s*|\[[^\]]+\]\s+)?"
+    r"(?:"
+    r"(?:" + _LOG_TS_TOKEN + r"\s+)+"
+    r"(?:(?:\[(?:#|\d+)\]|\[\s*<NUM>\s*\]|<NUM>|#|\d+)\s+)*"
+    r"(?:(?:" + _LOG_LEVEL_BRACKETED + r"|" + _LOG_LEVEL_UPPER + r"\b)\s*"
+    r"(?:(?:<NUM>|#|\d+)\s+---\s+)?)?"
+    r"|"
+    r"(?:" + _LOG_LEVEL_BRACKETED + r"|" + _LOG_LEVEL_UPPER + r"\b)(?::|\s+)"
+    r"(?:" + _LOG_TS_TOKEN + r"\s+)*"
+    r"(?:(?:<NUM>|#|\d+)\s+---\s+)?"
+    r")"
+    r"(?:" + _LOG_HEADER_META + r"\s*)*"
+    r"(?:[-:]\s+)?"
+    r")"
+)
+
+
+def _strip_log_envelope(text: str) -> str:
+    """Снять шапку лог-записи с каждой строки блока, не обнуляя строку без токенов."""
+    out: list[str] = []
+    for line in text.splitlines():
+        stripped = _LOG_ENVELOPE_RE.sub("", line, count=1).strip()
+        out.append(stripped if stripped and _TOKEN_RE.search(stripped) else line)
+    return "\n".join(out)
 
 
 def _file_sections(snippet: str) -> list[str]:
@@ -395,28 +502,31 @@ def _log_error_blocks(
     *,
     head_lines: int,
     tail_lines: int,
+    _prepared: _PreparedLog | None = None,
 ) -> tuple[_ErrorBlock, ...]:
     """Блоки ошибок лога для gate по логу; длинный лог — блоки начала и конца."""
-    if not failure.log_snippet:
+    prepared = _prepared if _prepared is not None else _prepare_log(failure)
+    if not prepared.file_error_bodies:
         return ()
-    snippet = strip_source_marks(failure.log_snippet)
-    if failure.log_selection_truncated:
-        snippet = strip_log_selection_metadata(snippet)
     blocks: list[_ErrorBlock] = []
-    for body in _file_sections(snippet):
+    for err_body in prepared.file_error_bodies:
         # Блоки событий разделены пустыми строками (render_event_blocks); обычные записи
-        # операции (INFO/WARN/DEBUG) в gate по ошибкам не входят.
-        for raw in re.split(r"\n[ \t]*\n", _file_error_text(body)):
+        # операции (INFO/WARN/DEBUG) уже отсеяны в _prepare_log.
+        for raw in re.split(r"\n[ \t]*\n", err_body):
             raw_lines = raw.splitlines()
             lines = [line for index, line in enumerate(raw_lines)
                      if line.strip() and not _is_frame(raw_lines, index)]
             source = "\n".join(lines)
-            text = _DIGITS_RE.sub("#", normalize_text(replace_thread_names(source)))
+            normalized = _DIGITS_RE.sub("#", normalize_text(replace_thread_names(source)))
+            text = _strip_log_envelope(normalized)
             if not _TOKEN_RE.search(text):
                 continue
             classes = _EXCEPTION_CLASS_RE.findall(source)
             codes = frozenset(error_field_codes(source))
-            keys = frozenset(classes[-1:]) | frozenset(numeric_codes(source)) | codes
+            code_source = _strip_log_envelope(
+                normalize_text_for_llm(replace_thread_names(source))
+            )
+            keys = frozenset(classes[-1:]) | frozenset(numeric_codes(code_source)) | codes
             blocks.append(_ErrorBlock(text, keys, len(lines), codes))
     return _compact_blocks(list(dict.fromkeys(blocks)), head_lines, tail_lines)
 
@@ -462,6 +572,9 @@ class _LogErrorGate:
     # ошибки — разделить, держит общий ключ, есть общий блок и у обоих логов свои ошибки
     # (держит ли он пару, решает held_by_shared).
     NOT_APPLICABLE, SIMILAR, SPLIT, HELD_BY_KEY, SHARED = range(5)
+    # До этого числа уникальных наборов блоков кэшируем плотную U×U таблицу вердиктов;
+    # выше — считаем косинусные произведения лениво по sparse CSR без N×N матрицы.
+    _DENSE_UNIQUE_LIMIT = 512
 
     def __init__(
         self,
@@ -477,13 +590,43 @@ class _LogErrorGate:
         self._block_keys = [block.keys for block in index]
         self._sets = [frozenset(index[block] for block in test_blocks)
                       for test_blocks in blocks]
-        self._keys = [frozenset().union(*(block.keys for block in test_blocks))
-                      for test_blocks in blocks]
         self._block_codes = [bool(block.codes) for block in index]
-        self._codes = [any(block.codes for block in test_blocks) for test_blocks in blocks]
-        self._similarity: np.ndarray | None = None
+
+        unique_map: dict[frozenset[int], int] = {}
+        unique_sets: list[frozenset[int]] = []
+        set_counts: list[int] = []
+        set_ids = np.full(len(blocks), -1, dtype=np.int32)
+        for pos, members in enumerate(self._sets):
+            if not members:
+                continue
+            uid = unique_map.get(members)
+            if uid is None:
+                uid = len(unique_sets)
+                unique_map[members] = uid
+                unique_sets.append(members)
+                set_counts.append(1)
+            else:
+                set_counts[uid] += 1
+            set_ids[pos] = uid
+
+        self._unique_sets = unique_sets
+        self._unique_counts = set_counts
+        self._unique_keys = [
+            frozenset().union(*(self._block_keys[b] for b in members))
+            for members in unique_sets
+        ]
+        self._unique_codes = [
+            any(self._block_codes[b] for b in members) for members in unique_sets
+        ]
+        self._set_ids = set_ids
         self._weighted: sparse.csr_matrix | None = None
-        if not index:
+        self._unique_sim: np.ndarray | None = None
+        self._unique_vectors: sparse.csr_matrix | None = None
+        self._verdict_table: np.ndarray | None = None
+        self._verdict_cache: dict[tuple[int, int], int] = {}
+        self._active = False
+        self.has_blocks = np.zeros(len(blocks), dtype=bool)
+        if not index or not unique_sets:
             return
         vectorizer = CountVectorizer(token_pattern=_TOKEN_RE.pattern, ngram_range=ngram_range,
                                      lowercase=True)
@@ -491,15 +634,49 @@ class _LogErrorGate:
             counts = sparse.csr_matrix(vectorizer.fit_transform([b.text for b in index]))
         except ValueError:
             return
-        membership = self._membership(self._sets, len(index))
-        per_test = membership @ counts
-        documents = sum(1 for members in self._sets if members)
-        frequency = np.asarray((per_test > 0).sum(axis=0)).ravel()
+        unique_per_test = self._membership(unique_sets, len(index)) @ counts
+        counts_arr = np.asarray(set_counts, dtype=np.float64)
+        # Точный IDF по полному N (веса уникальных наборов = число падений с этим набором).
+        documents = int(counts_arr.sum())
+        frequency = np.asarray(counts_arr @ (unique_per_test > 0)).ravel()
         idf = np.log((1 + documents) / (1 + frequency)) + 1.0
-        vectors = normalize(sparse.csr_matrix(per_test.multiply(idf)))
+        unique_vectors = normalize(sparse.csr_matrix(unique_per_test.multiply(idf)))
         # Взвешенные счётчики блоков: остаток лога без общих блоков — сумма своих строк.
         self._weighted = sparse.csr_matrix(counts.multiply(idf))
-        self._similarity = np.asarray((vectors @ vectors.T).todense())
+        self._active = True
+        self.has_blocks = set_ids >= 0
+
+        u_count = len(unique_sets)
+        if u_count <= self._DENSE_UNIQUE_LIMIT:
+            self._unique_sim = np.asarray((unique_vectors @ unique_vectors.T).todense())
+            table = np.full((u_count, u_count), self.SIMILAR, dtype=np.int8)
+            for u in range(u_count):
+                for v in range(u + 1, u_count):
+                    res = self._compute_unique_verdict(u, v, float(self._unique_sim[u, v]))
+                    table[u, v] = res
+                    table[v, u] = res
+            self._verdict_table = table
+        else:
+            self._unique_vectors = unique_vectors
+
+    def _compute_unique_verdict(self, u: int, v: int, similarity: float | None) -> int:
+        first, second = self._unique_sets[u], self._unique_sets[v]
+        if first & second:
+            # Блоки одного лога целиком в другом — разделять нечем и без общих.
+            if first <= second or second <= first:
+                return self.SIMILAR
+            return self.SHARED
+        shared_key = bool(self._unique_keys[u] & self._unique_keys[v])
+        if self._unique_codes[u] and self._unique_codes[v] and not shared_key:
+            return self.SPLIT  # разные коды ошибки ответа: похожесть слов не решает
+        if similarity is None:
+            assert self._unique_vectors is not None
+            similarity = float(self._unique_vectors[u].multiply(self._unique_vectors[v]).sum())
+        if similarity >= self._threshold:
+            return self.SIMILAR
+        if shared_key:
+            return self.HELD_BY_KEY
+        return self.SPLIT
 
     @staticmethod
     def _membership(sets: list[frozenset[int]], width: int) -> sparse.csr_matrix:
@@ -508,23 +685,100 @@ class _LogErrorGate:
         return sparse.csr_matrix(
             (np.ones(len(rows)), (rows, columns)), shape=(len(sets), width))
 
+    # Потолок кэша пар для разреженного режима (u_count > _DENSE_UNIQUE_LIMIT): кэшируются
+    # только пары, где хотя бы один набор блоков встречается >1 раза (уникальные пары в
+    # верхнем треугольнике повторно не запрашиваются и не раздувают память квадратично).
+    _MAX_VERDICT_CACHE = 16384
+
+    def _cache_verdict(self, u: int, v: int, res: int) -> None:
+        if (
+            (self._unique_counts[u] > 1 or self._unique_counts[v] > 1)
+            and len(self._verdict_cache) < self._MAX_VERDICT_CACHE
+        ):
+            pair = (u, v) if u < v else (v, u)
+            self._verdict_cache[pair] = res
+
     def verdict(self, i: int, j: int) -> int:
-        first, second = self._sets[i], self._sets[j]
-        if self._similarity is None or not first or not second:
+        if not self._active:
             return self.NOT_APPLICABLE
-        if first & second:
-            # Блоки одного лога целиком в другом — разделять нечем и без общих.
-            if first <= second or second <= first:
-                return self.SIMILAR
-            return self.SHARED
-        shared_key = bool(self._keys[i] & self._keys[j])
-        if self._codes[i] and self._codes[j] and not shared_key:
-            return self.SPLIT  # разные коды ошибки ответа: похожесть слов не решает
-        if float(self._similarity[i, j]) >= self._threshold:
+        u, v = int(self._set_ids[i]), int(self._set_ids[j])
+        if u < 0 or v < 0:
+            return self.NOT_APPLICABLE
+        if self._verdict_table is not None:
+            return int(self._verdict_table[u, v])
+        if u == v:
             return self.SIMILAR
-        if shared_key:
-            return self.HELD_BY_KEY
-        return self.SPLIT
+        pair = (u, v) if u < v else (v, u)
+        cached = self._verdict_cache.get(pair)
+        if cached is not None:
+            return cached
+        res = self._compute_unique_verdict(u, v, None)
+        self._cache_verdict(u, v, res)
+        return res
+
+    def row_verdicts(self, i: int, js: np.ndarray) -> np.ndarray:
+        """Вердикты пары ``(i, j)`` для вектора индексов ``js``."""
+        out = np.full(len(js), self.NOT_APPLICABLE, dtype=np.int8)
+        if not self._active or len(js) == 0:
+            return out
+        u = int(self._set_ids[i])
+        if u < 0:
+            return out
+        vs = self._set_ids[js]
+        valid = vs >= 0
+        if not valid.any():
+            return out
+        if self._verdict_table is not None:
+            out[valid] = self._verdict_table[u, vs[valid]]
+            return out
+
+        assert self._unique_vectors is not None
+        uniq_vs, inverse = np.unique(vs[valid], return_inverse=True)
+        uniq_verdicts = np.empty(len(uniq_vs), dtype=np.int8)
+        need_sim_pos: list[int] = []
+        need_sim_vs: list[int] = []
+        first = self._unique_sets[u]
+        first_keys = self._unique_keys[u]
+        first_codes = self._unique_codes[u]
+        for pos, v_raw in enumerate(uniq_vs):
+            v = int(v_raw)
+            if u == v:
+                uniq_verdicts[pos] = self.SIMILAR
+                continue
+            pair = (u, v) if u < v else (v, u)
+            cached = self._verdict_cache.get(pair)
+            if cached is not None:
+                uniq_verdicts[pos] = cached
+                continue
+            second = self._unique_sets[v]
+            if first & second:
+                res = self.SIMILAR if (first <= second or second <= first) else self.SHARED
+                self._cache_verdict(u, v, res)
+                uniq_verdicts[pos] = res
+            elif first_codes and self._unique_codes[v] and not (first_keys & self._unique_keys[v]):
+                self._cache_verdict(u, v, self.SPLIT)
+                uniq_verdicts[pos] = self.SPLIT
+            else:
+                need_sim_pos.append(pos)
+                need_sim_vs.append(v)
+
+        if need_sim_vs:
+            sims = np.asarray(
+                (self._unique_vectors[need_sim_vs] @ self._unique_vectors[u].T).toarray(),
+                dtype=np.float64,
+            ).ravel()
+            for pos, v, sim in zip(need_sim_pos, need_sim_vs, sims):
+                if float(sim) >= self._threshold:
+                    res = self.SIMILAR
+                elif first_keys & self._unique_keys[v]:
+                    res = self.HELD_BY_KEY
+                else:
+                    res = self.SPLIT
+                self._cache_verdict(u, v, res)
+                uniq_verdicts[pos] = res
+
+        out[valid] = uniq_verdicts[inverse]
+        return out
 
     # Пар остатков на одно поэлементное произведение: память — строки пакета, а не всех пар.
     PAIR_BATCH = 256
@@ -571,6 +825,205 @@ class _LogErrorGate:
         return held
 
 
+class _ChannelSimilarity:
+    """Компактное представление попарной cosine similarity канала без N×N dense-матрицы.
+
+    Сохраняет точную математику TF-IDF на полном ``N`` (``max_features`` по суммарной
+    частоте в полном ``N`` и ``idf`` по документной частоте в полном ``N``), но хранит
+    векторы только для уникальных непустых документов. При ``U <= _DENSE_UNIQUE_LIMIT``
+    кэширует матрицу ``(U+1)×(U+1)`` (последняя строка/столбец — нули для пустых документов);
+    при большем ``U`` считает косинусные произведения по требованию из sparse CSR.
+    """
+
+    _DENSE_UNIQUE_LIMIT = 512
+
+    def __init__(
+        self,
+        documents: list[str],
+        *,
+        max_features: int | None,
+        ngram_range: tuple[int, int],
+    ) -> None:
+        self._n = len(documents)
+        self.shape = (self._n, self._n)
+        self._doc_ids: np.ndarray | None = None
+        self._unique_count = 0
+        self._unique_sim: np.ndarray | None = None
+        self._unique_vectors: sparse.csr_matrix | None = None
+        self._nonzero: np.ndarray | None = None
+
+        unique_map: dict[str, int] = {}
+        unique_docs: list[str] = []
+        counts_list: list[int] = []
+        raw_ids = np.full(self._n, -1, dtype=np.int32)
+        non_empty = 0
+        for idx, doc in enumerate(documents):
+            if not doc.strip():
+                continue
+            non_empty += 1
+            uid = unique_map.get(doc)
+            if uid is None:
+                uid = len(unique_docs)
+                unique_map[doc] = uid
+                unique_docs.append(doc)
+                counts_list.append(1)
+            else:
+                counts_list[uid] += 1
+            raw_ids[idx] = uid
+
+        if non_empty <= 1:
+            return
+
+        vectorizer = CountVectorizer(
+            ngram_range=ngram_range,
+            token_pattern=r"(?u)\b\w\w+\b",
+            lowercase=True,
+        )
+        try:
+            x_unique = sparse.csr_matrix(vectorizer.fit_transform(unique_docs))
+        except ValueError:
+            return
+
+        counts_arr = np.asarray(counts_list, dtype=np.float64)
+        if max_features is not None and x_unique.shape[1] > max_features:
+            tf_total = np.asarray(counts_arr @ x_unique).ravel()
+            # CountVectorizer сортирует словарь по алфавиту, поэтому stable argsort
+            # воспроизводит tie-break sklearn.CountVectorizer(max_features=...).
+            keep = np.sort(np.argsort(-tf_total, kind="stable")[:max_features])
+            x_unique = x_unique[:, keep]
+
+        df = np.asarray(counts_arr @ (x_unique > 0)).ravel()
+        idf = np.log((1.0 + non_empty) / (1.0 + df)) + 1.0
+        vectors = normalize(sparse.csr_matrix(x_unique.multiply(idf)), norm="l2", copy=False)
+        nonzero = np.diff(vectors.indptr) > 0
+
+        u_count = len(unique_docs)
+        raw_ids[raw_ids < 0] = u_count
+        self._doc_ids = raw_ids
+        self._unique_count = u_count
+
+        if u_count <= self._DENSE_UNIQUE_LIMIT:
+            sim_u = np.zeros((u_count + 1, u_count + 1), dtype=np.float64)
+            core = np.asarray((vectors @ vectors.T).toarray(), dtype=np.float64)
+            np.clip(core, 0.0, 1.0, out=core)
+            diag = np.arange(u_count)
+            core[diag[nonzero], diag[nonzero]] = 1.0
+            sim_u[:u_count, :u_count] = core
+            self._unique_sim = sim_u
+        else:
+            self._unique_vectors = vectors
+            self._nonzero = nonzero
+
+    def row_after(self, i: int) -> np.ndarray:
+        """Вернуть 1D-срез ``sim[i, i + 1 : n]`` без материализации N×N матрицы."""
+        m = self._n - i - 1
+        if m <= 0 or self._doc_ids is None:
+            return np.zeros(max(m, 0), dtype=np.float64)
+        u = int(self._doc_ids[i])
+        if u == self._unique_count:
+            return np.zeros(m, dtype=np.float64)
+        if self._unique_sim is not None:
+            return np.asarray(self._unique_sim[u, self._doc_ids[i + 1 :]], dtype=np.float64)
+        return self.row_values(i, np.arange(i + 1, self._n, dtype=np.intp))
+
+    def row_values(self, i: int, js: np.ndarray) -> np.ndarray:
+        """Вернуть 1D-массив ``sim[i, js]`` (для ``js > i``)."""
+        count = len(js)
+        if count == 0 or self._doc_ids is None:
+            return np.zeros(count, dtype=np.float64)
+        u = int(self._doc_ids[i])
+        if u == self._unique_count:
+            return np.zeros(count, dtype=np.float64)
+        if self._unique_sim is not None:
+            return np.asarray(self._unique_sim[u, self._doc_ids[js]], dtype=np.float64)
+
+        assert self._unique_vectors is not None and self._nonzero is not None
+        if not self._nonzero[u]:
+            return np.zeros(count, dtype=np.float64)
+        u_js = self._doc_ids[js]
+        valid = u_js < self._unique_count
+        if not valid.any():
+            return np.zeros(count, dtype=np.float64)
+        uniq_targets, inverse = np.unique(u_js[valid], return_inverse=True)
+        dots = np.asarray(
+            (self._unique_vectors[uniq_targets] @ self._unique_vectors[u].T).toarray(),
+            dtype=np.float64,
+        ).ravel()
+        np.clip(dots, 0.0, 1.0, out=dots)
+        self_pos = np.searchsorted(uniq_targets, u)
+        if self_pos < len(uniq_targets) and int(uniq_targets[self_pos]) == u:
+            dots[self_pos] = 1.0
+        out = np.zeros(count, dtype=np.float64)
+        out[valid] = dots[inverse]
+        return out
+
+    def __getitem__(self, key: tuple[int, int]) -> float:
+        i, j = key
+        if i == j:
+            return 1.0
+        if self._doc_ids is None:
+            return 0.0
+        u, v = int(self._doc_ids[i]), int(self._doc_ids[j])
+        if u == self._unique_count or v == self._unique_count:
+            return 0.0
+        if self._unique_sim is not None:
+            return float(self._unique_sim[u, v])
+        assert self._unique_vectors is not None and self._nonzero is not None
+        if not self._nonzero[u] or not self._nonzero[v]:
+            return 0.0
+        if u == v:
+            return 1.0
+        val = float(self._unique_vectors[u].multiply(self._unique_vectors[v]).sum())
+        return min(1.0, max(0.0, val))
+
+    def stats(self) -> tuple[float, float, float]:
+        """Min/avg/max по попарным similarity без диагонали и без N×N матрицы."""
+        if self._n < 2:
+            return 1.0, 1.0, 1.0
+        total_pairs = self._n * (self._n - 1) // 2
+        if self._doc_ids is None:
+            return 0.0, 0.0, 0.0
+        s_min, s_max, s_sum = 1.0, 0.0, 0.0
+        for i in range(self._n - 1):
+            row = self.row_after(i)
+            s_min = min(s_min, float(row.min()))
+            s_max = max(s_max, float(row.max()))
+            s_sum += float(row.sum())
+        return s_min, s_sum / total_pairs, s_max
+
+    def __array__(self, dtype: object = None, copy: bool | None = None) -> np.ndarray:
+        del copy
+        if self._doc_ids is None:
+            mat = np.eye(self._n, dtype=np.float64)
+        elif self._unique_sim is not None:
+            mat = np.asarray(self._unique_sim[np.ix_(self._doc_ids, self._doc_ids)], dtype=np.float64)
+            np.fill_diagonal(mat, 1.0)
+        else:
+            mat = np.eye(self._n, dtype=np.float64)
+            for i in range(self._n - 1):
+                row = self.row_after(i)
+                mat[i, i + 1 :] = row
+                mat[i + 1 :, i] = row
+        if dtype is not None:
+            return mat.astype(dtype)  # type: ignore[call-overload,no-any-return]
+        return mat
+
+
+_SimilarityMatrix = _ChannelSimilarity | np.ndarray
+
+
+def _row_after(sim: _SimilarityMatrix, i: int) -> np.ndarray:
+    if isinstance(sim, _ChannelSimilarity):
+        return sim.row_after(i)
+    return np.asarray(sim[i, i + 1 :], dtype=np.float64)
+
+
+def _row_values(sim: _SimilarityMatrix, i: int, js: np.ndarray) -> np.ndarray:
+    if isinstance(sim, _ChannelSimilarity):
+        return sim.row_values(i, js)
+    return np.asarray(sim[i, js], dtype=np.float64)
+
+
 def _select_cluster_correlation(
     representative: FailedTestSummary,
 ) -> tuple[str, int] | None:
@@ -615,8 +1068,22 @@ class ClusteringService:
                 cluster_count=0,
             )
 
-        # 1. Собрать документы по отдельным каналам
-        message_documents: list[str] = [_build_message_document(f) for f in failures]
+        # 1. Собрать документы по отдельным каналам без дублирующих проходов.
+        # _build_message_document(..., for_similarity=True) отличается только для DNS-сбоев,
+        # когда without_resolved_hosts реально меняет строку.
+        message_documents: list[str] = []
+        message_sim_documents: list[str] = []
+        for f in failures:
+            doc = _build_message_document(f)
+            message_documents.append(doc)
+            if f.status_message:
+                masked = without_resolved_hosts(f.status_message)
+                if masked != f.status_message:
+                    sim_raw = f"{masked}\n{f.category}" if f.category else masked
+                    message_sim_documents.append(normalize_text(sim_raw))
+                    continue
+            message_sim_documents.append(doc)
+
         trace_documents: list[str] = [
             _build_trace_document(
                 f,
@@ -626,21 +1093,26 @@ class ClusteringService:
             for f in failures
         ]
 
+        # Кэш _prepare_log: _file_error_text выполняется один раз на падение
+        # (вместо трёх вызовов в _build_log_document, _log_error_blocks и _log_codes).
+        prepared_logs: list[_PreparedLog] = [_prepare_log(f) for f in failures]
         log_documents: list[str] = [
             _build_log_document(
                 f,
                 head_lines=self._config.log_compact_head_lines,
                 tail_lines=self._config.log_compact_tail_lines,
+                _prepared=prep,
             )
-            for f in failures
+            for f, prep in zip(failures, prepared_logs)
         ]
         log_errors = [
             _log_error_blocks(
                 f,
                 head_lines=self._config.log_compact_head_lines,
                 tail_lines=self._config.log_compact_tail_lines,
+                _prepared=prep,
             )
-            for f in failures
+            for f, prep in zip(failures, prepared_logs)
         ]
         step_documents: list[str] = [_build_step_document(f) for f in failures]
         assertion_actuals: list[str | None] = [
@@ -670,8 +1142,7 @@ class ClusteringService:
         elif len(has_text_indices) == 1:
             cluster_groups[0] = [has_text_indices[0]]
         else:
-            message_docs = [_build_message_document(failures[i], for_similarity=True)
-                            for i in has_text_indices]
+            message_docs = [message_sim_documents[i] for i in has_text_indices]
             trace_docs = [trace_documents[i] for i in has_text_indices]
             log_docs = [log_documents[i] for i in has_text_indices]
             step_docs = [step_documents[i] for i in has_text_indices]
@@ -699,6 +1170,7 @@ class ClusteringService:
             "override_test_pairs": test_ids(self._last_gates.override_test_pairs),
         })
         documents = (message_documents, step_documents, log_documents)
+        filtered_logs = [prep.filtered for prep in prepared_logs]
 
         # 4. Конвертация в выходные модели
         result_clusters: list[FailureCluster] = []
@@ -706,14 +1178,31 @@ class ClusteringService:
 
         for label, group_indices in cluster_groups.items():
             cluster = self._build_cluster(group_indices, failures)
-            cluster.examples = select_examples(group_indices, failures, distance, documents)
+            cluster.examples = select_examples(
+                group_indices, failures, distance, documents, _filtered_logs=filtered_logs,
+            )
             result_clusters.append(cluster)
             label_ids[label] = cluster.cluster_id
 
-        # Singleton-кластеры — тесты без текста
+        # Тесты без message/trace/log: одинаковый непустой step_path — один кластер,
+        # совсем без шага — singleton.
+        step_only_groups: dict[str, list[int]] = {}
         for idx in empty_indices:
-            cluster = self._build_cluster([idx], failures)
-            cluster.examples = select_examples([idx], failures, distance, documents)
+            step_doc = step_documents[idx].strip()
+            if step_doc:
+                step_only_groups.setdefault(step_doc, []).append(idx)
+            else:
+                cluster = self._build_cluster([idx], failures)
+                cluster.examples = select_examples(
+                    [idx], failures, distance, documents, _filtered_logs=filtered_logs,
+                )
+                result_clusters.append(cluster)
+
+        for group_indices in step_only_groups.values():
+            cluster = self._build_cluster(group_indices, failures)
+            cluster.examples = select_examples(
+                group_indices, failures, distance, documents, _filtered_logs=filtered_logs,
+            )
             result_clusters.append(cluster)
 
         # Сортировка: самые крупные кластеры первыми, при равенстве — по ID
@@ -762,10 +1251,10 @@ class ClusteringService:
         Возвращает список меток кластеров (одна метка на документ).
         """
         n = len(message_documents)
-        message_sim = self._pairwise_similarity(message_documents)
-        trace_sim = self._pairwise_similarity(trace_documents)
+        message_sim: _SimilarityMatrix = self._pairwise_similarity(message_documents)
+        trace_sim: _SimilarityMatrix = self._pairwise_similarity(trace_documents)
 
-        log_sim: np.ndarray | None = None
+        log_sim: _SimilarityMatrix | None = None
         if log_documents and self._config.log_similarity_weight > 0:
             log_sim = self._pairwise_similarity(log_documents)
         log_gate: _LogErrorGate | None = None
@@ -773,7 +1262,7 @@ class ClusteringService:
                 and self._config.log_split_threshold > 0):
             log_gate = _LogErrorGate(log_errors, self._config.log_split_threshold,
                                      self._config.tfidf_ngram_range)
-        step_sim: np.ndarray | None = None
+        step_sim: _SimilarityMatrix | None = None
         if step_documents:
             step_sim = self._pairwise_similarity(step_documents)
 
@@ -797,18 +1286,54 @@ class ClusteringService:
         reasons = np.zeros(len(condensed), dtype=np.int8)
         collect_stats = logger.isEnabledFor(logging.DEBUG)
         final_min, final_max, final_sum = 1.0, 0.0, 0.0
-        has_message = [bool(doc.strip()) for doc in message_documents]
-        has_trace = [bool(doc.strip()) for doc in trace_documents]
-        has_log = (
+        has_message = np.asarray([bool(doc.strip()) for doc in message_documents], dtype=bool)
+        has_trace = np.asarray([bool(doc.strip()) for doc in trace_documents], dtype=bool)
+        has_log = np.asarray(
             [bool(doc.strip()) for doc in log_documents]
             if log_documents and log_weight > 0
-            else [False] * n
+            else [False] * n,
+            dtype=bool,
         )
-        has_step = (
+        has_step = np.asarray(
             [bool(doc.strip()) for doc in step_documents]
             if step_documents
-            else [False] * n
+            else [False] * n,
+            dtype=bool,
         )
+
+        # Индексация assertion actuals и MessageResources для векторной проверки по строкам.
+        actual_ids: np.ndarray | None = None
+        if assertion_actuals is not None and any(a is not None for a in assertion_actuals):
+            actual_map: dict[str, int] = {}
+            actual_ids = np.full(n, -1, dtype=np.int32)
+            for pos, val in enumerate(assertion_actuals):
+                if val is not None:
+                    actual_ids[pos] = actual_map.setdefault(val, len(actual_map))
+
+        res_ids: np.ndarray | None = None
+        res_differ_table: np.ndarray | None = None
+        if resources is not None and any(r.hosts or r.locators for r in resources):
+            res_map: dict[MessageResources, int] = {}
+            unique_res: list[MessageResources] = []
+            res_ids = np.full(n, -1, dtype=np.int32)
+            for pos, res in enumerate(resources):
+                if res.hosts or res.locators:
+                    rid = res_map.get(res)
+                    if rid is None:
+                        rid = len(unique_res)
+                        res_map[res] = rid
+                        unique_res.append(res)
+                    res_ids[pos] = rid
+            r_count = len(unique_res)
+            if r_count <= _ChannelSimilarity._DENSE_UNIQUE_LIMIT:
+                table = np.zeros((r_count + 1, r_count + 1), dtype=bool)
+                for a_idx in range(r_count):
+                    for b_idx in range(a_idx + 1, r_count):
+                        if unique_res[a_idx].differ(unique_res[b_idx]):
+                            table[a_idx, b_idx] = True
+                            table[b_idx, a_idx] = True
+                res_ids[res_ids < 0] = r_count
+                res_differ_table = table
 
         # Счётчики gates (ClusteringGateStats): пару засчитывает первый gate, который её решил.
         assertion_split = step_split = log_pairs = log_split = 0
@@ -818,150 +1343,211 @@ class ClusteringService:
         overrides: list[tuple[int, int]] = []
         log_not_applicable, log_split_verdict = _LogErrorGate.NOT_APPLICABLE, _LogErrorGate.SPLIT
         log_held_by_key, log_shared = _LogErrorGate.HELD_BY_KEY, _LogErrorGate.SHARED
+        sim_threshold = self._config.similarity_threshold
+        strict_step_threshold = self._config.step_path_strict_threshold
+        step_penalty_base = self._config.step_path_mismatch_penalty
+        step_log_reduction = self._config.step_path_log_reduction
+        trace_log_tw = (
+            trace_weight / (trace_weight + log_weight)
+            if (trace_weight + log_weight) > 0
+            else 1.0
+        )
+        trace_log_lw = 1.0 - trace_log_tw
 
-        idx = -1
-        for i in range(n):
-            for j in range(i + 1, n):
-                # scipy's condensed order: (0,1), (0,2), ..., (1,2), ...
-                idx += 1
-                # Gate по actual-значению assertion: разные actual → разные корневые причины.
-                if (
-                    assertion_actuals is not None
-                    and assertion_actuals[i] is not None
-                    and assertion_actuals[j] is not None
-                    and assertion_actuals[i] != assertion_actuals[j]
-                ):
-                    assertion_split += 1
-                    reasons[idx] = _REASON_ASSERTION
-                    if collect_stats:
-                        final_min = 0.0
-                    continue
+        offset = 0
+        for i in range(n - 1):
+            m = n - i - 1
+            sl = slice(i + 1, n)
+            row_condensed = condensed[offset : offset + m]
+            row_reasons = reasons[offset : offset + m]
+            offset += m
 
-                # Hard gate по step path: если у обоих failures есть непустой
-                # нормализованный step path и их TF-IDF similarity ниже strict
-                # threshold — пара принудительно не сливается. Применяется ДО
-                # message/log логики, поэтому log override его не обходит.
-                # Если у одного из failures step path отсутствует, gate не
-                # применяется (не плодим мусорные «unknown step» кластера —
-                # тогда работает только мягкий штраф ниже). Если разделение
-                # оказалось ошибочным, лишнее дробление закроет шаг `relate`
-                # скилла (после разбора модель объединяет проблемы с одной причиной).
-                if (
-                    step_sim is not None
-                    and has_step[i]
-                    and has_step[j]
-                    and float(step_sim[i, j]) < self._config.step_path_strict_threshold
-                ):
-                    step_split += 1
-                    reasons[idx] = _REASON_STEP
-                    if collect_stats:
-                        final_min = 0.0
-                    continue
+            active = np.ones(m, dtype=bool)
+            any_gate_split = False
 
-                # Gate по логу: общей ошибки в логах нет и они почти не похожи — разные
-                # ошибки сервиса за одинаковым симптомом (пул БД и NPE за одним 500). Явный отказ от лога (ALLURE_LOGS_CLUSTERING_WEIGHT=0)
-                # выключает и его.
-                if log_gate is not None:
-                    verdict = log_gate.verdict(i, j)
-                    if verdict != log_not_applicable:
-                        log_pairs += 1
-                    if verdict == log_split_verdict:
-                        log_split += 1
-                        reasons[idx] = _REASON_LOG
-                        if collect_stats:
-                            final_min = 0.0
-                        continue
-                    if verdict == log_held_by_key:
-                        held_by_key.append((i, j))
-                    elif verdict == log_shared:
-                        shared.append((i, j))
+            # 1. Gate по actual-значению assertion: разные actual → разные корневые причины.
+            if actual_ids is not None and actual_ids[i] >= 0:
+                tail_actuals = actual_ids[sl]
+                a_split = (tail_actuals >= 0) & (tail_actuals != actual_ids[i])
+                if a_split.any():
+                    assertion_split += int(a_split.sum())
+                    row_reasons[a_split] = _REASON_ASSERTION
+                    active &= ~a_split
+                    any_gate_split = True
 
-                if has_message[i] and has_message[j]:
-                    # Override по log: если лог-кластеризация включена (weight > 0),
-                    # оба теста имеют лог и лог-similarity выше порога —
-                    # обойти gate по message. Одинаковый application log при
-                    # разных assertion → скорее всего одна проблема.
-                    # Если log_weight == 0 (ALLURE_LOGS_CLUSTERING_WEIGHT=0),
-                    # override не срабатывает — явный opt-out уважается.
-                    log_overrides_gate = (
-                        log_weight > 0
-                        and log_sim is not None
-                        and has_log[i]
-                        and has_log[j]
-                        and log_sim[i, j] >= self._config.similarity_threshold
+            # 2. Hard gate по step path: применяется ДО message/log (log override его не обходит).
+            step_row: np.ndarray | None = None
+            if step_sim is not None and has_step[i] and active.any():
+                step_row = _row_after(step_sim, i)
+                s_split = active & has_step[sl] & (step_row < strict_step_threshold)
+                if s_split.any():
+                    step_split += int(s_split.sum())
+                    row_reasons[s_split] = _REASON_STEP
+                    active &= ~s_split
+                    any_gate_split = True
+
+            # 3. Gate по логу: оцениваем только для пар, прошедших assertion и step gates.
+            if log_gate is not None and log_gate.has_blocks[i] and active.any():
+                log_offsets = np.flatnonzero(active & log_gate.has_blocks[sl])
+                if len(log_offsets) > 0:
+                    log_js = log_offsets + (i + 1)
+                    verdicts = log_gate.row_verdicts(i, log_js)
+                    applicable = verdicts != log_not_applicable
+                    if applicable.any():
+                        log_pairs += int(applicable.sum())
+                    l_split_mask = verdicts == log_split_verdict
+                    if l_split_mask.any():
+                        split_offsets = log_offsets[l_split_mask]
+                        log_split += len(split_offsets)
+                        row_reasons[split_offsets] = _REASON_LOG
+                        active[split_offsets] = False
+                        any_gate_split = True
+                    hbk_mask = verdicts == log_held_by_key
+                    if hbk_mask.any():
+                        held_by_key.extend((i, int(j)) for j in log_js[hbk_mask])
+                    sh_mask = verdicts == log_shared
+                    if sh_mask.any():
+                        shared.extend((i, int(j)) for j in log_js[sh_mask])
+
+            if any_gate_split and collect_stats:
+                final_min = 0.0
+
+            act = np.flatnonzero(active)
+            if len(act) == 0:
+                continue
+
+            js = act + (i + 1)
+            both_msg = has_message[js] if has_message[i] else np.zeros(len(act), dtype=bool)
+            both_trace = has_trace[js] if has_trace[i] else np.zeros(len(act), dtype=bool)
+            both_log = (
+                has_log[js]
+                if (log_sim is not None and has_log[i])
+                else np.zeros(len(act), dtype=bool)
+            )
+            pair_sim = np.empty(len(act), dtype=np.float64)
+
+            has_any_msg_pair = bool(both_msg.any())
+            has_any_fallback = not bool(both_msg.all())
+
+            msg_vals = _row_values(message_sim, i, js) if has_any_msg_pair else None
+            need_trace = has_any_fallback or bool((both_msg & both_trace).any())
+            trace_vals = _row_values(trace_sim, i, js) if need_trace else None
+            log_vals = (
+                _row_values(log_sim, i, js)
+                if (log_sim is not None and both_log.any())
+                else None
+            )
+
+            if has_any_msg_pair:
+                assert msg_vals is not None
+                if res_differ_table is not None and res_ids is not None:
+                    res_diff = res_differ_table[res_ids[i], res_ids[js]]
+                elif resources is not None and (resources[i].hosts or resources[i].locators):
+                    res_i = resources[i]
+                    res_diff = np.asarray(
+                        [res_i.differ(resources[int(j)]) for j in js], dtype=bool,
                     )
-                    # Gate по ресурсам: разные хосты или локаторы — сообщения о разном,
-                    # сколько бы ни совпадало остальное слово в слово.
-                    resources_differ = (
-                        resources is not None and resources[i].differ(resources[j])
-                    )
-                    messages_differ = (
-                        message_sim[i, j] < self._config.similarity_threshold
-                        or resources_differ
-                    )
-                    if messages_differ and not log_overrides_gate:
-                        # Gate по message: если сообщения различаются ниже порога
-                        # и лог не override'ит — пара не может быть склеена.
-                        if message_sim[i, j] < self._config.similarity_threshold:
-                            message_split += 1
-                            reasons[idx] = _REASON_MESSAGE
-                        else:
-                            resource_split += 1
-                            reasons[idx] = _REASON_RESOURCE
-                        pair_sim = 0.0 if resources_differ else message_sim[i, j]
-                    elif log_overrides_gate and messages_differ:
-                        # Override по log: message различаются, но лог одинаковый.
-                        # Лог становится доминирующим каналом (0.6 log + 0.2 msg + 0.2 trace).
-                        assert log_sim is not None
-                        overrides.append((i, j))
-                        override_resources += resources_differ
-                        log_pair_sim = float(log_sim[i, j])
-                        pair_sim = 0.6 * log_pair_sim + 0.2 * message_sim[i, j]
-                        if has_trace[i] and has_trace[j]:
-                            pair_sim += 0.2 * trace_sim[i, j]
-                        else:
-                            pair_sim += 0.2 * message_sim[i, j]
-                    elif not (has_trace[i] and has_trace[j]) and not (has_log[i] and has_log[j]):
-                        # Нет дополнительных каналов — только message.
-                        pair_sim = message_sim[i, j]
-                    else:
-                        pair_sim = message_weight * message_sim[i, j]
-                        if has_trace[i] and has_trace[j]:
-                            pair_sim += trace_weight * trace_sim[i, j]
-                        else:
-                            # Перераспределить вес trace на message
-                            pair_sim += trace_weight * message_sim[i, j]
-                        if log_sim is not None and has_log[i] and has_log[j]:
-                            pair_sim += log_weight * log_sim[i, j]
-                        else:
-                            # Перераспределить вес log на message
-                            pair_sim += log_weight * message_sim[i, j]
                 else:
-                    # Нет message — fallback на trace (+ log если есть и weight > 0)
-                    pair_sim = trace_sim[i, j]
-                    if log_weight > 0 and log_sim is not None and has_log[i] and has_log[j]:
-                        # Смешать trace и log когда нет message
-                        if has_trace[i] and has_trace[j]:
-                            tw = trace_weight / (trace_weight + log_weight) if (trace_weight + log_weight) > 0 else 1.0
-                            lw = 1.0 - tw
-                            pair_sim = tw * trace_sim[i, j] + lw * log_sim[i, j]
-                        else:
-                            pair_sim = log_sim[i, j]
+                    res_diff = np.zeros(len(act), dtype=bool)
 
-                if step_sim is not None and has_step[i] and has_step[j]:
-                    step_penalty = self._config.step_path_mismatch_penalty
-                    if log_weight > 0 and has_log[i] and has_log[j]:
-                        step_penalty *= self._config.step_path_log_reduction
-                    pair_sim = max(
-                        0.0,
-                        pair_sim - step_penalty * (1.0 - float(step_sim[i, j])),
+                log_overrides = (
+                    both_msg & both_log & (log_vals >= sim_threshold)
+                    if (log_weight > 0 and log_vals is not None)
+                    else np.zeros(len(act), dtype=bool)
+                )
+                msg_below = msg_vals < sim_threshold
+                msg_differ = msg_below | res_diff
+
+                # Ветка 1: сообщения разные и лог не override'ит → message / resource gate.
+                split_gate = both_msg & msg_differ & ~log_overrides
+                if split_gate.any():
+                    m_split = split_gate & msg_below
+                    r_split = split_gate & ~msg_below
+                    if m_split.any():
+                        message_split += int(m_split.sum())
+                        row_reasons[act[m_split]] = _REASON_MESSAGE
+                    if r_split.any():
+                        resource_split += int(r_split.sum())
+                        row_reasons[act[r_split]] = _REASON_RESOURCE
+                    pair_sim[split_gate] = np.where(
+                        res_diff[split_gate], 0.0, msg_vals[split_gate],
                     )
 
-                condensed[idx] = 1.0 - pair_sim
-                if collect_stats:
-                    final_min = min(final_min, float(pair_sim))
-                    final_max = max(final_max, float(pair_sim))
-                    final_sum += float(pair_sim)
+                # Ветка 2: log override (0.6 log + 0.2 msg + 0.2 trace/msg).
+                ovr_mask = both_msg & msg_differ & log_overrides
+                if ovr_mask.any():
+                    assert log_vals is not None
+                    overrides.extend((i, int(j)) for j in js[ovr_mask])
+                    override_resources += int(res_diff[ovr_mask].sum())
+                    ovr_trace = (
+                        np.where(both_trace[ovr_mask], trace_vals[ovr_mask], msg_vals[ovr_mask])
+                        if trace_vals is not None
+                        else msg_vals[ovr_mask]
+                    )
+                    pair_sim[ovr_mask] = (
+                        0.6 * log_vals[ovr_mask]
+                        + 0.2 * msg_vals[ovr_mask]
+                        + 0.2 * ovr_trace
+                    )
+
+                # Ветка 3: сообщения похожи (взвешенная комбинация каналов).
+                same_msg = both_msg & ~msg_differ
+                if same_msg.any():
+                    msg_only = same_msg & ~both_trace & ~both_log
+                    if msg_only.any():
+                        pair_sim[msg_only] = msg_vals[msg_only]
+                    weighted = same_msg & ~msg_only
+                    if weighted.any():
+                        w_msg = msg_vals[weighted]
+                        w_sim = message_weight * w_msg
+                        if trace_vals is not None:
+                            w_sim = w_sim + trace_weight * np.where(
+                                both_trace[weighted], trace_vals[weighted], w_msg,
+                            )
+                        else:
+                            w_sim = w_sim + trace_weight * w_msg
+                        if log_vals is not None:
+                            w_sim = w_sim + log_weight * np.where(
+                                both_log[weighted], log_vals[weighted], w_msg,
+                            )
+                        else:
+                            w_sim = w_sim + log_weight * w_msg
+                        pair_sim[weighted] = w_sim
+
+            if has_any_fallback:
+                assert trace_vals is not None
+                fb = ~both_msg
+                fb_sim = trace_vals[fb].copy()
+                if log_weight > 0 and log_vals is not None:
+                    fb_log = both_log[fb]
+                    if fb_log.any():
+                        fb_trace = both_trace[fb]
+                        blended = np.where(
+                            fb_trace,
+                            trace_log_tw * trace_vals[fb] + trace_log_lw * log_vals[fb],
+                            log_vals[fb],
+                        )
+                        fb_sim = np.where(fb_log, blended, fb_sim)
+                pair_sim[fb] = fb_sim
+
+            # Мягкий штраф за несовпадение step path (для пар, прошедших strict threshold).
+            if step_row is not None:
+                step_mask = has_step[js]
+                if step_mask.any():
+                    pen = np.where(
+                        (log_weight > 0) & both_log[step_mask],
+                        step_penalty_base * step_log_reduction,
+                        step_penalty_base,
+                    )
+                    pair_sim[step_mask] = np.maximum(
+                        0.0, pair_sim[step_mask] - pen * (1.0 - step_row[act[step_mask]]),
+                    )
+
+            row_condensed[act] = 1.0 - pair_sim
+            if collect_stats:
+                final_min = min(final_min, float(pair_sim.min()))
+                final_max = max(final_max, float(pair_sim.max()))
+                final_sum += float(pair_sim.sum())
 
         if collect_stats:
             final_stats = (final_min, final_sum / len(condensed), final_max)
@@ -1005,8 +1591,8 @@ class ClusteringService:
 
     def _near_pairs(
         self,
-        message_sim: np.ndarray,
-        has_message: list[bool],
+        message_sim: _SimilarityMatrix,
+        has_message: np.ndarray,
         labels: np.ndarray,
         condensed: np.ndarray,
         reasons: np.ndarray,
@@ -1018,63 +1604,58 @@ class ClusteringService:
         расстоянием выше порога (complete linkage: хватило бы одной такой пары).
         """
         n = len(labels)
-        with_message = np.asarray(has_message, dtype=bool)
-        close = (np.triu(message_sim >= self._config.similarity_threshold, k=1)
-                 & with_message[:, None] & with_message[None, :])
-        rows, cols = np.nonzero(close)
-        across = labels[rows] != labels[cols]
-        counts = Counter(
-            (int(min(a, b)), int(max(a, b)))
-            for a, b in zip(labels[rows[across]], labels[cols[across]])
-        )
+        threshold = self._config.similarity_threshold
+        counts: Counter[tuple[int, int]] = Counter()
+        for i in range(n - 1):
+            if not has_message[i]:
+                continue
+            la = int(labels[i])
+            tail_labels = labels[i + 1 :]
+            cand = has_message[i + 1 :] & (tail_labels != la)
+            if not cand.any():
+                continue
+            offsets = np.flatnonzero(cand)
+            sims = _row_values(message_sim, i, offsets + (i + 1))
+            close_labels = tail_labels[offsets[sims >= threshold]]
+            if len(close_labels) == 0:
+                continue
+            uniq_b, uniq_cnt = np.unique(close_labels, return_counts=True)
+            for lb_raw, cnt in zip(uniq_b, uniq_cnt):
+                lb = int(lb_raw)
+                pair = (la, lb) if la < lb else (lb, la)
+                counts[pair] += int(cnt)
+
+        if not counts:
+            return []
         members = {int(label): np.flatnonzero(labels == label) for label in np.unique(labels)}
         limit = self._config.distance_threshold
         result = []
         for (la, lb), pairs in sorted(counts.items()):
             a, b = np.meshgrid(members[la], members[lb], indexing="ij")
-            i, j = np.minimum(a, b).ravel(), np.maximum(a, b).ravel()
-            index = n * i - i * (i + 1) // 2 + (j - i - 1)
+            lo, hi = np.minimum(a, b).ravel(), np.maximum(a, b).ravel()
+            index = n * lo - lo * (lo + 1) // 2 + (hi - lo - 1)
             decided = Counter(int(code) for code in reasons[index][condensed[index] > limit])
             reason = min(decided, key=lambda code: (-decided[code], code)) if decided else 0
             result.append((la, lb, NEAR_REASONS[reason], pairs))
         return result
 
-    def _pairwise_similarity(self, documents: list[str]) -> np.ndarray:
-        """Матрица cosine similarity по списку документов.
+    def _pairwise_similarity(self, documents: list[str]) -> _SimilarityMatrix:
+        """Компактная cosine similarity по списку документов (с точным IDF по полному N).
 
         Пустые документы не участвуют в векторизации и имеют similarity=0
         с любыми другими документами (кроме диагонали=1).
         """
-        n = len(documents)
-        non_empty_indices = [i for i, doc in enumerate(documents) if doc.strip()]
-
-        if len(non_empty_indices) <= 1:
-            return np.eye(n, dtype=np.float64)
-
-        vectorizer = TfidfVectorizer(
+        return _ChannelSimilarity(
+            documents,
             max_features=self._config.tfidf_max_features,
             ngram_range=self._config.tfidf_ngram_range,
-            token_pattern=r"(?u)\b\w\w+\b",
-            lowercase=True,
         )
-        subset_docs = [documents[i] for i in non_empty_indices]
-        try:
-            tfidf_matrix = vectorizer.fit_transform(subset_docs)
-        except ValueError:
-            return np.eye(n, dtype=np.float64)
-
-        subset_sim: np.ndarray = cosine_similarity(tfidf_matrix)
-        np.clip(subset_sim, 0.0, 1.0, out=subset_sim)
-        np.fill_diagonal(subset_sim, 1.0)
-        if len(non_empty_indices) == n:
-            return subset_sim
-        sim_matrix = np.eye(n, dtype=np.float64)
-        sim_matrix[np.ix_(non_empty_indices, non_empty_indices)] = subset_sim
-        return sim_matrix
 
     @staticmethod
-    def _similarity_stats(matrix: np.ndarray) -> tuple[float, float, float]:
+    def _similarity_stats(matrix: _SimilarityMatrix) -> tuple[float, float, float]:
         """Вернуть min/avg/max по попарным similarity без диагонали."""
+        if isinstance(matrix, _ChannelSimilarity):
+            return matrix.stats()
         if matrix.shape[0] < 2:
             return 1.0, 1.0, 1.0
 
@@ -1086,8 +1667,8 @@ class ClusteringService:
 
     def _log_similarity_stats(
         self,
-        message_sim: np.ndarray,
-        trace_sim: np.ndarray,
+        message_sim: _SimilarityMatrix,
+        trace_sim: _SimilarityMatrix,
         final_stats: tuple[float, float, float],
     ) -> None:
         """DEBUG-лог статистики similarity матриц для диагностики кластеризации."""
@@ -1246,6 +1827,34 @@ class _Distances:
         i, j = sorted((self._position[a], self._position[b]))
         return float(self._condensed[self._n * i - i * (i + 1) // 2 + (j - i - 1)])
 
+    def row_sums(self, candidates: list[int], members: list[int]) -> dict[int, float]:
+        """Векторная сумма расстояний от каждого ``candidate`` до всех ``members``."""
+        if self._condensed is None:
+            return {c: float(sum(1 for m in members if m != c)) for c in candidates}
+        member_pos = np.asarray(
+            [self._position.get(m, -1) for m in members], dtype=np.intp,
+        )
+        valid_members = member_pos >= 0
+        valid_pos = member_pos[valid_members]
+        invalid_count = int((~valid_members).sum())
+        n = self._n
+        condensed = self._condensed
+        sums: dict[int, float] = {}
+        for c in candidates:
+            pos = self._position.get(c, -1)
+            if pos < 0:
+                sums[c] = float(sum(1 for m in members if m != c))
+                continue
+            other = valid_pos[valid_pos != pos]
+            if len(other) == 0:
+                sums[c] = float(invalid_count)
+                continue
+            lo = np.minimum(pos, other)
+            hi = np.maximum(pos, other)
+            flat = n * lo - lo * (lo + 1) // 2 + (hi - lo - 1)
+            sums[c] = float(condensed[flat].sum()) + float(invalid_count)
+        return sums
+
 
 _DIGITS_RE = re.compile(r"\d+")
 # HTTP-статус в логе: «HTTP 401», «HTTP/1.1 403», «HTTP статус: 401» (так пишет сам
@@ -1260,12 +1869,16 @@ _HTTP_STATUS_RE = re.compile(
 )
 
 
-def _log_codes(failure: FailedTestSummary) -> tuple[str, ...]:
+def _log_codes(
+    failure: FailedTestSummary,
+    *,
+    _filtered: str | None = None,
+) -> tuple[str, ...]:
     """Коды ошибок из исходного лога: нормализованный уже заменил длинные числа на <NUM>."""
-    raw = strip_source_marks(failure.log_snippet or "")
-    if failure.log_selection_truncated:
-        raw = strip_log_selection_metadata(raw)
-    raw = _filter_file_error_sections(_strip_correlation_only_http_sections(raw))
+    if _filtered is not None:
+        raw = _filtered
+    else:
+        raw = _prepare_log(failure).filtered
     http = {"http=" + (a or b) for a, b in _HTTP_STATUS_RE.findall(raw)}
     return tuple(sorted(set(numeric_codes(raw)) | set(error_field_codes(raw)) | http))
 
@@ -1301,14 +1914,20 @@ def select_examples(
     failures: list[FailedTestSummary],
     distance: Callable[[int, int], float],
     documents: tuple[list[str], list[str], list[str]],
+    *,
+    _filtered_logs: list[str] | None = None,
 ) -> list[ClusterExample]:
     """До трёх примеров кластера, детерминированно; ничья — меньший id теста.
 
-    * ``typical`` — медоид: минимальная сумма расстояний до остальных участников;
+    * ``typical`` — медоид (минимальная сумма расстояний до участников); если в кластере
+      есть участники с непустым логом, медоид выбирается среди них, чтобы тест без лога
+      не захватывал слот и не прятал отличие в логах;
     * ``different`` — самый далёкий от типичного среди тех, чьё сообщение, шаг или лог
-      отличаются после нормализации (логи — когда есть у обоих: нет лога — не отличие);
-    * ``informative`` — больше всего событий-ошибок в логе среди остальных, если его
-      лог отличается от логов уже выбранных.
+      отличаются от всех уже выбранных после нормализации (логи — когда есть у обоих:
+      нет лога — не отличие);
+    * ``informative`` — среди остальных с событиями-ошибками и логом, отличным от всех
+      уже выбранных, самый далёкий от выбранных примеров с логом (тайбрейк — больше
+      событий-ошибок, затем меньший id).
 
     Кластер из одного теста или без различий — один пример.
     """
@@ -1321,37 +1940,67 @@ def select_examples(
         return [ClusterExample(role="typical", test_result_id=test_id(indices[0]))]
 
     messages, steps, raw_logs = documents
+    has_log = {index: bool(raw_logs[index].strip()) for index in indices}
     # Номера строк, потоков, коротких id в логе (exec-1 / exec-7, Worker.java:40 / :41) — не
     # другая проблема: логи сравниваются без цифр, но с кодами ошибок (error_code=10001,
     # ORA-01017, HTTP 401) из исходного лога — разные коды остаются разными ошибками.
     logs = {
-        index: (_DIGITS_RE.sub("#", raw_logs[index]), _log_codes(failures[index]))
+        index: (
+            _DIGITS_RE.sub("#", raw_logs[index]),
+            _log_codes(failures[index], _filtered=_filtered_logs[index])
+            if _filtered_logs is not None
+            else _log_codes(failures[index]),
+        )
         for index in indices
     }
-    typical = min(indices, key=lambda i: (sum(distance(i, j) for j in indices), test_id(i)))
+    with_logs = [i for i in indices if has_log[i]]
+    typical_candidates = with_logs if with_logs else indices
+    if isinstance(distance, _Distances):
+        dist_sums = distance.row_sums(typical_candidates, indices)
+        typical = min(typical_candidates, key=lambda i: (round(dist_sums[i], 12), test_id(i)))
+    else:
+        typical = min(
+            typical_candidates,
+            key=lambda i: (round(sum(distance(i, j) for j in indices), 12), test_id(i)),
+        )
     chosen = [typical]
     examples = [ClusterExample(role="typical", test_result_id=test_id(typical))]
 
     def differs(a: int, b: int) -> bool:
         # Нет лога у одного из тестов — это не другая проблема: логи сравниваются, только
         # когда есть у обоих.
-        both_logs = bool(raw_logs[a].strip()) and bool(raw_logs[b].strip())
+        both_logs = has_log[a] and has_log[b]
         return (messages[a] != messages[b] or steps[a] != steps[b]
                 or (both_logs and logs[a] != logs[b]))
 
     # Самый далёкий среди отличающихся: по расстоянию отличие бывает не видно (сбой DNS
     # сравнивается без хостов), а другой хост — всё равно другой пример.
-    rest = [i for i in indices if i != typical and differs(i, typical)]
+    rest = [i for i in indices if i not in chosen and all(differs(i, j) for j in chosen)]
     if rest:
         farthest = min(rest, key=lambda i: (-distance(typical, i), test_id(i)))
         chosen.append(farthest)
         examples.append(ClusterExample(role="different", test_result_id=test_id(farthest)))
     # Повторы уже выбранных логов исключаются до выбора: иначе дубликат с наибольшим числом
     # ошибок закрывал бы следующий, действительно другой лог.
-    others = [i for i in indices if i not in chosen and _error_events(failures[i]) > 0
-              and all(logs[i] != logs[j] for j in chosen)]
+    err_counts: dict[int, int] = {}
+    others: list[int] = []
+    for i in indices:
+        if i in chosen or not all(logs[i] != logs[j] for j in chosen):
+            continue
+        count = _error_events(failures[i])
+        if count > 0:
+            err_counts[i] = count
+            others.append(i)
     if others:
-        richest = min(others, key=lambda i: (-_error_events(failures[i]), test_id(i)))
+        chosen_with_logs = [j for j in chosen if has_log[j]] or chosen
+        richest = min(
+            others,
+            key=lambda i: (
+                -round(min(distance(i, j) for j in chosen_with_logs), 9),
+                -err_counts[i],
+                test_id(i),
+            ),
+        )
         examples.append(ClusterExample(role="informative", test_result_id=test_id(richest)))
     return examples
 

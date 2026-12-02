@@ -493,6 +493,61 @@ class TestExtractAssertionActual:
     def test_actual_after_log_prefix_does_not_match(self) -> None:
         assert _extract_assertion_actual("foo\n[INFO] Actual: 42 received") is None
 
+    def test_karate_status_code_was(self) -> None:
+        msg = "status code was: 503, expected: 200, response time in milliseconds: 30012"
+        assert _extract_assertion_actual(msg) == "503"
+
+    def test_vitest_expected_to_be_and_equal(self) -> None:
+        assert _extract_assertion_actual(
+            "AssertionError: expected 'DECLINED' to be 'APPROVED' // Object.is equality"
+        ) == "DECLINED"
+        assert _extract_assertion_actual('expected "500" to equal "200"') == "500"
+        assert _extract_assertion_actual("expected 500 to be 201") == "500"
+
+    def test_vitest_does_not_match_plain_english(self) -> None:
+        assert _extract_assertion_actual("expected status to be 200") is None
+
+    def test_jest_expected_received(self) -> None:
+        msg = "expect(received).toBe(expected) // Object.is equality\n\nExpected: 200\nReceived: 503"
+        assert _extract_assertion_actual(msg) == "503"
+
+    def test_inline_mstest_nunit_expected_actual(self) -> None:
+        msg = "Assert.AreEqual failed. Expected:<201>. Actual:<500>. POST /api/payment-orders"
+        assert _extract_assertion_actual(msg) == "500"
+
+    def test_rust_and_elixir_left_right(self) -> None:
+        rust_new = (
+            "thread 'sync' panicked:\n"
+            "assertion `left == right` failed: status\n"
+            '  left: "Rejected"\n'
+            ' right: "Imported"'
+        )
+        assert _extract_assertion_actual(rust_new) == '"Rejected"'
+        rust_old = "assertion failed: `(left == right)`\n  left: `503`,\n right: `200`"
+        assert _extract_assertion_actual(rust_old) == "503"
+        elixir = "Assertion with == failed\ncode:  assert conn.status == 200\nleft:  500\nright: 200"
+        assert _extract_assertion_actual(elixir) == "500"
+
+    def test_rust_left_without_right_does_not_match(self) -> None:
+        assert _extract_assertion_actual("2 retries left: retrying\nnext line") is None
+
+
+def test_karate_different_status_codes_are_not_merged() -> None:
+    failures = [
+        _failure(
+            64,
+            status_message="status code was: 503, expected: 200, url: https://api.local/settle",
+        ),
+        _failure(
+            65,
+            status_message="status code was: 401, expected: 200, url: https://api.local/settle",
+        ),
+    ]
+    report = ClusteringService(ClusteringConfig(similarity_threshold=0.60)).cluster_failures(
+        launch_id=1, failures=failures,
+    )
+    assert report.cluster_count == 2
+
 
 # ---------------------------------------------------------------------------
 # Unit-тесты _strip_correlation_only_http_sections
@@ -1274,10 +1329,23 @@ def test_log_gate_is_off_with_zero_threshold_or_zero_log_weight(
     ('element ("[data-qa=\"plan-card\"]") still not displayed after 10000ms', set(),
      {'[data-qa="plan-card"]'}),
     ("element ('#roaming-toggle') still not existing after 5000ms", set(), {"#roaming-toggle"}),
-    # Не ресурсы: имена классов и файлов, тестовые данные в кавычках.
+    ("The specified selector does not match any element in the DOM tree.\n\n"
+     " > | Selector('[data-testid=\"statement-row\"]')", set(), {'[data-testid="statement-row"]'}),
+    (" > | Selector('.upload-status--success')", set(), {".upload-status--success"}),
+    ("androidx.test.espresso.NoMatchingViewException: No views in hierarchy found matching: "
+     "view.getId() is <2131296451/com.lumen.mobile:id/btn_transfer_confirm>", set(),
+     {"com.lumen.mobile:id/btn_transfer_confirm"}),
+    ("No views in hierarchy found matching: (with id: com.lumen.mobile:id/card_balance)", set(),
+     {"com.lumen.mobile:id/card_balance"}),
+    # Rust DNS error: ошибка резолвера хостов не даёт.
+    ('reqwest::Error { url: "https://fx-history.ift.local/api/rates", source: '
+     'ConnectError("dns error", Custom { error: "failed to lookup address information: Try again" }) }',
+     set(), set()),
+    # Не ресурсы: имена классов и файлов, тестовые данные в кавычках, «with id: <num>» в API.
     ("java.lang.IllegalStateException at ru.company.orders.OrderService (OrderService.java:40)",
      set(), set()),
     ("Login failed: user 'ivanov' is locked after 3 failed attempts", set(), set()),
+    ("Order with id: 12345 was not found", set(), set()),
 ])
 def test_message_resources(message: str, hosts: set[str], locators: set[str]) -> None:
     resources = message_resources(message)
@@ -1310,6 +1378,10 @@ def _connect(host: str) -> str:
      'Get "https://host/v1/health": dial tcp: lookup host on 10.96.0.10:53: no such host'),
     ("java.net.UnknownHostException: geo.internal: Name or service not known",
      "java.net.UnknownHostException: host: Name or service not known"),
+    ('url: "https://fx-history.ift.local/api/rates", ConnectError("dns error", '
+     '"failed to lookup address information: Try again")',
+     'url: "https://host/api/rates", ConnectError("dns error", '
+     '"failed to lookup address information: Try again")'),
     # Не сбой DNS — хост остаётся: разные сервисы отказали по-разному.
     ("java.net.ConnectException: Failed to connect to inventory.svc/10.2.0.7:8080",
      "java.net.ConnectException: Failed to connect to inventory.svc/10.2.0.7:8080"),
@@ -1719,3 +1791,33 @@ def test_truncated_multiline_info_does_not_merge_different_errors() -> None:
         ),
     ]
     assert _groups(failures) == [[1], [2]]
+
+
+def test_log_gate_strips_logger_envelope_on_short_single_line_errors() -> None:
+    """Одинаковая шапка WildFly + MDC не поднимает TF-IDF разных однострочных ошибок выше 0.30."""
+    arrest = (
+        "2026-10-14 12:30:10,220 ERROR [ru.finplat.payhub.transfer.TransferProcessor] "
+        "(default task-8) [rqUID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, "
+        "operUID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] "
+        "Transfer rejected by ABS: payer account 40817810200000004471 is under arrest (ABS-4013)\n"
+    )
+    timeout = (
+        "2026-10-14 12:30:33,031 ERROR [ru.finplat.payhub.abs.AbsClient] "
+        "(default task-9) [rqUID=cccccccccccccccccccccccccccccccc, "
+        "operUID=dddddddddddddddddddddddddddddddd] "
+        "ABS call createPayment timed out after 15000 ms, operation marked REJECTED\n"
+    )
+    timeout_2 = timeout.replace("default task-9", "default task-2").replace("cccc", "eeee")
+    assert _groups(_orders(arrest, timeout, timeout_2)) == [[1], [2, 3]]
+
+
+def test_empty_failures_group_by_non_empty_step_path_and_keep_stepless_singletons() -> None:
+    """Тесты без message/trace/log с одинаковым шагом группируются, а совсем без шага — singleton."""
+    failures = [
+        _failure(1, failed_step_path="Подписать кредитный договор"),
+        _failure(2, failed_step_path="Подписать кредитный договор"),
+        _failure(3, failed_step_path="Открыть лимиты карты"),
+        _failure(4),
+        _failure(5),
+    ]
+    assert _groups(failures) == [[1, 2], [3], [4], [5]]

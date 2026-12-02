@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from io import BytesIO
@@ -24,7 +25,6 @@ import ijson
 from alla_core.models.testops import AttachmentMeta
 from alla_core.utils.log_events import (
     LogEvent,
-    error_events,
     is_log_text,
     iter_events,
     json_array_lines,
@@ -38,6 +38,13 @@ from alla_core.utils.log_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_JSON_ARRAY_TEXT_START_RE = re.compile(
+    r'\[\s*(?:[{\["\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*[,\]]|true\b|false\b|null\b)'
+)
+_JSON_ARRAY_BYTES_START_RE = re.compile(
+    rb'\[\s*(?:[{\["\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*[,\]]|true\b|false\b|null\b)'
+)
 
 
 @dataclass
@@ -53,6 +60,12 @@ class AttachmentContext:
     operation_ids: frozenset[str] | None = None
     # Ключи id операции проекта (``ALLURE_OPERATION_ID_KEYS``) к реестру ``log_utils``.
     operation_keys: tuple[str, ...] = ()
+    # Кэш распарсенных событий и событий своей операции в рамках одного прохода по handlers.
+    parsed_events: list[LogEvent] | None = None
+    own_events: list[LogEvent] | None = None
+    foreign_events: int = 0
+    _journal_checked: bool = False
+    _journal_items: list[Any] | None = None
 
 
 @dataclass
@@ -105,8 +118,23 @@ _STRUCTURED_LOG_MATCH_RATIO = 0.6
 _STRUCTURED_LOG_SEARCH_MAX_DEPTH = 10
 
 
+def _starts_like_json(content: bytes, decoded_text: str | None) -> bool:
+    """Быстрая проверка: начинается ли тело как JSON-объект или JSON-массив."""
+    if decoded_text is not None:
+        head = decoded_text[:200].lstrip()
+        if head.startswith("{"):
+            return True
+        return bool(_JSON_ARRAY_TEXT_START_RE.match(head))
+    stripped = content[:200].lstrip()
+    if stripped.startswith(b"{"):
+        return True
+    return bool(_JSON_ARRAY_BYTES_START_RE.match(stripped))
+
+
 def _parse_any_json(content: bytes, decoded_text: str | None) -> Any:
     """Распарсить тело как любой JSON (dict / list / scalar). None — не JSON."""
+    if not _starts_like_json(content, decoded_text):
+        return None
     if decoded_text is not None:
         try:
             return json.loads(decoded_text)
@@ -119,6 +147,18 @@ def _parse_any_json(content: bytes, decoded_text: str | None) -> Any:
     except Exception:
         return None
     return None
+
+
+def _get_journal_array(ctx: AttachmentContext) -> list[Any] | None:
+    """Найти массив структурированного журнала с кэшированием на ``ctx``."""
+    if ctx._journal_checked:
+        return ctx._journal_items
+    ctx._journal_checked = True
+    if ctx.detected_type != "json" and not _starts_like_json(ctx.content, ctx.decoded_text):
+        ctx._journal_items = None
+        return None
+    ctx._journal_items = _find_journal_array(ctx.content, ctx.decoded_text)
+    return ctx._journal_items
 
 
 def _iter_candidate_arrays(obj: Any, depth: int = 0) -> Iterator[list[Any]]:
@@ -202,7 +242,7 @@ class StructuredErrorLogHandler:
         if ctx.detected_type not in {"json", "text"}:
             return None
 
-        items = _find_journal_array(ctx.content, ctx.decoded_text)
+        items = _get_journal_array(ctx)
         if items is None:
             return None
         foreign = 0
@@ -242,6 +282,32 @@ class StructuredErrorLogHandler:
 # ---------------------------------------------------------------------------
 
 
+def _get_parsed_events(ctx: AttachmentContext) -> list[LogEvent]:
+    """События лога с кэшированием на ``ctx`` в рамках одного прохода."""
+    if ctx.parsed_events is None:
+        log_text = _log_text(ctx.decoded_text or "")
+        ctx.parsed_events = list(iter_events(log_text))
+    return ctx.parsed_events
+
+
+def _get_own_events(ctx: AttachmentContext) -> tuple[list[LogEvent], int]:
+    """События своей операции и число чужих (кэшируются на ``ctx``)."""
+    if ctx.own_events is None:
+        ids = ctx.operation_ids or frozenset()
+        own: list[LogEvent] = []
+        foreign = 0
+        for event in _get_parsed_events(ctx):
+            if not event.text.strip():
+                continue
+            if belongs_to_operation(event.text, ids, ctx.operation_keys):
+                own.append(event)
+            else:
+                foreign += 1
+        ctx.own_events = own
+        ctx.foreign_events = foreign
+    return ctx.own_events, ctx.foreign_events
+
+
 @dataclass
 class ErrorBlocksHandler:
     """Извлекает события из текстовых вложений, JSON-логов строками и массивом.
@@ -264,20 +330,11 @@ class ErrorBlocksHandler:
             return None
         if ctx.decoded_text is None:
             return None
-        log_text = _log_text(ctx.decoded_text)
         foreign = 0
         if ctx.operation_ids is not None:
-            ids = ctx.operation_ids
-            events: list[LogEvent] = []
-            for event in iter_events(log_text):
-                if not event.text.strip():
-                    continue
-                if belongs_to_operation(event.text, ids, ctx.operation_keys):
-                    events.append(event)
-                else:
-                    foreign += 1
+            events, foreign = _get_own_events(ctx)
         else:
-            events = list(error_events(log_text))
+            events = [event for event in _get_parsed_events(ctx) if event.reports_error]
         blocks = render_event_blocks(events)
         if not blocks.strip():
             if foreign:
@@ -313,9 +370,8 @@ class HttpSignalsHandler:
         if ctx.operation_ids is not None:
             # Общий лог: HTTP-сигналы только из записей своей операции (любого уровня),
             # иначе «Корреляция» и поля ошибки пришли бы из чужого запроса.
-            ids = ctx.operation_ids
-            text = "\n".join(event.text for event in iter_events(_log_text(ctx.decoded_text or ""))
-                             if belongs_to_operation(event.text, ids, ctx.operation_keys))
+            own_events, _ = _get_own_events(ctx)
+            text = "\n".join(event.text for event in own_events)
             http_info, correlation_hint = _extract_http_artifacts(
                 text.encode("utf-8"), "text", text=text)
         else:
@@ -350,7 +406,12 @@ class HttpSignalsHandler:
 
 def belongs_to_operation(text: str, ids: frozenset[str], keys: tuple[str, ...] = ()) -> bool:
     """Запись лога — операции теста: в ней есть хоть один её id (ключи реестра и ``keys``)."""
-    return bool(ids) and bool(operation_values(operation_ids(text, keys)) & ids)
+    if not ids or not text:
+        return False
+    text_lower = text.lower()
+    if not any(value in text_lower for value in ids):
+        return False
+    return bool(operation_values(operation_ids(text, keys)) & ids)
 
 
 def _entry_text(entry: Any) -> str:
@@ -369,8 +430,8 @@ def log_operation_ids(ctx: AttachmentContext) -> frozenset[tuple[str, str]] | No
     """
     if ctx.detected_type == "binary" or ctx.decoded_text is None:
         return None
-    if ctx.detected_type in ("json", "text"):
-        items = _find_journal_array(ctx.content, ctx.decoded_text)
+    if ctx.detected_type == "json" or _starts_like_json(ctx.content, ctx.decoded_text):
+        items = _get_journal_array(ctx)
         if items is not None:
             return operation_ids(ctx.decoded_text, ctx.operation_keys)
     if not is_log_text(_log_text(ctx.decoded_text)):

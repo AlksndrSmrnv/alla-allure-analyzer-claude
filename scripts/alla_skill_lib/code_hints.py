@@ -15,8 +15,8 @@ from pathlib import Path, PurePath
 
 SOURCE_EXTENSIONS = frozenset({
     ".java", ".kt", ".kts", ".groovy", ".scala",
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs",
-    ".cs", ".go", ".rb", ".php", ".feature",
+    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".cs", ".go", ".rb", ".rs", ".php", ".feature",
 })
 SKIP_DIRS = frozenset({
     ".git", ".qwen", ".idea", ".vscode", ".gradle", ".mvn", ".venv", "venv",
@@ -35,9 +35,23 @@ MAX_SCANNED_BYTES = 1_000_000
 _JAVA_FRAME_RE = re.compile(r"^\s*at\s+(?:[\w.$-]+/)?([\w.$<>]+)\((\w[\w$-]*\.\w+):(\d+)\)")
 _PATH_FRAME_RE = re.compile(
     r"""(?:File\s+"(?P<py>[^"]+)",\s+line\s+(?P<pyline>\d+))"""
+    r"""|(?:\bin\s+(?P<cs>(?:[A-Za-z]:)?[^\r\n:]+?\.\w+):line\s+(?P<csline>\d+))"""
+    r"""|(?:(?P<colon>(?:[A-Za-z]:)?[^\s:()]+\.\w+):(?P<colonline>\d+):\s*in\s+)"""
+    r"""|(?:(?P<go>(?:[A-Za-z]:)?[^\s:()]+\.go):(?P<goline>\d+)(?:\s+\+0x[0-9a-fA-F]+)?\s*$)"""
     r"""|(?:\(?(?P<js>(?:[A-Za-z]:)?[^\s():]+\.\w+):(?P<jsline>\d+)(?::\d+)?\)?\s*$)"""
 )
 _PARAMS_RE = re.compile(r"\[.*\]$|\(.*\)$")
+_EXT_ALT = "|".join(re.escape(ext) for ext in sorted(SOURCE_EXTENSIONS, key=len, reverse=True))
+# Путь к исходнику в начале full_name (Jest, Vitest, Cypress, Cucumber/Karate):
+# «file.test.js#suite test», «spec.ts > test name», «offers.cy.ts Suite», «dwh.feature: Scenario».
+_FILE_FULL_NAME_RE = re.compile(
+    rf"^(?P<path>(?:[A-Za-z]:)?[^\s#:>]+(?:{_EXT_ALT}))(?P<rest>$|(?:[\s#:]|\s*>).*)"
+)
+_SPACED_FILE_FULL_NAME_RE = re.compile(
+    rf"^(?P<path>(?:[A-Za-z]:)?[^#:>]+?(?:{_EXT_ALT}))(?P<rest>#.*|:.*|\s+>\s+.*)"
+)
+_IDENT_RE = re.compile(r"[\w$]+")
+_LINE_REST_RE = re.compile(r"^:(\d+)(?:$|\D)")
 
 
 @dataclass(frozen=True)
@@ -59,6 +73,7 @@ class ProjectIndex:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._by_stem: dict[str, list[PurePath]] | None = None
+        self._lines_cache: dict[PurePath, list[str] | None] = {}
 
     def _build(self) -> dict[str, list[PurePath]]:
         index: dict[str, list[PurePath]] = {}
@@ -122,17 +137,26 @@ class ProjectIndex:
         matches = self.best_matches(parts, need_suffix=need_suffix)
         return matches[0] if matches else None
 
+    def _file_lines(self, rel: PurePath) -> list[str] | None:
+        if rel not in self._lines_cache:
+            path = self.root / rel
+            try:
+                if path.stat().st_size > MAX_SCANNED_BYTES:
+                    self._lines_cache[rel] = None
+                else:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    self._lines_cache[rel] = text.splitlines()
+            except OSError:
+                self._lines_cache[rel] = None
+        return self._lines_cache[rel]
+
     def find_line(self, rel: PurePath, symbol: str) -> int | None:
         """Первая строка, где ``symbol`` встречается как вызов/объявление."""
-        path = self.root / rel
-        try:
-            if path.stat().st_size > MAX_SCANNED_BYTES:
-                return None
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        lines = self._file_lines(rel)
+        if lines is None:
             return None
         pattern = re.compile(rf"\b{re.escape(symbol)}\b\s*[(:=]")
-        for number, line in enumerate(text.splitlines(), start=1):
+        for number, line in enumerate(lines, start=1):
             if pattern.search(line):
                 return number
         return None
@@ -253,23 +277,54 @@ class _FullNameMatch:
     class_parts: tuple[str, ...] = ()
     symbol: str | None = None
     method_is_last: bool = False
+    line: int | None = None
+
+
+def _match_file_full_name(index: ProjectIndex, full_name: str) -> _FullNameMatch | None:
+    """Путь к исходнику в начале ``full_name`` (Jest, Vitest, Cypress, Cucumber/Karate)."""
+    matched = _FILE_FULL_NAME_RE.match(full_name) or _SPACED_FILE_FULL_NAME_RE.match(full_name)
+    if not matched:
+        return None
+    raw_path = matched.group("path").strip()
+    rest = matched.group("rest")
+    matches = index.best_matches(PurePath(raw_path.replace("\\", "/")).parts)
+    line: int | None = None
+    symbol: str | None = None
+    line_match = _LINE_REST_RE.match(rest)
+    if line_match:
+        line = int(line_match.group(1))
+    elif rest.startswith("#"):
+        candidate = _PARAMS_RE.sub("", rest[1:]).strip()
+        if _IDENT_RE.fullmatch(candidate):
+            symbol = candidate
+    return _FullNameMatch(matches, symbol=symbol, line=line)
 
 
 def _match_full_name(index: ProjectIndex, full_name: str) -> _FullNameMatch:
     """Исходники теста и имя метода (если оно видно в ``full_name``)."""
     full_name = full_name.strip()
-    if not full_name or " " in full_name.split("::")[0]:
+    if not full_name:
         return _FullNameMatch([])
     if "::" in full_name:
         # pytest node id: tests/api/test_x.py::TestClass::test_method[param]
         file_part, *rest = full_name.split("::")
+        file_part = file_part.strip()
+        if not file_part or (" " in file_part and PurePath(file_part).suffix not in SOURCE_EXTENSIONS):
+            return _FullNameMatch([])
         matches = index.best_matches(PurePath(file_part.replace("\\", "/")).parts)
         symbol = _PARAMS_RE.sub("", rest[-1]) if rest else None
         return _FullNameMatch(matches, symbol=symbol)
+    file_match = _match_file_full_name(index, full_name)
+    if file_match is not None:
+        return file_match
     # ru.x.y.TestClass#method, ru.x.y.TestClass.method, tests.test_x.TestC.test_m
     dotted, _, method = full_name.partition("#")
-    parts = [p for p in _PARAMS_RE.sub("", dotted).split(".") if p]
-    symbol = _PARAMS_RE.sub("", method) or None
+    cleaned_dotted = _PARAMS_RE.sub("", dotted).strip()
+    cleaned_method = _PARAMS_RE.sub("", method).strip()
+    if " " in cleaned_dotted or " " in cleaned_method:
+        return _FullNameMatch([])
+    parts = [p for p in cleaned_dotted.split(".") if p]
+    symbol = cleaned_method or None
     method_is_last = symbol is not None
     for end in range(len(parts), 0, -1):
         matches = index.best_matches(tuple(parts[:end]), need_suffix=min(2, end))
@@ -288,7 +343,9 @@ def _hint_from_full_name(index: ProjectIndex, full_name: str) -> CodeHint | None
     if not found.paths:
         return None
     match = found.paths[0]
-    line = index.find_line(match, found.symbol) if found.symbol else None
+    line = found.line
+    if line is None and found.symbol:
+        line = index.find_line(match, found.symbol)
     return CodeHint(match.as_posix(), line, "код теста (по full_name)")
 
 
@@ -304,13 +361,26 @@ def _hint_from_frame(index: ProjectIndex, frame: str) -> CodeHint | None:
     found = _PATH_FRAME_RE.search(frame)
     if not found:
         return None
-    raw_path = found.group("py") or found.group("js")
-    line = found.group("pyline") or found.group("jsline")
+    raw_path: str | None = None
+    line_str: str | None = None
+    for path_key, line_key in (
+        ("py", "pyline"),
+        ("cs", "csline"),
+        ("colon", "colonline"),
+        ("go", "goline"),
+        ("js", "jsline"),
+    ):
+        raw_path = found.group(path_key)
+        if raw_path:
+            line_str = found.group(line_key)
+            break
+    if not raw_path:
+        return None
     parts = PurePath(raw_path.replace("\\", "/")).parts
     match = index.best_match(parts, need_suffix=1)
     if match is None:
         return None
-    return CodeHint(match.as_posix(), int(line) if line else None, "кадр стека")
+    return CodeHint(match.as_posix(), int(line_str) if line_str else None, "кадр стека")
 
 
 def _strip_suffix(parts: tuple[str, ...]) -> tuple[str, ...]:

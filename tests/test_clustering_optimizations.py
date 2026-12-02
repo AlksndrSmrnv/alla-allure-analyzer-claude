@@ -80,3 +80,125 @@ def test_log_document_strips_selection_markers_only_for_core_truncation(truncate
     document = clustering._build_log_document(failure, head_lines=50, tail_lines=50)
     assert "backend pool exhausted" in document
     assert ("обрезано" in document) is not truncated
+
+
+def test_channel_similarity_matches_full_n_tfidf_with_duplicates_and_max_features() -> None:
+    """Дедуплицированный _ChannelSimilarity даёт точный IDF и max_features по полному N."""
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics.pairwise import cosine_similarity
+
+    rng = np.random.default_rng(7)
+    vocab = [f"tok{k:03d}" for k in range(40)]
+    base = [" ".join(rng.choice(vocab, size=10)) for _ in range(15)]
+    docs = [base[int(i)] if i >= 0 else "" for i in rng.choice(list(range(15)) + [-1, -1], size=80)]
+    docs[0] = "a !"
+    docs[1] = "a !"
+
+    cfg = clustering.ClusteringConfig(tfidf_max_features=30, tfidf_ngram_range=(1, 2))
+    sim = clustering.ClusteringService(cfg)._pairwise_similarity(docs)
+
+    non_empty = [i for i, d in enumerate(docs) if d.strip()]
+    ref_vec = TfidfVectorizer(
+        max_features=30, ngram_range=(1, 2), token_pattern=r"(?u)\b\w\w+\b", lowercase=True,
+    )
+    ref_sub = cosine_similarity(ref_vec.fit_transform([docs[i] for i in non_empty]))
+    np.clip(ref_sub, 0.0, 1.0, out=ref_sub)
+    np.fill_diagonal(ref_sub, 1.0)
+    ref = np.eye(len(docs), dtype=np.float64)
+    ref[np.ix_(non_empty, non_empty)] = ref_sub
+
+    np.testing.assert_allclose(np.asarray(sim), ref, atol=1e-14)
+    # Два одинаковых документа без токенов не имеют сходства 1.0 между собой (только диагональ).
+    assert sim[0, 0] == 1.0
+    assert sim[0, 1] == 0.0
+
+
+def test_sparse_fallback_matches_dense_unique_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """При U > _DENSE_UNIQUE_LIMIT разреженный путь даёт те же кластеры, gates и near_pairs."""
+    failures = [
+        FailedTestSummary(
+            test_result_id=100 + i,
+            name=f"t{i}",
+            status="failed",
+            status_message=f"expected: <200> but was: <{500 + (i % 2)}> on order {i}",
+            status_trace=f"AssertionError\n  at Service{i % 3}.call(Service.java:{10 + i})",
+            failed_step_path=f"Step {i % 2}",
+            log_snippet=(
+                "--- [файл: app.log] ---\n"
+                f"[строка {i + 1}]\n"
+                f"2026-10-14 12:30:01,220 ERROR [com.app.Svc] (task-1) "
+                f"unique_err_{i % 4} details {i}"
+            ),
+        )
+        for i in range(12)
+    ]
+    cfg = clustering.ClusteringConfig(log_similarity_weight=0.15)
+    dense_svc = clustering.ClusteringService(cfg)
+    dense_report = dense_svc.cluster_failures(1, failures)
+    dense_condensed = dense_svc._last_condensed
+
+    monkeypatch.setattr(clustering._ChannelSimilarity, "_DENSE_UNIQUE_LIMIT", 1)
+    monkeypatch.setattr(clustering._LogErrorGate, "_DENSE_UNIQUE_LIMIT", 1)
+    sparse_svc = clustering.ClusteringService(cfg)
+    sparse_report = sparse_svc.cluster_failures(1, failures)
+    sparse_condensed = sparse_svc._last_condensed
+
+    assert dense_condensed is not None and sparse_condensed is not None
+    np.testing.assert_allclose(sparse_condensed, dense_condensed, atol=1e-14)
+    assert [c.member_test_ids for c in sparse_report.clusters] == [
+        c.member_test_ids for c in dense_report.clusters
+    ]
+    assert sparse_report.gates == dense_report.gates
+    assert sparse_report.near_pairs == dense_report.near_pairs
+
+
+def test_cluster_failures_caches_file_error_text_once_per_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_file_error_text вызывается один раз на падение вместо трёх проходов."""
+    calls = 0
+    real_fn = clustering._file_error_text
+
+    def spy(body: str) -> str:
+        nonlocal calls
+        calls += 1
+        return real_fn(body)
+
+    monkeypatch.setattr(clustering, "_file_error_text", spy)
+    failures = [
+        FailedTestSummary(
+            test_result_id=1 + i,
+            name=f"t{i}",
+            status="failed",
+            status_message="expected: <200> but was: <500>",
+            failed_step_path="POST /orders",
+            log_snippet=(
+                "--- [файл: app.log] ---\n"
+                "[строка 1]\n"
+                f"2026-10-14 12:00:01,000 ERROR [com.app.Svc] failure kind {i % 2}"
+            ),
+        )
+        for i in range(6)
+    ]
+    clustering.ClusteringService(
+        clustering.ClusteringConfig(log_similarity_weight=0.15)
+    ).cluster_failures(1, failures)
+    assert calls == len(failures)
+
+
+def test_sparse_log_error_gate_does_not_cache_unique_singleton_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """В разреженном режиме _LogErrorGate не хранит O(U^2) кэш для уникальных наборов."""
+    import numpy as np
+    from alla_core.services.clustering_service import _ErrorBlock, _LogErrorGate
+
+    monkeypatch.setattr(_LogErrorGate, "_DENSE_UNIQUE_LIMIT", 2)
+    blocks = [
+        (_ErrorBlock(f"unique error servicealpha{i} failure", frozenset(), 1),)
+        for i in range(10)
+    ]
+    gate = _LogErrorGate(blocks, threshold=0.30, ngram_range=(1, 2))
+    for i in range(len(blocks) - 1):
+        gate.row_verdicts(i, np.arange(i + 1, len(blocks)))
+    assert len(gate._verdict_cache) == 0

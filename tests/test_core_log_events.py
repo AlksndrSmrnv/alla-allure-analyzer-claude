@@ -681,3 +681,102 @@ def test_application_iso_log_is_not_taken_for_a_collector(log: str) -> None:
     events = parse_events(log)
     assert [line for event in events for line in event.lines] == lines  # показ дословный
     assert all(_TIMESTAMP_RE.match(event.lines[0]) for event in events if event.kind == "level")
+
+
+# --- расширенные форматы (ANSI, уровень до времени, CLEF, MongoDB, PG, браузер, kubectl) ----
+
+
+def test_ansi_escape_sequences_are_stripped_preserving_line_numbers() -> None:
+    log = (
+        "\x1b[32m[Nest] 31  - \x1b[39m10/04/2026, 10:13:00 AM \x1b[32m    LOG\x1b[39m "
+        "\x1b[33m[App]\x1b[39m \x1b[32mStarted\x1b[39m\n"
+        "\x1b[31m[Nest] 31  - \x1b[39m10/04/2026, 10:13:02 AM \x1b[31m  ERROR\x1b[39m "
+        "\x1b[33m[Transcode]\x1b[39m \x1b[31mmoov atom not found\x1b[39m\n"
+        "\x1b[33m[Nest] 31  - \x1b[39m10/04/2026, 10:13:02 AM \x1b[33m   WARN\x1b[39m "
+        "\x1b[33m[Jobs]\x1b[39m \x1b[33mNo retries left\x1b[39m\n"
+    )
+    event, = error_events(log)
+    assert event.first_line == 2 and event.level == "ERROR"
+    assert "moov atom not found" in event.text and "\x1b[" not in event.text
+
+
+@pytest.mark.parametrize("line", [
+    "ERROR    2026-10-14 11:09:40,260 [feed-poller-1] certificate has expired",
+    "ERROR [ReadStage-3] 2026-10-14 10:07:16,104 StorageProxy.java:2104 - Scanned over 100001 tombstones",
+    "[ERROR] [10/14/2026 11:02:00.403] [cards-akka] HSM error 0x21",
+    "[2026-10-04 10:00:07] testing.ERROR: Imagick extension is not loaded",
+    "[Wed Oct 14 10:03:17.402613 2026] [proxy_http:error] [pid 9:tid 140101] AH01114: failed",
+    "2026.10.14 10:08:41.774012 [ 734 ] {099128} <Error> executeQuery: UNKNOWN_TABLE",
+    "[14-Oct-2026 10:09:13 UTC] PHP Fatal error:  Allowed memory size exhausted",
+    "####<Oct 14, 2026 10:40:02,874 AM UTC> <Error> <JDBC> <wls> <srv> <main> IO Error",
+    "[notify-gw] 2026-10-14 12:31:07.402 ERROR sms send failed: provider responded 403",
+    '{"@t":"2026-10-14T10:33:01.902Z","@mt":"Query failed","@l":"Error","@x":"ORA-01652\\n  at Repo.cs:74"}',
+    '{"t":{"$date":"2026-10-14T10:00:01Z"},"s":"E","c":"STORAGE","msg":"WiredTiger error"}',
+    '{"t":{"$date":"2026-10-14T10:00:01Z"},"s":"F","c":"ASSERT","msg":"Fatal assertion"}',
+    "GET https://ib.ift.local/assets/App.js net::ERR_ABORTED 404 (Not Found)",
+    "Uncaught (in promise) Error: Unable to preload CSS",
+    '3m58s       Warning   Failed    pod/notif-dispatcher-6c9f7d8b4-tq2lm      Error: secret "fcm" not found',
+    "2m03s       Warning   OOMKilling   node/uat-worker-07                    Memory cgroup out of memory",
+])
+def test_extended_error_formats_recognized(line: str) -> None:
+    events = list(error_events(line + "\n"))
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize("line", [
+    "INFO     2026-10-14 11:09:00,780 [MainThread] fx-quote started with 0 errors",
+    "WARN  [ReadStage-2] 2026-10-14 10:07:15,882 ReadCommand - tombstone warning",
+    "[INFO] [10/14/2026 10:59:00.001] [cards-akka] Cards service started",
+    "[2026-10-04 10:00:07] testing.INFO: Publishing listing 3301",
+    "[Wed Oct 14 09:12:04.118204 2026] [mpm_event:notice] [pid 1:tid 140245] configured",
+    "2026.10.14 08:30:00.115201 [ 612 ] {} <Information> Application: Ready",
+    "[14-Oct-2026 10:09:12 UTC] PHP Warning:  Undefined array key",
+    "####<Oct 14, 2026 10:39:30,690 AM UTC> <Info> <Health> <wls> <srv> ok",
+    '{"@t":"2026-10-14T10:33:01.221Z","@mt":"Request starting","ErrorCount":0}',
+    '{"t":{"$date":"2026-10-14T10:00:00Z"},"s":"I","c":"NETWORK","msg":"Connection accepted"}',
+    '{"s":"E","product":"shirt"}',
+    '4m          Normal    Pulled    pod/notif-dispatcher-6c9f7d8b4-tq2lm      Container image pulled',
+    "2026-10-14 10:00:00 [INFO] user saw net::ERR_ABORTED in docs",
+])
+def test_extended_non_error_formats_stay_out_of_errors(line: str) -> None:
+    assert not list(error_events(line + "\n"))
+
+
+def test_serilog_clef_extracts_at_x_stack_below_header() -> None:
+    line = (
+        '{"@t":"2026-10-14T10:33:01.902Z","@mt":"Query failed","@l":"Error",'
+        '"@x":"OracleException: ORA-01652\\n   at Statements.Repo.Query(Repo.cs:74)"}\n'
+    )
+    event, = error_events(line)
+    header, *stack = event.shown
+    assert "@x" not in header and '"@l": "Error"' in header
+    assert stack == ["OracleException: ORA-01652", "   at Statements.Repo.Query(Repo.cs:74)"]
+
+
+def test_postgres_detail_hint_statement_stay_in_same_pid_error() -> None:
+    log = (
+        "2026-10-04 10:00:04.731 UTC [2231] ERROR:  deadlock detected\n"
+        "2026-10-04 10:00:04.731 UTC [2231] DETAIL:  Process 2231 waits for ShareLock.\n"
+        "\tProcess 2240 waits for ShareLock.\n"
+        "2026-10-04 10:00:04.731 UTC [2231] HINT:  See server log for query details.\n"
+        "2026-10-04 10:00:04.731 UTC [2231] STATEMENT:  UPDATE doctor_slots SET state = 'BOOKED'\n"
+        "2026-10-04 10:00:05.000 UTC [2240] LOG:  unrelated session\n"
+    )
+    event, = error_events(log)
+    assert (event.first_line, event.last_line) == (1, 5)
+    assert "UPDATE doctor_slots SET state = 'BOOKED'" in event.text
+    assert "unrelated session" not in event.text
+
+
+def test_is_log_text_is_lazy_and_skips_collector_scan_on_normal_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alla_core.utils import log_events as le
+
+    def boom(_lines: list[str]) -> list[int] | None:
+        raise AssertionError("_collector_prefixes should not run on normal log")
+
+    monkeypatch.setattr(le, "_collector_prefixes", boom)
+    text = "2026-10-14 10:00:00 [INFO] line 1\n" + "plain filler\n" * 500
+    assert le.is_log_text(text) is True
+    assert le.is_log_text('{\n  "status": "ok",\n  "items": [1, 2, 3]\n}\n') is False

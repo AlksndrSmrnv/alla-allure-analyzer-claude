@@ -59,7 +59,16 @@ def _pool_log(time: str, thread: str, request: str, order: int) -> str:
 
 def test_signature_has_the_current_version() -> None:
     assert str(_signature(ASSERT_500, ASSERT_TRACE, "")).startswith(f"v{SIGNATURE_VERSION}:")
-    assert SIGNATURE_VERSION == 12
+    assert SIGNATURE_VERSION == 13
+
+
+def test_server_disconnected_is_a_symptom_exception_and_uses_log() -> None:
+    msg = "aiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+    trace = f"Traceback (most recent call last):\n  File \"test_upload.py\", line 61\n{msg}\n"
+    assert is_symptom_exception(trace)
+    oom = _signature(msg, trace, "2m03s Warning OOMKilling node/n1 Memory cgroup out of memory\n")
+    panic = _signature(msg, trace, "2026/10/14 10:50:03 http: panic serving 10.0.0.1: slice bounds\n")
+    assert oom != panic
 
 
 @pytest.mark.parametrize("causes", [

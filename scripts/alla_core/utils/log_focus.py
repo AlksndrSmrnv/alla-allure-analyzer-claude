@@ -36,10 +36,11 @@ _ERROR_HINT_RE = re.compile(
     r"|\bfail(?:ed|ure)\b",
     re.IGNORECASE,
 )
-_WORD_RE = re.compile(r"\b[^\W\d_]\w{3,}\b")
+_WORD_RE = re.compile(r"\b[^\W\d_]\w{2,}\b")
 _ID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
     r"|\b[0-9a-f]{16,}\b"
+    r"|\b[a-z]{1,8}(?:-[a-z]{1,8})*-\d{1,8}\b"
     r"|\b\d{5,}\b",
     re.IGNORECASE,
 )
@@ -49,7 +50,14 @@ _STOP_WORDS = frozenset({
     "true", "false", "with", "from", "that", "this", "test", "tests", "caused",
     "info", "warn", "warning", "debug", "trace", "http", "https", "status",
     "code", "message", "value", "while", "when", "then", "none", "unknown",
+    "the", "and", "for", "not", "but", "are", "was", "has", "had", "can",
+    "may", "all", "any", "one", "two", "get", "got", "put", "run", "set",
+    "new", "old", "out", "off", "too", "use", "via", "per", "its", "our",
+    "you", "see", "end", "try", "now", "log", "org", "com", "net", "src",
     "ошибка", "ошибки", "ошибку", "было", "была", "ожидалось", "получено",
+    "или", "для", "при", "под", "над", "без", "про", "как", "что", "это",
+    "все", "всё", "его", "она", "оно", "они", "был", "нет", "уже", "ещё",
+    "еще", "так", "там", "тут", "вот", "раз",
 })
 
 
@@ -112,13 +120,46 @@ def strip_log_selection_metadata(snippet: str) -> str:
     return "".join(line for line in snippet.splitlines(keepends=True) if not _is_gap_marker(line))
 
 
+def _order_by_priority(blocks: list[_Block]) -> list[_Block]:
+    """Упорядочить блоки по ``(-priority, -score)``; внутри ничьей чередовать голову и хвост
+    (``0, n-1, 1, n-2, …``), чтобы без пересечения с ошибкой сохранялись и первые блоки
+    (первопричина), и хвост лога в момент падения."""
+    groups: dict[tuple[int, float], list[_Block]] = {}
+    for block in blocks:
+        if not block.gap:
+            groups.setdefault((block.priority, block.score), []).append(block)
+    ordered: list[_Block] = []
+    for key in sorted(groups, key=lambda item: (-item[0], -item[1])):
+        group = groups[key]
+        left, right = 0, len(group) - 1
+        while left <= right:
+            ordered.append(group[left])
+            if left != right:
+                ordered.append(group[right])
+            left += 1
+            right -= 1
+    return ordered
+
+
 def focus_log(
-    snippet: str, error_text: str, budget: int, *, log_selection_truncated: bool = False,
+    snippet: str,
+    error_text: str,
+    budget: int,
+    *,
+    log_selection_truncated: bool = False,
+    block_overhead: int = 0,
 ) -> str:
-    """Вернуть лог не длиннее ``budget`` символов (короткий — без изменений)."""
-    if len(snippet) <= budget:
+    """Вернуть лог не длиннее ``budget`` символов (короткий — без изменений).
+
+    ``block_overhead`` — стоимость заголовка одного куска (например, ``--- [S99 · …] ---``),
+    чтобы вызывающий (``cluster_task.fit_log``) уложился в бюджет за один проход: итог
+    выдерживает ``len(result) + число_выбранных_блоков * block_overhead <= budget``.
+    """
+    extra = max(0, block_overhead)
+    if extra == 0 and len(snippet) <= budget:
         return snippet
     tokens = error_tokens(error_text)
+    raw_snippet = snippet
     footer = None
     if log_selection_truncated:
         snippet, footer = _take_extraction_footer(snippet)
@@ -126,6 +167,7 @@ def focus_log(
     sections = _split_sections(snippet)
     blocks: list[_Block] = []
     originals: dict[int, str] = {}
+    half_budget = max(MIN_FRAGMENT_CHARS, (budget - extra) // 2) if extra else budget // 2
     for section_index, (_header, texts) in enumerate(sections):
         in_non_error = False
         for original in texts:
@@ -150,27 +192,29 @@ def focus_log(
                 block_priority, in_non_error = _classify_block(piece, in_non_error=in_non_error)
                 originals[position] = piece
                 text = piece.strip("\n")
-                if len(text) > budget // 2:
-                    text = _shrink_block(text, tokens, budget // 2)
+                if len(text) > half_budget:
+                    text = _shrink_block(text, tokens, half_budget)
                 blocks.append(_Block(
                     section_index, position, text,
                     _block_score(piece, tokens, priority=block_priority),
                     piece.count("\n") + 1, priority=block_priority,
                 ))
 
-    priority = sorted(
-        (b for b in blocks if not b.gap),
-        key=lambda b: (-b.priority, -b.score, b.position),
-    )
+    non_gap_count = sum(1 for b in blocks if not b.gap)
+    if len(raw_snippet) + non_gap_count * extra <= budget:
+        return raw_snippet
+
+    priority = _order_by_priority(blocks)
     chosen: list[_Block] = []
     available = budget - _overhead(sections) - (len(footer) + 2 if footer else 0)
     for block in priority:
-        if block.cost <= available:
+        block_cost = block.cost + extra
+        if block_cost <= available:
             chosen.append(block)
-            available -= block.cost
+            available -= block_cost
 
     result = _render(sections, blocks, {b.position for b in chosen}, footer=footer)
-    while len(result) > budget and chosen:
+    while len(result) + len(chosen) * extra > budget and chosen:
         chosen.pop()  # сначала уходят наименее важные
         result = _render(sections, blocks, {b.position for b in chosen}, footer=footer)
     if not chosen and priority:
@@ -181,13 +225,14 @@ def focus_log(
         # Footer не должен вытеснить весь полезный текст. Tiny-budget fallback
         # может опустить заголовки промпта, но всегда выбирает настоящий блок.
         footer_suffix = f"\n\n{footer}" if footer else ""
-        room = budget - len(FOCUS_NOTE) - 2 - len(footer_suffix)
+        fallback_budget = budget - extra if extra and budget - extra >= MIN_FRAGMENT_CHARS else budget
+        room = fallback_budget - len(FOCUS_NOTE) - 2 - len(footer_suffix)
         if room >= MIN_FRAGMENT_CHARS:
             return f"{FOCUS_NOTE}\n\n{_marked_fragment(best, tokens, room)}{footer_suffix}"
-        room = budget - len(footer_suffix)
+        room = fallback_budget - len(footer_suffix)
         if footer and room >= MIN_FRAGMENT_CHARS:
             return _marked_fragment(best, tokens, room) + footer_suffix
-        return _marked_fragment(best, tokens, budget)
+        return _marked_fragment(best, tokens, fallback_budget)
     return result if len(result) <= budget else result[: budget - 1] + "…"
 
 

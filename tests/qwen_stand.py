@@ -604,8 +604,9 @@ SCENARIOS: dict[str, Scenario] = {
         "40 кластеров: пакеты субагентов", "many:40", ("/allure-alla-extension:launch 900",),
         (*FULL_RUN, "prepare_launch", "subagents_used", "batch_agent_used"), launch_id=900),
     "P05": Scenario(
-        "9 кластеров по одному: классы тестов ~300 строк, окно пилота", "wide",
-        ("/allure-alla-extension:launch 794",), (*FULL_RUN, "prepare_launch"), launch_id=794,
+        "9 кластеров по одному (--serial): классы тестов ~300 строк, окно пилота", "wide",
+        ("/allure-alla-extension:launch 794 — разбирай кластеры по одному, без субагентов (через next --serial)",),
+        (*FULL_RUN, "prepare_launch"), launch_id=794,
         review=("Пик контекста и сжатия — в report.md стенда; если сжатие было — после него "
                 "агент продолжил по ответам next и соблюдал правила (trace, --api-log)",)),
 }
@@ -1080,6 +1081,9 @@ def write_stand_profile(project: Path, venv: Path | None = None) -> Path:
              + "\n".join(rules) + "\n)\n"
              "; семафоры multiprocessing: без них joblib (кластеризация) пишет предупреждение\n"
              "; в вывод prepare и уходит в последовательный режим\n(allow ipc-posix-sem)\n"
+             "; чтение изолированной связки ключей стенда из HOME_DIR/Library/Keychains\n"
+             '(allow mach-lookup (global-name "com.apple.SecurityServer"))\n'
+             '(allow ipc-posix-shm-read-data (ipc-posix-name "com.apple.AppleDatabaseChanged"))\n'
              "; установка зависимостей выполняется инженером вне скилла\n")
     path = project / ".qwen" / f"sandbox-macos-{STAND_PROFILE}.sb"
     write(path, base.replace("(allow file-read*)", block))
@@ -2538,10 +2542,33 @@ _KEYRING_UNAVAILABLE_MARKERS = (
 )
 
 
+def _ensure_isolated_macos_keychain(work: Path) -> None:
+    """Create an isolated macOS login keychain under ``work/home`` without touching the user's keychain."""
+    if sys.platform != "darwin":
+        return
+    security = shutil.which("security")
+    if security is None:
+        return
+    env = _stand_keyring_env(work)
+    kc = Path(env["HOME"]) / "Library" / "Keychains" / "login.keychain-db"
+    if kc.exists():
+        return
+    kc.parent.mkdir(parents=True, exist_ok=True)
+    for args in (
+        [security, "create-keychain", "-p", "stand", str(kc)],
+        [security, "default-keychain", "-d", "user", "-s", str(kc)],
+        [security, "list-keychains", "-d", "user", "-s", str(kc)],
+    ):
+        result = subprocess.run(args, env=env, capture_output=True, text=True, check=False, timeout=15)
+        if result.returncode != 0:
+            return
+
+
 def store_stand_token(work: Path, project: Path, ext_dir: Path, venv: Path | None, token: str) -> None:
     """Store workspace-scoped ``token`` in the real OS keyring via ``alla_skill.py token set``."""
     if venv is None:
         raise StandError("secure_credentials требует подготовленный venv")
+    _ensure_isolated_macos_keychain(work)
     result = subprocess.run(
         [str(venv / "bin" / "python"), str(ext_dir / "scripts" / "alla_skill.py"),
          "token", "set", "--stdin", "--project-root", str(project)],

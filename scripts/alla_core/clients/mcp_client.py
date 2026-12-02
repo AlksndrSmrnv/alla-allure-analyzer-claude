@@ -129,6 +129,7 @@ class TestOpsMcpClient:
         self._full: dict[int, _FullResult] = {}
         self._full_locks: dict[int, asyncio.Lock] = {}
         self._owner: dict[int, int] = {}  # id вложения → id результата
+        self._mimes: dict[int, str | None] = {}  # id вложения → MIME
         self._contents: OrderedDict[int, bytes] = OrderedDict()
         self._missing_content: set[int] = set()
         self._contents_size = 0
@@ -454,7 +455,13 @@ class TestOpsMcpClient:
                                              _ENDPOINT)
         if len(data) > cap:
             logger.warning("Вложение %d обрезано: %d байт, лимит %d", attachment_id, len(data), cap)
-        return data[:cap]
+            return _cap_attachment_bytes(
+                data,
+                cap,
+                mime=self._mimes.get(attachment_id),
+                allow_head_tail=max_bytes is None,
+            )
+        return data
 
     # --- Полный результат ---
 
@@ -527,6 +534,7 @@ class TestOpsMcpClient:
             if previous is not None else set()
         )
         self._owner.update(dict.fromkeys(metas, test_result_id))
+        self._mimes.update({aid: meta.content_type or meta.type for aid, meta in metas.items()})
         self._missing_content.difference_update(metas)
         self._missing_content.update(missing)
         self._missing_content.update(removed)
@@ -557,8 +565,16 @@ class TestOpsMcpClient:
             fields["size"] = _int(value.get("contentLength"))
         meta = AttachmentMeta.model_validate(fields)
         content = value.get("content")
-        data = (_decode(content, meta.content_type or meta.type)[:self._stored_bytes]
-                if isinstance(content, str) else None)
+        mime = meta.content_type or meta.type
+        data = (
+            _cap_attachment_bytes(
+                _decode(content, mime),
+                self._stored_bytes,
+                mime=mime,
+                allow_head_tail=True,
+            )
+            if isinstance(content, str) else None
+        )
         return attachment_id, meta, data
 
     def _remember_content(self, attachment_id: int, data: bytes) -> None:
@@ -966,6 +982,39 @@ def _decode(content: str, mime: str | None) -> bytes:
     if kind or data.startswith(_BINARY_MAGIC) or b"\x00" in data[:4096]:
         return data
     return text
+
+
+def _trim_utf8_prefix(data: bytes, cap: int) -> bytes:
+    """Обрезать ``data`` до ``cap`` байт, не разрывая многобайтовый символ UTF-8."""
+    if len(data) <= cap or cap <= 0:
+        return data[:max(0, cap)]
+    end = cap
+    if (data[end] & 0xC0) == 0x80:
+        back = end - 1
+        while back > max(0, end - 4) and (data[back] & 0xC0) == 0x80:
+            back -= 1
+        if (data[back] & 0xC0) == 0xC0:
+            end = back
+    return data[:end]
+
+
+def _cap_attachment_bytes(
+    data: bytes,
+    cap: int,
+    *,
+    mime: str | None,
+    allow_head_tail: bool = False,
+) -> bytes:
+    """Обрезать вложение до ``cap`` байт: для текста безопасно по границе символа UTF-8,
+    сохраняя исходную нумерацию строк с начала файла; для бинарных — ровно ``cap`` байт."""
+    del allow_head_tail  # оставлен для совместимости вызовов; склейка head+tail сбивает номера строк
+    if len(data) <= cap or cap <= 0:
+        return data[:max(0, cap)]
+    kind = (mime or "").lower().split(";")[0].strip()
+    is_text_mime = kind.startswith(_TEXT_TYPES) or kind.endswith(("+json", "+xml"))
+    if (kind and not is_text_mime) or data.startswith(_BINARY_MAGIC) or b"\x00" in data[:4096]:
+        return data[:cap]
+    return _trim_utf8_prefix(data, cap)
 
 
 def _int(value: object) -> int | None:

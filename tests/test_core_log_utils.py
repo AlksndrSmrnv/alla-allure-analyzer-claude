@@ -187,3 +187,22 @@ def test_operation_ids_without_project_keys_take_only_the_registry() -> None:
 
 def test_project_key_is_matched_whole() -> None:
     assert operation_ids("myBusinessIdX=b-1 businessId2=b-2", ("businessId",)) == set()
+
+
+def test_extended_canonical_correlation_keys_extracted() -> None:
+    text = (
+        "traceparent=00-625abea708c33c370e717ee744eb0ad6-f5bc8648d6c1b4c1-01 "
+        "[corr=324128cf-0b6a-4c55-9a1e-324128cfb6a5] "
+        '{"corrId": "cid-42", "request_id": "req_99", "trace_id": "tr_1234"}'
+    )
+    assert operation_ids(text) == {
+        ("traceparent", "00-625abea708c33c370e717ee744eb0ad6-f5bc8648d6c1b4c1-01"),
+        ("corr", "324128cf-0b6a-4c55-9a1e-324128cfb6a5"),
+        ("corrId", "cid-42"),
+        ("request_id", "req_99"),
+        ("trace_id", "tr_1234"),
+    }
+    assert extract_correlation_pairs_from_json({"traceparent": "00-abcd1234-ef56-01", "corr": "c-1234"}) == {
+        "traceparent": "00-abcd1234-ef56-01",
+        "corr": "c-1234",
+    }

@@ -75,15 +75,66 @@ def test_medoid_ties_and_informative_example() -> None:
     def distance(a: int, b: int) -> float:
         return 0.0 if a == b else 0.2
 
-    failures = [_failure(10 + i, log) for i, log in enumerate(
-        [None, None, _log("first"), _log("second", "third", "fourth")])]
-    documents = ([ASSERT] * 4, ["step"] * 4, ["", "", "first", "second third fourth"])
+    failures = [_failure(10 + i, log) for i, log in enumerate([
+        _log("first"), _log("second"), _log("third"), _log("fourth", "fifth", "sixth"),
+    ])]
+    documents = ([ASSERT] * 4, ["step"] * 4, ["first", "second", "third", "fourth fifth sixth"])
     examples = select_examples([0, 1, 2, 3], failures, distance, documents)
 
-    # Ничья по сумме расстояний — меньший id. Самый далёкий (ничья — 11) ничем не
-    # отличается от типичного — не берётся; информативный — больше всего событий-ошибок.
+    # Ничья по сумме расстояний — меньший id (10). Самый далёкий (ничья — 11) отличается
+    # по логу; при равном расстоянии до выбранных информативный — больше всего событий-ошибок.
     assert [(e.role, e.test_result_id) for e in examples] == [
-        ("typical", 10), ("informative", 13)]
+        ("typical", 10), ("different", 11), ("informative", 13)]
+
+
+def test_logless_member_does_not_hijack_medoid_from_logged_members() -> None:
+    """Тест без лога (расстояние 0.0 до всех) не захватывает typical и не скрывает второй лог."""
+    # 0 и 1 — с разными логами (расстояние между собой 0.3), 2 — без лога (0.0 до обоих).
+    dist = {frozenset({0, 1}): 0.3, frozenset({0, 2}): 0.0, frozenset({1, 2}): 0.0}
+
+    def distance(a: int, b: int) -> float:
+        return 0.0 if a == b else dist[frozenset({a, b})]
+
+    failures = [
+        _failure(101, _log("payer account is under arrest (ABS-4013)")),
+        _failure(102, _log("ABS call createPayment timed out after 15000 ms")),
+        _failure(103, None),
+    ]
+    documents = (
+        [ASSERT] * 3,
+        ["Execute transfer"] * 3,
+        ["payer account is under arrest", "abs call createpayment timed out", ""],
+    )
+    examples = select_examples([0, 1, 2], failures, distance, documents)
+    assert [(e.role, e.test_result_id) for e in examples] == [
+        ("typical", 101), ("different", 102)]
+
+
+def test_informative_prefers_most_distinct_log_then_error_count() -> None:
+    """3-й пример предпочитает наиболее далёкий от {typical, different} лог, затем число ошибок."""
+    # 0=typical, 1=different; 2 близок к 0 (0.05), но 3 ошибки; 3 далёк от обоих (0.4), 1 ошибка.
+    far = {
+        frozenset({0, 1}): 0.5,
+        frozenset({0, 2}): 0.05,
+        frozenset({1, 2}): 0.5,
+        frozenset({0, 3}): 0.4,
+        frozenset({1, 3}): 0.45,
+        frozenset({2, 3}): 0.4,
+    }
+
+    def distance(a: int, b: int) -> float:
+        return 0.0 if a == b else far[frozenset({a, b})]
+
+    failures = [
+        _failure(200, _log("error A")),
+        _failure(201, _log("error B")),
+        _failure(202, _log("error A extra", "error A extra", "error A extra")),
+        _failure(203, _log("error C")),
+    ]
+    docs = ([ASSERT] * 4, ["s"] * 4, ["error a", "error b", "error a extra", "error c"])
+    examples = select_examples([0, 1, 2, 3], failures, distance, docs)
+    assert [(e.role, e.test_result_id) for e in examples] == [
+        ("typical", 200), ("different", 201), ("informative", 203)]
 
 
 def test_farthest_example_is_taken_only_when_it_really_differs() -> None:

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from alla_core.models.clustering import ClusteringReport, FailureCluster
@@ -26,16 +26,23 @@ __all__ = [
     "PromptExample",
     "PromptSource",
     "build_cluster_examples_prompt",
+    "distinct_trace_flags",
+    "example_shares",
     "log_header_overhead",
+    "redistributed_shares",
     "LaunchSummaryPrompt",
     "build_cluster_analysis_prompt",
     "build_launch_summary_prompt",
     "DEFAULT_MESSAGE_MAX_CHARS",
+    "SAFETY_MESSAGE_MAX_CHARS",
+    "MAX_OPERATION_IDS",
     "DEFAULT_TRACE_MAX_CHARS",
     "DEFAULT_LOG_MAX_CHARS",
 ]
 
 DEFAULT_MESSAGE_MAX_CHARS: int = 0
+SAFETY_MESSAGE_MAX_CHARS: int = 24_000
+MAX_OPERATION_IDS: int = 8
 DEFAULT_TRACE_MAX_CHARS: int = 2000
 DEFAULT_LOG_MAX_CHARS = 8000
 
@@ -163,6 +170,7 @@ def build_cluster_analysis_prompt(
     log_test_id: int | None = None,
     operation: str | None = None,
     log_note: str | None = None,
+    short_trace: str | None = None,
 ) -> ClusterAnalysisPrompt:
     """Собрать данные одного кластера.
 
@@ -177,6 +185,8 @@ def build_cluster_analysis_prompt(
 
     ``operation`` — id операции теста (строка «Операция теста»); ``log_note`` — лог
     операции не найден (HTTP-ответ его не заменяет), идёт после лога без id куска.
+    ``short_trace`` — сжатый трейс (исключение, ``Caused by`` и кадры проекта),
+    используется вместо полного, если полный длиннее ``trace_max_chars``.
     """
     parts: list[str] = [
         DATA_HEADING,
@@ -192,7 +202,7 @@ def build_cluster_analysis_prompt(
     if source_ids and block_test:
         parts.append(f"Данные теста: {block_test}")
     if operation:
-        parts.append(f"{OPERATION_LABEL}: {operation}")
+        parts.append(f"{OPERATION_LABEL}: {_limit_operation(operation)}")
 
     def add_source(kind: str, text: str, test: str | None, **where: str | None) -> None:
         test_id = log_test_id if kind == "log" else message_test_id
@@ -203,7 +213,7 @@ def build_cluster_analysis_prompt(
 
     message_chars = 0
     if cluster.example_message:
-        msg = _truncate_prompt_text(cluster.example_message, message_max_chars)
+        msg = _truncate_message_text(cluster.example_message, message_max_chars)
         message_chars = len(msg)
         if source_ids:
             add_source("message", msg, message_test)
@@ -215,6 +225,8 @@ def build_cluster_analysis_prompt(
     if trace_text:
         if normalize_evidence:
             trace_text = normalize_text_for_llm(trace_text)
+        if trace_max_chars > 0 and len(trace_text) > trace_max_chars and short_trace:
+            trace_text = normalize_text_for_llm(short_trace) if normalize_evidence else short_trace
         trace_text = _truncate_prompt_text(trace_text, trace_max_chars)
         trace_chars = len(trace_text)
         if source_ids:
@@ -302,7 +314,7 @@ def build_cluster_examples_prompt(
     if not multi and examples:
         parts.append(f"Данные теста: {examples[0].test_name}")
         if examples[0].operation:
-            parts.append(f"{OPERATION_LABEL}: {examples[0].operation}")
+            parts.append(f"{OPERATION_LABEL}: {_limit_operation(examples[0].operation)}")
     if multi:
         roles = ", ".join(example.role for example in examples)
         rest = ("" if cluster.member_count <= len(examples) else
@@ -321,7 +333,10 @@ def build_cluster_examples_prompt(
         chars[kind] += len(text)
 
     first = examples[0] if examples else None
-    for number, example in enumerate(examples, start=1):
+    trace_shares = redistributed_shares(distinct_trace_flags([e.trace for e in examples]))
+    log_shares = redistributed_shares([bool(e.log) for e in examples])
+    for index, example in enumerate(examples):
+        number = index + 1
         share = example_shares(len(examples), number)
         if multi:
             parts.append(f"\n### Пример {number} — {example.role} · тест "
@@ -329,7 +344,7 @@ def build_cluster_examples_prompt(
             if example.step:
                 parts.append(f"Шаг теста: {example.step}")
             if example.operation:
-                parts.append(f"{OPERATION_LABEL}: {example.operation}")
+                parts.append(f"{OPERATION_LABEL}: {_limit_operation(example.operation)}")
         same_message = (number > 1 and first is not None and bool(example.message)
                         and example.message == first.message)
         if same_message:
@@ -338,19 +353,20 @@ def build_cluster_examples_prompt(
             message_budget = message_max_chars
             if message_max_chars is not None and message_max_chars > 0:
                 message_budget = max(1, int(message_max_chars * share))
-            add_source("message", _truncate_prompt_text(example.message, message_budget), example)
+            add_source("message", _truncate_message_text(example.message, message_budget), example)
         same_trace = (number > 1 and first is not None and bool(example.trace)
                       and _trace_key(example.trace) == _trace_key(first.trace))
         if same_trace:
             parts.append("Стек-трейс — такой же, как в примере 1.")
         elif example.trace:
-            budget = max(1, int(trace_max_chars * share))
+            budget = max(1, int(trace_max_chars * trace_shares[index]))
             trace = example.trace
             if len(trace) > budget and example.short_trace:
                 trace = example.short_trace
             add_source("trace", _truncate_prompt_text(trace, budget), example)
         if example.log:
-            log_text = _truncate_prompt_text(example.log, max(1, int(log_max_chars * share)))
+            log_budget = max(1, int(log_max_chars * log_shares[index]))
+            log_text = _truncate_prompt_text(example.log, log_budget)
             for piece in log_pieces(log_text):
                 if piece.meta:
                     parts.append(f"\n{piece.text}")
@@ -380,6 +396,35 @@ def example_shares(count: int, number: int) -> float:
     if count <= 1:
         return 1.0
     return 0.5 if number == 1 else 0.5 / (count - 1)
+
+
+def redistributed_shares(present: Sequence[bool]) -> list[float]:
+    """Перераспределить доли :func:`example_shares` между примерами, у которых есть данные."""
+    count = len(present)
+    if count == 0:
+        return []
+    weights = [example_shares(count, number) if has_data else 0.0
+               for number, has_data in enumerate(present, start=1)]
+    total = sum(weights)
+    if total <= 0.0:
+        return weights
+    return [weight / total for weight in weights]
+
+
+def distinct_trace_flags(traces: Sequence[str | None]) -> list[bool]:
+    """Для каждого примера — нужен ли ему собственный бюджет трейса (не пуст и не дубль 1-го)."""
+    if not traces:
+        return []
+    first_key = _trace_key(traces[0]) if traces[0] else ""
+    flags: list[bool] = []
+    for index, trace in enumerate(traces):
+        if not trace:
+            flags.append(False)
+        elif index > 0 and first_key and _trace_key(trace) == first_key:
+            flags.append(False)
+        else:
+            flags.append(True)
+    return flags
 
 
 def _trace_key(trace: str | None) -> str:
@@ -435,7 +480,7 @@ def build_launch_summary_prompt(
         if cluster.example_step_path:
             parts.append(f"Шаг теста: {cluster.example_step_path}")
         if cluster.example_message:
-            parts.append(f"Сообщение: {cluster.example_message}")
+            parts.append(f"Сообщение: {_truncate_message_text(cluster.example_message, None)}")
         if cluster.example_trace_snippet:
             trace = cluster.example_trace_snippet
             if len(trace) > 800:
@@ -446,6 +491,29 @@ def build_launch_summary_prompt(
         user_prompt="\n".join(parts),
         cluster_count=clustering_report.cluster_count,
     )
+
+
+def _limit_operation(operation: str) -> str:
+    """Ограничить строку «Операция теста» максимум ``MAX_OPERATION_IDS`` значениями."""
+    items = [part.strip() for part in operation.split(",") if part.strip()]
+    if len(items) <= MAX_OPERATION_IDS:
+        return operation
+    rest = len(items) - MAX_OPERATION_IDS
+    return f"{', '.join(items[:MAX_OPERATION_IDS])}, … и ещё {rest}"
+
+
+def _truncate_message_text(text: str, max_chars: int | None) -> str:
+    """Обрезать сообщение об ошибке по явному лимиту или аварийному потолку."""
+    if max_chars is not None and max_chars > 0:
+        return _truncate_prompt_text(text, max_chars)
+    if len(text) <= SAFETY_MESSAGE_MAX_CHARS:
+        return text
+    marker = f"\n...[обрезано: было {len(text)} символов]...\n"
+    available = max(0, SAFETY_MESSAGE_MAX_CHARS - len(marker))
+    head_len = available // 2
+    tail_len = available - head_len
+    tail = text[-tail_len:] if tail_len > 0 else ""
+    return f"{text[:head_len]}{marker}{tail}"
 
 
 def _truncate_prompt_text(text: str, max_chars: int | None) -> str:

@@ -24,8 +24,13 @@ _CANONICAL_CORRELATION_KEYS = {
     "operuid": "operUID",
     "rquid": "rqUID",
     "requestid": "requestId",
+    "request_id": "request_id",
     "correlationid": "correlationId",
+    "corrid": "corrId",
+    "corr": "corr",
     "traceid": "traceId",
+    "trace_id": "trace_id",
+    "traceparent": "traceparent",
 }
 _CORRELATION_KEY_PRIORITY = {
     key: index for index, key in enumerate(_CANONICAL_CORRELATION_KEYS)
