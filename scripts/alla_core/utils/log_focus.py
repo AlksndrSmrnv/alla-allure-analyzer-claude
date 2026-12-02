@@ -12,18 +12,26 @@
 from __future__ import annotations
 
 import heapq
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from alla_core.utils.log_events import SOURCE_MARK_RE, has_error_fields, iter_events
+from alla_core.utils.log_events import ERROR_LEVELS, SOURCE_MARK_RE, has_error_fields, iter_events
 
 FOCUS_NOTE = "[лог сокращён: отобраны блоки по связи с ошибкой, пропуски помечены]"
-CONTEXT_LINES = 2
+CONTEXT_LINES = 4
 ID_WEIGHT = 3.0
 ERROR_HINT_BONUS = 0.5
 MIN_FRAGMENT_CHARS = 80
 LINE_HEAD_CHARS = 120
+
+_JSON_LEVEL_KEYS = frozenset({"level", "loglevel", "severity", "lvl", "log_level"})
+_JSON_NON_ERROR_LEVELS = frozenset({
+    "INFO", "DEBUG", "TRACE", "WARN", "WARNING", "NOTICE", "FINE", "FINER", "FINEST", "VERBOSE",
+})
+_JSON_EXCEPTION_KEYS = frozenset({"exception", "stacktrace", "stack_trace", "stack", "throwable"})
+_JSON_OK_VALUES = frozenset({"", "null", "none", "nil", "ok", "success", "false", "0"})
 
 _SECTION_HEADER_RE = re.compile(r"^--- \[[^\]:\s][^\]:]*?: .+?\] ---$", re.MULTILINE)
 _BLOCK_SPLIT_RE = re.compile(r"\n[ \t]*\n")
@@ -34,6 +42,11 @@ _SKIPPED_MARKER_RE = re.compile(r"^\[… пропущено блоков: (?:\d+
 _ERROR_HINT_RE = re.compile(
     r"\b(?:ERROR|FATAL|SEVERE|CRITICAL)\b|\w(?:Exception|Error)\b|Caused by|Traceback"
     r"|\bfail(?:ed|ure)\b",
+    re.IGNORECASE,
+)
+_ERROR_FIELD_ANCHOR_RE = re.compile(
+    r"[A-Za-z0-9_]*(?:error|err|fault)_?(?:code|message|msg|text|description|desc|string)"
+    r"[\"']?\s*[:=>]",
     re.IGNORECASE,
 )
 _WORD_RE = re.compile(r"\b[^\W\d_]\w{2,}\b")
@@ -91,9 +104,21 @@ def error_tokens(text: str) -> dict[str, float]:
     return tokens
 
 
+_TRACE_CAUSE_LINE_RE = re.compile(
+    r"^\s*(?:Caused by:|E\s+\S|[A-Za-z_][\w.]*(?:Exception|Error|Throwable)\b(?::|\s|$))",
+)
+
+
 def selection_error_text(message: str | None, trace: str | None, correlation: str | None) -> str:
-    """Общий контекст отбора: сообщение, первые 20 строк трейса, известная корреляция."""
-    parts = [message or "", "\n".join((trace or "").splitlines()[:20]), correlation or ""]
+    """Общий контекст отбора: сообщение, первые 20 строк трейса + глубокие ``Caused by``/исключения, корреляция."""
+    trace_lines = (trace or "").splitlines()
+    picked: list[str] = list(trace_lines[:20])
+    extra_causes = [
+        line for line in trace_lines[20:]
+        if _TRACE_CAUSE_LINE_RE.match(line)
+    ]
+    picked.extend(extra_causes[-10:])
+    parts = [message or "", "\n".join(picked), correlation or ""]
     return "\n".join(part for part in parts if part)
 
 
@@ -192,8 +217,6 @@ def focus_log(
                 block_priority, in_non_error = _classify_block(piece, in_non_error=in_non_error)
                 originals[position] = piece
                 text = piece.strip("\n")
-                if len(text) > half_budget:
-                    text = _shrink_block(text, tokens, half_budget)
                 blocks.append(_Block(
                     section_index, position, text,
                     _block_score(piece, tokens, priority=block_priority),
@@ -203,6 +226,26 @@ def focus_log(
     non_gap_count = sum(1 for b in blocks if not b.gap)
     if len(raw_snippet) + non_gap_count * extra <= budget:
         return raw_snippet
+
+    base_overhead = _overhead(sections) + (len(footer) + 2 if footer else 0)
+    max_single = max(MIN_FRAGMENT_CHARS, budget - base_overhead - extra - 2)
+    capped_costs = {
+        b.position: min(len(b.text), half_budget) + 2 + extra
+        for b in blocks if not b.gap
+    }
+    for block in blocks:
+        if block.gap:
+            continue
+        # Считаем конкуренцию только с блоками не ниже нашего приоритета, чтобы пачка INFO
+        # (priority=0) не урезала единственный крупный ERROR-блок (priority=1) до half_budget.
+        other_cost = sum(
+            capped_costs[other.position]
+            for other in blocks
+            if not other.gap and other.position != block.position and other.priority >= block.priority
+        )
+        block_limit = min(max_single, max(half_budget, budget - base_overhead - extra - 2 - other_cost))
+        if len(block.text) > block_limit:
+            block.text = _shrink_block(block.text, tokens, block_limit)
 
     priority = _order_by_priority(blocks)
     chosen: list[_Block] = []
@@ -288,8 +331,28 @@ def _split_sections(snippet: str) -> list[tuple[str | None, list[str]]]:
     return sections
 
 
+def _expand_json_array_block(block: str) -> list[str]:
+    """Развернуть многострочный JSON-массив объектов (например, секцию ``журнал``) в
+    отдельные JSON-объекты, чтобы отбор не резал одну запись пополам построчно."""
+    stripped = block.strip()
+    if "\n" not in stripped or not (stripped.startswith("[") and stripped.endswith("]")):
+        return [block]
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return [block]
+    if not isinstance(parsed, list) or len(parsed) < 2 or not all(isinstance(x, dict) for x in parsed):
+        return [block]
+    return [json.dumps(item, ensure_ascii=False, indent=2) for item in parsed]
+
+
 def _split_blocks(body: str) -> list[str]:
-    return [block.strip("\n") for block in _BLOCK_SPLIT_RE.split(body) if block.strip()]
+    blocks: list[str] = []
+    for raw in _BLOCK_SPLIT_RE.split(body):
+        if not raw.strip():
+            continue
+        blocks.extend(_expand_json_array_block(raw.strip("\n")))
+    return blocks
 
 
 def _score(text: str, tokens: dict[str, float]) -> float:
@@ -297,6 +360,37 @@ def _score(text: str, tokens: dict[str, float]) -> float:
         return 0.0
     present = set(_WORD_RE.findall(text.lower())) | set(_ID_RE.findall(text.lower()))
     return sum(weight for token, weight in tokens.items() if token in present)
+
+
+def _classify_json_object(body: str) -> int | None:
+    """Приоритет многострочного JSON-объекта журнала: 1 — ошибка/поля ошибки, 0 — INFO/WARN/DEBUG."""
+    stripped = body.strip()
+    if "\n" not in stripped or not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if has_error_fields(stripped):
+        return 1
+    found_non_error_level = False
+    for key, val in obj.items():
+        kl = str(key).lower()
+        if kl in _JSON_LEVEL_KEYS and isinstance(val, str):
+            upper = val.strip().upper()
+            if upper in ERROR_LEVELS:
+                return 1
+            if upper in _JSON_NON_ERROR_LEVELS:
+                found_non_error_level = True
+        elif kl in _JSON_EXCEPTION_KEYS and val is not None:
+            if isinstance(val, str):
+                if val.strip().lower() not in _JSON_OK_VALUES:
+                    return 1
+            elif val:
+                return 1
+    return 0 if found_non_error_level else None
 
 
 def _classify_block(text: str, *, in_non_error: bool) -> tuple[int, bool]:
@@ -313,6 +407,9 @@ def _classify_block(text: str, *, in_non_error: bool) -> tuple[int, bool]:
         non_error = all(event.kind == "level" and not event.reports_error for event in events)
         tail_non_error = events[-1].kind == "level" and not events[-1].reports_error
         return (0 if non_error else 1), tail_non_error
+    json_priority = _classify_json_object(body)
+    if json_priority is not None:
+        return json_priority, False
     if in_non_error and not has_error_fields(body):
         return 0, True
     return 1, False
@@ -466,8 +563,9 @@ def _shrink_lines(text: str, tokens: dict[str, float], limit: int) -> str:
 def _fragment(text: str, tokens: dict[str, float], room: int) -> str:
     """Фрагмент длинного текста не длиннее ``room`` с пометками обрезки «…».
 
-    Берётся окно вокруг первого совпадения с ошибкой (или явной ошибки
-    приложения); начало строки — время, уровень, логгер — сохраняется.
+    Начало строки — время, уровень, логгер — сохраняется всегда (``head``); окно строится
+    вокруг первого значимого совпадения **после** ``head`` (приоритет у слов ошибки и
+    ``_ERROR_HINT_RE`` над корреляционными ID, которые обычно стоят в начале строки).
     """
     if room <= 0:
         return ""
@@ -475,12 +573,30 @@ def _fragment(text: str, tokens: dict[str, float], room: int) -> str:
         return text
     if room <= 4:
         return text[:room - 1] + "…"
-    lowered = text.lower()
-    hits = [lowered.find(token) for token in tokens if token in lowered]
-    hint = _ERROR_HINT_RE.search(text)
-    anchor = min(hits) if hits else (hint.start() if hint else 0)
     width = room - 1  # место под «…» в конце
     head = min(LINE_HEAD_CHARS, width // 4)
+    lowered = text.lower()
+    word_hits: list[int] = []
+    id_hits: list[int] = []
+    for token, weight in tokens.items():
+        pos = lowered.find(token, head)
+        if pos >= 0:
+            (id_hits if weight >= ID_WEIGHT else word_hits).append(pos)
+    hint = _ERROR_HINT_RE.search(text, head)
+    field_hint = _ERROR_FIELD_ANCHOR_RE.search(text, head)
+    # Приоритет якоря после head: слова ошибки теста > поля ошибки ответа > общий маркер
+    # уровня/исключения > корреляционный ID (он обычно уже есть в префиксе head).
+    if word_hits:
+        anchor = min(word_hits)
+    elif field_hint is not None:
+        anchor = field_hint.start()
+    elif hint is not None:
+        anchor = hint.start()
+    elif id_hits:
+        anchor = min(id_hits)
+    else:
+        # Фолбэк: совпадения в пределах префикса уже видны в ``head``.
+        anchor = 0
     start = max(0, anchor - width // 4)
     if start <= head:
         return text[:width] + "…"
@@ -584,7 +700,7 @@ class StreamingLogSelector:
         self._literal: list[tuple[str, str]] = []
         self._literal_chars = 0
         self._blocks: dict[int, _Block] = {}
-        self._priority: list[tuple[int, float, int]] = []
+        self._priority: list[tuple[int, float, int, int]] = []
         self._sources: dict[int, _RetainedSource] = {}
         self._body_chars = 0
         self._section = 0
@@ -632,10 +748,13 @@ class StreamingLogSelector:
             )
             self._position += 1
             self._blocks[block.position] = block
-            heapq.heappush(self._priority, (block.priority, block.score, -block.position))
+            edge_dist = min(source_position, len(texts) - 1 - source_position)
+            heapq.heappush(
+                self._priority, (block.priority, block.score, -edge_dist, -block.position)
+            )
             self._update_source(block, add=True)
             while self._blocks and self._render_size() > self.budget:
-                _priority, _score, negative_position = heapq.heappop(self._priority)
+                _priority, _score, _neg_edge, negative_position = heapq.heappop(self._priority)
                 removed = self._blocks.pop(-negative_position)
                 self._update_source(removed, add=False)
 

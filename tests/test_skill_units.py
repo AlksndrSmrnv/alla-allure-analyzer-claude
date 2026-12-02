@@ -377,7 +377,7 @@ def test_focus_log_prefers_error_blocks_over_noise_without_overlap() -> None:
 def test_focus_log_keeps_fragment_of_huge_error_line() -> None:
     line = (
         "2026-09-01 10:00:01 [ERROR] OrderController: request failed payload="
-        + "x" * 6000 + " OrderService: customer is null " + "y" * 3000
+        + "x" * 6000 + " OrderService: customer is null " + "y" * 7000
     )
     focused = focus_log("--- [файл: app.log] ---\n" + line, "OrderService customer", 8000)
 

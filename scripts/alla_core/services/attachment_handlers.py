@@ -24,6 +24,7 @@ import ijson
 
 from alla_core.models.testops import AttachmentMeta
 from alla_core.utils.log_events import (
+    LEVELS,
     LogEvent,
     is_log_text,
     iter_events,
@@ -283,6 +284,39 @@ class StructuredErrorLogHandler:
 # ---------------------------------------------------------------------------
 
 
+_WARN_LEVELS = frozenset({"WARN", "WARNING"})
+_PRE_ERROR_WARN_CONTEXT = 3
+_THREAD_BRACKET_RE = re.compile(r"\[([^\[\]=\n]{2,80})\]")
+_THREAD_NAME_HINT_RE = re.compile(r"(?:thread|worker|exec|pool|task|nio|grpc|kafka|http|reactor)", re.IGNORECASE)
+# Только явные поля id/корреляции (отдельные id/uid/trace/corr, snake_case *_id и camelCase *Id/*Uid),
+# без ложного срабатывания на обычные слова вроде «invalid:», «valid=false», «paid=true».
+_ANY_ID_FIELD_RE = re.compile(
+    r"(?:"
+    r"\b(?:[a-zA-Z0-9_]*_(?:u?id|trace|corr)|(?:u?id|trace|corr))\b"
+    r"|\b[a-z][a-z0-9]*(?:UID|Uid|ID|Id|Trace|Corr)\b"
+    r")\s*[:=]"
+)
+
+
+def _event_thread_token(event: LogEvent) -> str | None:
+    """Конкретное имя потока из первой строки записи (``[http-nio-8080-exec-7]``, ``[exec-1]``…).
+
+    Требует цифру и поток-подсказку, исключая общие имена логгеров вроде ``[worker]``/``[gw]``,
+    уровни логирования и MDC (содержит ``=``). Используется только для спасения без-MDC
+    ``ERROR``, идущего сразу за своей записью в том же потоке.
+    """
+    if not event.lines:
+        return None
+    head = event.lines[0][:240]
+    for match in _THREAD_BRACKET_RE.finditer(head):
+        token = match.group(1).strip()
+        if not token or token.upper() in LEVELS or " " in token:
+            continue
+        if any(ch.isdigit() for ch in token) and _THREAD_NAME_HINT_RE.search(token):
+            return token
+    return None
+
+
 def _get_parsed_events(ctx: AttachmentContext) -> list[LogEvent]:
     """События лога с кэшированием на ``ctx`` в рамках одного прохода."""
     if ctx.parsed_events is None:
@@ -292,28 +326,78 @@ def _get_parsed_events(ctx: AttachmentContext) -> list[LogEvent]:
 
 
 def _get_own_events(ctx: AttachmentContext) -> tuple[list[LogEvent], int]:
-    """События своей операции и число чужих (кэшируются на ``ctx``)."""
+    """События своей операции и число чужих (кэшируются на ``ctx``).
+
+    Если за записью своей операции в том же потоке в пределах 2 событий идёт ``ERROR``/стек
+    без MDC и без чужих id операций — он тоже включается в события своей операции.
+    """
     if ctx.own_events is None:
         ids = ctx.operation_ids or frozenset()
         own: list[LogEvent] = []
         foreign = 0
+        last_own_thread: str | None = None
+        since_own = 0
         for event in _get_parsed_events(ctx):
             if not event.text.strip():
                 continue
             if belongs_to_operation(event.text, ids, ctx.operation_keys):
                 own.append(event)
+                last_own_thread = _event_thread_token(event)
+                since_own = 0
             else:
+                ev_thread = _event_thread_token(event)
+                if (
+                    event.reports_error
+                    and last_own_thread is not None
+                    and since_own < 2
+                    and ev_thread == last_own_thread
+                    and not operation_ids(event.text, ctx.operation_keys)
+                    and not _ANY_ID_FIELD_RE.search(event.text)
+                ):
+                    own.append(event)
+                    since_own += 1
+                    continue
+                if ev_thread is not None and ev_thread == last_own_thread:
+                    if operation_ids(event.text, ctx.operation_keys) or _ANY_ID_FIELD_RE.search(event.text):
+                        last_own_thread = None
+                    else:
+                        since_own += 1
                 foreign += 1
         ctx.own_events = own
         ctx.foreign_events = foreign
     return ctx.own_events, ctx.foreign_events
 
 
+def _error_events_with_warn_context(parsed: list[LogEvent]) -> list[LogEvent]:
+    """События-ошибки плюс до ``_PRE_ERROR_WARN_CONTEXT`` предшествующих ``WARN`` перед ошибкой.
+
+    Если в логе нет ни одного ``reports_error``, возвращает пустой список (логи без ошибок
+    по-прежнему не попадают в задание).
+    """
+    error_indices = [idx for idx, event in enumerate(parsed) if event.reports_error]
+    if not error_indices:
+        return []
+    keep: set[int] = set(error_indices)
+    for idx in error_indices:
+        warn_added = 0
+        for prev in range(idx - 1, max(-1, idx - _PRE_ERROR_WARN_CONTEXT - 2), -1):
+            candidate = parsed[prev]
+            if candidate.reports_error:
+                break
+            if candidate.kind == "level" and (candidate.level or "").upper() in _WARN_LEVELS:
+                keep.add(prev)
+                warn_added += 1
+                if warn_added >= _PRE_ERROR_WARN_CONTEXT:
+                    break
+    return [parsed[idx] for idx in sorted(keep)]
+
+
 @dataclass
 class ErrorBlocksHandler:
     """Извлекает события из текстовых вложений, JSON-логов строками и массивом.
 
-    Из обычного лога (без id операций) берутся только события-ошибки (:func:`error_events`).
+    Из обычного лога (без id операций) берутся события-ошибки (:func:`error_events`) и
+    ближайшие предшествующие ``WARN`` перед ними (если ошибки есть).
     Из общего лога сервиса (``ctx.operation_ids is not None``) берутся записи операции теста
     любого уровня (только по своим id; при переполнении лимита :mod:`alla_core.utils.log_focus`
     держит приоритет ошибок). Каждый блок начинается пометкой строк источника
@@ -335,7 +419,7 @@ class ErrorBlocksHandler:
         if ctx.operation_ids is not None:
             events, foreign = _get_own_events(ctx)
         else:
-            events = [event for event in _get_parsed_events(ctx) if event.reports_error]
+            events = _error_events_with_warn_context(_get_parsed_events(ctx))
         blocks = render_event_blocks(events)
         if not blocks.strip():
             if foreign:

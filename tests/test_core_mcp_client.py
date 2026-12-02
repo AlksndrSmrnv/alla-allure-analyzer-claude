@@ -1474,11 +1474,13 @@ def test_utf8_text_attachment_truncation_never_splits_multibyte_char(
         assert text.startswith(decoded)
 
 
-def test_large_multiline_text_log_preserves_prefix_and_line_numbering_under_cap(
+def test_large_multiline_text_log_preserves_head_tail_and_line_numbering_under_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Многострочный лог сверх лимита режется безопасно по UTF-8 от начала файла, сохраняя
-    точную нумерацию строк источника (отбор head+tail делает focus_log после нумерации)."""
+    """Многострочный лог сверх лимита сохраняет head+tail (безопасно по UTF-8) и
+    точную нумерацию строк хвоста через маркер пропуска в ``iter_events``."""
+    from alla_core.utils.log_events import iter_events
+
     fixture = default_launch()
     lines = ["2026-10-14 10:00:00 INFO startup banner line"]
     lines += [f"2026-10-14 10:01:{i % 60:02d} INFO кириллица #{i:04d} " + "а" * 40 for i in range(120)]
@@ -1494,8 +1496,11 @@ def test_large_multiline_text_log_preserves_prefix_and_line_numbering_under_cap(
     capped = _run(_settings(logs_max_attachment_bytes=4096), action)
     assert len(capped) <= 4096
     decoded = capped.decode("utf-8")
-    assert full_text.startswith(decoded)
     assert "startup banner line" in decoded
+    assert "final crash: DB pool exhausted" in decoded
+    events = list(iter_events(decoded))
+    crash = next(ev for ev in events if "final crash: DB pool exhausted" in ev.text)
+    assert crash.first_line == len(lines)  # 122 — исходный номер строки в файле!
 
 
 def test_binary_attachment_with_explicit_max_bytes_keeps_exact_slice(

@@ -482,7 +482,9 @@ def _remember_locked(
             # Признак проверяется, только когда он сохраняется: у обновляемой
             # записи без нового ПРИЗНАКА эту ошибку узнает подтверждённая сигнатура.
             fingerprint = given.fingerprint or str(entry.get("fingerprint") or "")
-            errors.extend(_fingerprint_errors(fingerprint, paths.evidence(file_id)))
+            errors.extend(_fingerprint_errors(
+                fingerprint, paths.evidence(file_id), paths.sources(file_id),
+            ))
         else:
             fingerprint = record.error_example
         title = given.title
@@ -515,7 +517,7 @@ def _remember_locked(
     assert given.category is not None
     signature = str(entry["signature"])
     tests = entry_tests(run, entry)
-    haystack = normalize_fp(ws.read_text(paths.evidence(file_id)))
+    haystack = normalize_fp(_evidence_text(paths.evidence(file_id), paths.sources(file_id)))
 
     def confirmed_here(candidate: KBRecord) -> bool:
         """Запись уже точно узнаёт эту ошибку: по сигнатуре или, после смены версии, по тесту."""
@@ -771,7 +773,27 @@ def _blocked(paths: ws.RunPaths, entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _fingerprint_errors(fingerprint: str, evidence_path: Path) -> list[str]:
+def _evidence_text(evidence_path: Path, sources_path: Path | None = None) -> str:
+    """Текст данных кластера: ``evidence/NN.txt`` плюс дочитанные куски из ``NN.sources.json``
+    (``evidence/NN.txt`` после ``prepare`` остаётся неизменным для ``kb``/``known_issues``)."""
+    parts = [evidence_path.read_text(encoding="utf-8")]
+    if sources_path is not None and sources_path.is_file():
+        from alla_skill_lib.sources import load_registry
+
+        sources = load_registry(sources_path)
+        if sources:
+            for record in sources.values():
+                text = str(record.get("text") or "")
+                if text:
+                    parts.append(text)
+    return "\n".join(parts)
+
+
+def _fingerprint_errors(
+    fingerprint: str,
+    evidence_path: Path,
+    sources_path: Path | None = None,
+) -> list[str]:
     lines = fingerprint_lines(fingerprint)
     if not lines:
         return ["нет признака ошибки — добавь «ПРИЗНАК:» (1–3 строки из текста ошибки или лога)"]
@@ -780,7 +802,7 @@ def _fingerprint_errors(fingerprint: str, evidence_path: Path) -> list[str]:
         errors.append(f"в «ПРИЗНАК:» больше {MAX_FINGERPRINT_LINES} строк — оставь самые характерные")
     if secret_lines(fingerprint):
         return [*errors, "строка признака похожа на секрет, её нельзя коммитить"]
-    evidence = evidence_path.read_text(encoding="utf-8")
+    evidence = _evidence_text(evidence_path, sources_path)
     for line in missing_fingerprint_lines(fingerprint, evidence):
         errors.append(
             f"строки признака нет в данных кластера: «{line[:120]}» — скопируй её дословно "

@@ -53,7 +53,7 @@ class Settings:
     detail_concurrency: int = 10
     logs_concurrency: int = 5
     logs_max_attachment_bytes: int = 10 * 1024 * 1024
-    logs_max_snippet_chars: int = 64 * 1024
+    logs_max_snippet_chars: int = 128 * 1024
     clustering_threshold: float = 0.60
     logs_clustering_weight: float = 0.15
     clustering_step_strict_threshold: float = 0.95
@@ -61,7 +61,7 @@ class Settings:
     clustering_resource_gate: bool = True
     llm_prompt_message_max_chars: int = 0
     llm_prompt_trace_max_chars: int = 2000
-    llm_prompt_log_max_chars: int = 8000
+    llm_prompt_log_max_chars: int = 20_000
     retry_max_detail_requests: int = 200
     images_per_problem: int = 3
     images_max_bytes: int = 5 * 1024 * 1024

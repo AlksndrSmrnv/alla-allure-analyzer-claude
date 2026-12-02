@@ -582,6 +582,12 @@ def _pg_continuation(current: LogEvent | None, line: str) -> bool:
     return head is not None and head.group("pid") == cont.group("pid")
 
 
+ATTACHMENT_GAP_MARKER_FMT = "[... вложение обрезано при скачивании: пропущено строк {lines} ...]"
+ATTACHMENT_GAP_RE = re.compile(
+    r"^\[\.\.\. вложение обрезано при скачивании: пропущено строк (?P<lines>\d+) \.\.\.\]$"
+)
+
+
 def iter_events(text: str) -> Iterator[LogEvent]:
     """События лога по порядку; каждая строка принадлежит ровно одному событию.
 
@@ -592,7 +598,7 @@ def iter_events(text: str) -> Iterator[LogEvent]:
     продолжение (:func:`_continues`), всё равно начинает запись — как до сборщика. Своих
     записей нет — запись начинает каждая строка вывода, кроме продолжений. Запись, которую
     начало время сборщика, показывается с префиксом: другого времени у неё нет. Номера строк —
-    прежние.
+    прежние (при вставке маркера обрезки head+tail смещение учитывает пропущенные строки).
     """
     lines = text.splitlines()
     prefixes = _collector_prefixes(lines)
@@ -600,8 +606,17 @@ def iter_events(text: str) -> Iterator[LogEvent]:
     own = prefixes is None or any(
         _start(rest)[0] is not None or _json_record(rest) is not None for rest in body)
     current: LogEvent | None = None
+    line_offset = 0
     for index, rest in enumerate(body):
-        number = index + 1
+        raw_stripped = lines[index].strip()
+        gap_match = ATTACHMENT_GAP_RE.fullmatch(raw_stripped)
+        if gap_match is not None:
+            if current is not None:
+                yield current
+                current = None
+            line_offset += max(0, int(gap_match.group("lines")) - 1)
+            continue
+        number = index + 1 + line_offset
         clean_rest = _strip_ansi(rest)
         line = _strip_ansi(rest if own else lines[index])
         if _pg_continuation(current, clean_rest):

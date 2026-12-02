@@ -174,6 +174,10 @@ class RunPaths:
         """Реестр источников задания кластера (``S1``, ``S2``…), см. ``sources.py``."""
         return self.root / "evidence" / f"{file_id}.sources.json"
 
+    def logs_store(self, file_id: str) -> Path:
+        """Архив полного лога показанных тестов кластера для ``alla_skill.py log``."""
+        return self.root / "evidence" / f"{file_id}.logs.json"
+
     def proposal(self, file_id: str) -> Path:
         return self.root / "proposals" / f"{file_id}.md"
 

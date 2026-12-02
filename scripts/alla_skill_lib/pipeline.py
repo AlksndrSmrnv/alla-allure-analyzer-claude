@@ -25,7 +25,9 @@ from alla_core.services.log_extraction_service import (
 from alla_core.services.retry_linking import retry_warnings
 from alla_core.services.triage_service import TriageService, fetch_warnings
 
+from alla_skill_lib.cluster_task import select_log_source, shown_tests
 from alla_skill_lib.images import StagedImage, fetch_images, plan_images
+from alla_skill_lib.log_drilldown import MAX_FULL_LOG_CHARS_PER_TEST
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,9 @@ class LaunchData:
     warnings: list[str] = field(default_factory=list)
     # Скриншоты тестов-примеров во временной папке: id результата → файл.
     images: dict[int, StagedImage] = field(default_factory=dict)
+    # Полные отфильтрованные по операции логи показанных тестов, чьи ``log_snippet``
+    # обрезались в StreamingLogSelector (> logs_max_snippet_chars): id результата → текст.
+    full_logs: dict[int, str] = field(default_factory=dict)
     # Проект TestOps, в котором найден прогон (явный, из настроек или автоопределённый).
     project_id: int | None = None
 
@@ -114,6 +119,46 @@ async def collect_launch(
         if triage.failed_tests:
             say(f"Кластеризую {len(triage.failed_tests)} падений…")
         clustering = cluster_failures(launch_id, triage, settings)
+        full_logs: dict[int, str] = {}
+        if clustering is not None:
+            tests_by_id = {test.test_result_id: test for test in triage.failed_tests}
+            truncated_shown = []
+            seen_ids: set[int] = set()
+            for cluster in clustering.clusters:
+                log_src = select_log_source(cluster, tests_by_id)
+                snippet = log_src.log_snippet if log_src is not None else None
+                for test in shown_tests(cluster, tests_by_id, snippet):
+                    if test.log_selection_truncated and test.test_result_id not in seen_ids:
+                        seen_ids.add(test.test_result_id)
+                        truncated_shown.append(
+                            test.model_copy(update={
+                                "log_snippet": None,
+                                "log_attachments": [],
+                                "log_selection_truncated": False,
+                                "foreign_log_events": 0,
+                                "operation_ids": [],
+                                "operation_logs": [],
+                            })
+                        )
+            if truncated_shown:
+                say(f"Сохраняю полные логи усечённых примеров: {len(truncated_shown)}…")
+                full_service = LogExtractionService(
+                    client,
+                    LogExtractionConfig(
+                        concurrency=settings.logs_concurrency,
+                        max_snippet_chars=MAX_FULL_LOG_CHARS_PER_TEST,
+                        operation_id_keys=settings.operation_keys,
+                    ),
+                )
+                try:
+                    await full_service.enrich_with_logs(truncated_shown)
+                    for clone in truncated_shown:
+                        if clone.log_snippet:
+                            full_logs[clone.test_result_id] = clone.log_snippet
+                except Exception as exc:
+                    if is_fatal_testops_error(exc):
+                        raise
+                    logger.warning("Полные логи для дочита не сохранены: %s", exc)
         images: dict[int, StagedImage] = {}
         plan = plan_images(clustering.clusters, {
             test.test_result_id: test for test in triage.failed_tests
@@ -130,6 +175,7 @@ async def collect_launch(
         clustering=clustering,
         warnings=warnings,
         images=images,
+        full_logs=full_logs,
         project_id=resolved_project,
     )
 

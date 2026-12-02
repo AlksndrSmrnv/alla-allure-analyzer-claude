@@ -18,7 +18,8 @@ paths:
 ## Команды
 
 `prepare <id|URL> [--fresh]`, `next [run_dir | --run DIR] [--workers N | --serial]`,
-`verify N [N…] --run DIR`, `skip N --run DIR`, `check`, `clean`,
+`verify N [N…] --run DIR`, `log N --run DIR [--search … | --lines A-B | --around S…]`,
+`skip N --run DIR`, `check`, `clean`,
 `review [run_dir | --run DIR] [--no-model]`,
 `apply N --run DIR [--yes --diff ХЭШ] [--repeat]`, `revert N --run DIR`,
 `remember N [N…] --run DIR [--entry ID] [--from-analysis | --from-extension ИМЯ]` (несколько

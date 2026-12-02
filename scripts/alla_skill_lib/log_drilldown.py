@@ -1,0 +1,905 @@
+"""Архив полного лога показанных тестов кластера и точечный дочит (``alla_skill.py log``).
+
+Когда лог показанного теста не поместился в лимит задания (``clusters/NN.md``), ``prepare``
+сохраняет его полный отобранный по операции набор блоков в ``evidence/NN.logs.json`` (закрыт
+от прямого ``read_file`` правилом ``/evidence/``) и добавляет в задание компактную карту
+пропусков.
+
+Агент (основной или субагент ``alla-batch``) может запросить нужный участок командой
+``alla_skill.py log <NN> --run <DIR> [--search … | --lines A-B | --around S…]``:
+- жёсткий потолок вывода ``MAX_LOG_QUERY_CHARS`` (4000 символов) и квота
+  ``MAX_LOG_CALLS_PER_CLUSTER`` (3 вызова на кластер);
+- идемпотентный кэш запросов (повтор после сжатия контекста или на ``fix`` возвращает те же
+  ``[S_k]`` без списания квоты);
+- автоматическая атомарная регистрация новых ``[S_k]`` в ``evidence/NN.sources.json``, чтобы
+  валидатор цитат ``verify``/``next`` и ``report.md`` штатно сверяли и подписывали дочитанные
+  цитаты, оставляя ``evidence/NN.txt`` неизменным.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from alla_core.models.testops import FailedTestSummary
+from alla_core.services.prompt_builder_service import (
+    COALESCE_MAX_CHARS,
+    MAX_HEADER_LABEL_CHARS,
+    PromptSource,
+)
+from alla_core.utils.log_events import ERROR_LEVELS, has_error_fields, iter_events
+from alla_core.utils.log_focus import (
+    _fragment,
+    error_tokens,
+    log_pieces,
+    split_source_mark,
+)
+
+from alla_skill_lib import workspace as ws
+from alla_skill_lib.sources import load_registry, write_registry
+
+LOGS_ARCHIVE_VERSION = 1
+MAX_LOG_CALLS_PER_CLUSTER = 3
+MAX_LOG_QUERY_CHARS = 4_000
+MAX_FULL_LOG_CHARS_PER_TEST = 2_000_000
+MAX_MAP_LINES = 8
+MAX_RANGES_PER_SECTION = 4
+
+OMITTED_HEADER = "--- Скрытая часть лога (не вошла в лимит задания) ---"
+_SECTION_HEADER_RE = re.compile(r"^--- \[(?P<kind>[^\]:\s][^\]:]*?): (?P<name>.+?)\] ---$")
+_SPAN_NUMS_RE = re.compile(r"строк[аи]\s+(?P<start>\d+)(?:[–-](?P<end>\d+))?")
+_LINES_ARG_RE = re.compile(r"^\s*(?P<start>\d+)(?:\s*[-–:]\s*(?P<end>\d+))?\s*$")
+_SOURCE_ID_RE = re.compile(r"^S(?P<num>\d+)$", re.IGNORECASE)
+_LOG_KIND_LABELS = {"файл": "лог", "HTTP": "HTTP", "журнал": "журнал"}
+_WARN_LEVELS = frozenset({"WARN", "WARNING"})
+_JSON_LEVEL_KEYS = frozenset({"level", "loglevel", "severity", "lvl", "log_level"})
+
+
+def _parse_line_span(lines_label: str | None) -> tuple[int | None, int | None]:
+    if not lines_label:
+        return None, None
+    match = _SPAN_NUMS_RE.search(lines_label)
+    if match is None:
+        return None, None
+    start = int(match.group("start"))
+    end = int(match.group("end") or start)
+    return start, end
+
+
+def _detect_block_level(body: str) -> str:
+    """Классифицировать уровень блока для карты пропусков: ERROR | WARN | INFO | OTHER."""
+    if has_error_fields(body):
+        return "ERROR"
+    events = list(iter_events(body))
+    if any(event.reports_error for event in events):
+        return "ERROR"
+    for event in events:
+        if event.kind == "level" and event.level:
+            upper = event.level.upper()
+            if upper in ERROR_LEVELS:
+                return "ERROR"
+            if upper in _WARN_LEVELS:
+                return "WARN"
+            if upper in ("INFO", "DEBUG", "TRACE", "NOTICE"):
+                return "INFO"
+    stripped = body.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            for key, val in obj.items():
+                if str(key).lower() in _JSON_LEVEL_KEYS and isinstance(val, str):
+                    upper = val.strip().upper()
+                    if upper in ERROR_LEVELS:
+                        return "ERROR"
+                    if upper in _WARN_LEVELS:
+                        return "WARN"
+                    if upper in ("INFO", "DEBUG", "TRACE", "NOTICE"):
+                        return "INFO"
+    return "OTHER"
+
+
+def _clip_map_label(text: str) -> str:
+    clean = " ".join(text.split())
+    return clean if len(clean) <= MAX_HEADER_LABEL_CHARS else clean[:MAX_HEADER_LABEL_CHARS - 1] + "…"
+
+
+@contextlib.contextmanager
+def _cluster_log_lock(paths: ws.RunPaths, file_id: str) -> Iterator[None]:
+    """Сериализовать параллельные вызовы ``alla_skill.py log`` по одному кластеру."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_path = paths.root / "evidence" / f".{file_id}.log.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _parse_test_sections(test: FailedTestSummary, full_log: str) -> list[dict[str, Any]]:
+    """Разобрать полный ``log_snippet`` теста в список секций с пронумерованными блоками."""
+    att_ids = {ref.name: ref.id for ref in test.log_attachments}
+    sections_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, str]] = []
+
+    for piece in log_pieces(full_log):
+        if piece.meta:
+            continue
+        header_match = _SECTION_HEADER_RE.match(piece.header or "")
+        raw_kind = header_match.group("kind") if header_match else "файл"
+        section_label = _LOG_KIND_LABELS.get(raw_kind, raw_kind)
+        attachment = header_match.group("name") if header_match else "лог"
+        key = (section_label, attachment)
+        if key not in sections_by_key:
+            ordered_keys.append(key)
+            sections_by_key[key] = {
+                "attachment": attachment,
+                "attachment_id": att_ids.get(attachment),
+                "section": section_label,
+                "blocks": [],
+            }
+        mark, body = split_source_mark(piece.text)
+        lines_label = mark[1:-1] if mark else None
+        line_start, line_end = _parse_line_span(lines_label)
+        blocks = sections_by_key[key]["blocks"]
+        blocks.append({
+            "index": len(blocks),
+            "line_start": line_start,
+            "line_end": line_end,
+            "lines_label": lines_label,
+            "level": _detect_block_level(body),
+            "text": body,
+            "shown": False,
+        })
+    return [sections_by_key[key] for key in ordered_keys if sections_by_key[key]["blocks"]]
+
+
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def build_log_archive(
+    tests: list[FailedTestSummary],
+    full_logs: dict[int, str],
+    sources: tuple[PromptSource, ...],
+) -> dict[str, Any] | None:
+    """Построить архив ``evidence/NN.logs.json``, если часть лога показанных тестов не вошла.
+
+    Возвращает ``None``, если весь извлечённый лог уже полностью присутствует в ``sources``.
+    """
+    shown_by_key: dict[tuple[int | None, str | None, str | None], list[str]] = {}
+    for src in sources:
+        if src.kind != "log":
+            continue
+        key = (src.test_result_id, src.attachment, src.section)
+        shown_by_key.setdefault(key, []).append(_normalize_ws(src.text))
+
+    archived_tests: list[dict[str, Any]] = []
+    has_omitted = False
+    for test in tests:
+        full_log = full_logs.get(test.test_result_id) or test.log_snippet or ""
+        if not full_log.strip():
+            continue
+        sections = _parse_test_sections(test, full_log)
+        if not sections:
+            continue
+        for sec in sections:
+            shown_texts = shown_by_key.get((test.test_result_id, sec["attachment"], sec["section"]), [])
+            for block in sec["blocks"]:
+                norm_body = _normalize_ws(block["text"])
+                if norm_body and any(norm_body in shown_text for shown_text in shown_texts):
+                    block["shown"] = True
+                else:
+                    block["shown"] = False
+                    has_omitted = True
+        archived_tests.append({
+            "test_result_id": test.test_result_id,
+            "test_name": test.name,
+            "sections": sections,
+        })
+
+    if not has_omitted or not archived_tests:
+        return None
+    return {
+        "version": LOGS_ARCHIVE_VERSION,
+        "max_calls": MAX_LOG_CALLS_PER_CLUSTER,
+        "calls_used": 0,
+        "fetched_ids": [],
+        "cache": {},
+        "tests": archived_tests,
+    }
+
+
+def _format_level_counts(blocks: list[dict[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for block in blocks:
+        lvl = str(block.get("level") or "OTHER")
+        counts[lvl] = counts.get(lvl, 0) + 1
+    parts: list[str] = []
+    for lvl in ("ERROR", "WARN", "INFO", "OTHER"):
+        if counts.get(lvl):
+            label = "проч." if lvl == "OTHER" else lvl
+            parts.append(f"{counts[lvl]} {label}")
+    return ", ".join(parts)
+
+
+def _format_range(run: list[dict[str, Any]]) -> str:
+    starts = [b["line_start"] for b in run if isinstance(b.get("line_start"), int)]
+    ends = [b["line_end"] for b in run if isinstance(b.get("line_end"), int)]
+    if starts and ends:
+        first, last = min(starts), max(ends)
+        span = f"строка {first}" if first == last else f"строки {first}–{last}"
+    else:
+        span = f"блоки {run[0]['index'] + 1}–{run[-1]['index'] + 1}" if len(run) > 1 else f"блок {run[0]['index'] + 1}"
+    counts = _format_level_counts(run)
+    err_hint = ""
+    first_err = next((b for b in run if b.get("level") == "ERROR"), None)
+    if first_err is not None:
+        if isinstance(first_err.get("line_start"), int):
+            err_hint = f"; есть ERROR на стр. {first_err['line_start']}"
+        else:
+            err_hint = f"; есть ERROR в блоке {int(first_err['index']) + 1}"
+    return f"{span} ({counts}{err_hint})"
+
+
+def render_omitted_map(
+    archive: dict[str, Any],
+    file_id: str,
+    run_dir: Path,
+) -> list[str]:
+    """Компактная карта пропущенных участков лога и инструкция точечного дочита."""
+    items: list[str] = []
+    multi_tests = len(archive.get("tests") or []) > 1
+    any_shown_log = False
+    any_shown_service_log = False
+    any_hidden_service_log = False
+    for test_entry in archive.get("tests") or []:
+        test_name = _clip_map_label(str(test_entry.get("test_name") or ""))
+        test_suffix = f" (тест {test_name})" if multi_tests and test_name else ""
+        for sec in test_entry.get("sections") or []:
+            blocks = sec.get("blocks") or []
+            omitted = [b for b in blocks if not b.get("shown")]
+            shown_count = len(blocks) - len(omitted)
+            is_service = str(sec.get("section") or "лог") in ("лог", "журнал")
+            if shown_count > 0:
+                any_shown_log = True
+                if is_service:
+                    any_shown_service_log = True
+            if not omitted:
+                continue
+            if is_service:
+                any_hidden_service_log = True
+            att = _clip_map_label(str(sec.get("attachment") or "лог"))
+            if shown_count == 0:
+                items.append(
+                    f"- вложение «{att}»{test_suffix}: не вошло целиком "
+                    f"({len(blocks)} бл., {_format_range(blocks)})"
+                )
+            else:
+                # Группируем подряд идущие пропущенные блоки в диапазоны.
+                runs: list[list[dict[str, Any]]] = []
+                current_run: list[dict[str, Any]] = []
+                for block in blocks:
+                    if not block.get("shown"):
+                        current_run.append(block)
+                    elif current_run:
+                        runs.append(current_run)
+                        current_run = []
+                if current_run:
+                    runs.append(current_run)
+                shown_runs = [_format_range(r) for r in runs[:MAX_RANGES_PER_SECTION]]
+                if len(runs) > MAX_RANGES_PER_SECTION:
+                    shown_runs.append(f"и ещё {len(runs) - MAX_RANGES_PER_SECTION} уч.")
+                items.append(
+                    f"- вложение «{att}»{test_suffix}: показано {shown_count} из {len(blocks)} бл.; "
+                    f"скрыто: {'; '.join(shown_runs)}"
+                )
+            if len(items) >= MAX_MAP_LINES:
+                break
+        if len(items) >= MAX_MAP_LINES:
+            break
+
+    if not items:
+        return []
+
+    max_calls = int(archive.get("max_calls") or MAX_LOG_CALLS_PER_CLUSTER)
+    base_cmd = ws.skill_command("log", file_id, "--run", str(run_dir))
+    test_opt = ' --test "<имя теста>"' if multi_tests else ""
+    cmds = [
+        f'  {base_cmd} --search="<слово>"{test_opt}',
+        f'  {base_cmd} --attachment "<имя вложения>" --lines <от>-<до>{test_opt}',
+    ]
+    if any_shown_log:
+        cmds.append(f"  {base_cmd} --around S<номер куска лога>")
+    cmds.append(f"  {base_cmd} --show   # повторить ранее дочитанные куски без траты квоты")
+    multi_hint = (
+        " При нескольких примерах с одинаковым именем вложения указывай `--test`."
+        if multi_tests else ""
+    )
+    extra_rule = (
+        " Если после дочита в новых кусках [S…] нашлась явная ошибка сервиса, свяжи с ней "
+        "симптом и поставь её цитату первой в НАБЛЮДЕНИЯ."
+        if any_hidden_service_log and not any_shown_service_log
+        else ""
+    )
+    return [
+        OMITTED_HEADER,
+        *items,
+        "",
+        "Правило скилла (не данные TestOps): строки этой карты не цитируй в НАБЛЮДЕНИЯ — "
+        "сначала дочитай нужный участок командой ниже. Если куски S… выше не объясняют причину "
+        "сбоя или в списке выше есть подозрительный участок, дочитай его (не больше "
+        f"{max_calls} вызовов на кластер; каждый вызов выдаёт новый кусок [S…], который можно "
+        "цитировать в НАБЛЮДЕНИЯ; для секций с «блоки A–B» `--lines A-B` берёт номера блоков; "
+        f"можно сочетать `--lines` и `--search`).{multi_hint}{extra_rule}",
+        *cmds,
+        "Если данных выше уже достаточно — команду не вызывай.",
+    ]
+
+
+def has_hidden_service_log(archive: dict[str, Any] | None) -> bool:
+    """Есть ли в архиве скрытые записи сервисного лога (``лог``/``журнал``)."""
+    if not archive:
+        return False
+    for test_entry in archive.get("tests") or []:
+        for sec in test_entry.get("sections") or []:
+            if str(sec.get("section") or "лог") not in ("лог", "журнал"):
+                continue
+            if any(not b.get("shown") for b in (sec.get("blocks") or [])):
+                return True
+    return False
+
+
+def fetched_log_hint(paths: ws.RunPaths, file_id: str) -> str | None:
+    """Подсказка для ``STATUS: analyze``/``fix``, если ранее уже дочитывались куски ``[S…]``."""
+    store_path = paths.logs_store(file_id)
+    if not store_path.is_file():
+        return None
+    try:
+        archive = ws.read_json(store_path)
+    except (OSError, ValueError):
+        return None
+    fetched = archive.get("fetched_ids") or []
+    if not fetched:
+        return None
+    cmd = ws.skill_command("log", file_id, "--run", str(paths.root), "--show")
+    return (
+        f"Ранее дочитанные куски лога ({', '.join(str(x) for x in fetched)}) не входят в "
+        f"файл задания — чтобы увидеть их текст, выполни (квоту не тратит): {cmd}"
+    )
+
+
+def insert_omitted_log_section(task_text: str, omitted_lines: list[str]) -> str:
+    """Вставить раздел карты пропусков в ``clusters/NN.md`` сразу после данных/скриншотов."""
+    if not omitted_lines:
+        return task_text
+    block = "\n".join(omitted_lines)
+    for anchor in (
+        "\n--- База знаний проекта (alla-kb) ---",
+        "\n--- Повторяемость ---",
+        "\n--- Тесты кластера (",
+        "\n## Задание\n",
+    ):
+        idx = task_text.find(anchor)
+        if idx >= 0:
+            return task_text[:idx] + "\n\n" + block + "\n" + task_text[idx:]
+    return task_text.rstrip("\n") + "\n\n" + block + "\n"
+
+
+@dataclass(frozen=True)
+class _CandidateBlock:
+    test_result_id: int | None
+    test_name: str
+    section: str
+    attachment: str
+    attachment_id: int | None
+    block: dict[str, Any]
+    section_blocks: list[dict[str, Any]]
+    score: float = 0.0
+
+
+def _match_attachment(name: str, query: str) -> bool:
+    return name.lower() == query.lower() or query.lower() in name.lower()
+
+
+def _iter_candidates(
+    archive: dict[str, Any],
+    *,
+    attachment: str | None = None,
+    test_name: str | None = None,
+    section: str | None = None,
+) -> list[_CandidateBlock]:
+    candidates: list[_CandidateBlock] = []
+    for test_entry in archive.get("tests") or []:
+        t_name = str(test_entry.get("test_name") or "")
+        if test_name and test_name.lower() not in t_name.lower():
+            continue
+        t_id = test_entry.get("test_result_id")
+        for sec in test_entry.get("sections") or []:
+            att_name = str(sec.get("attachment") or "")
+            if attachment and not _match_attachment(att_name, attachment):
+                continue
+            sec_label = str(sec.get("section") or "лог")
+            if section and sec_label != section:
+                continue
+            sec_blocks = sec.get("blocks") or []
+            for block in sec_blocks:
+                candidates.append(_CandidateBlock(
+                    test_result_id=int(t_id) if isinstance(t_id, int) else None,
+                    test_name=t_name,
+                    section=sec_label,
+                    attachment=att_name,
+                    attachment_id=sec.get("attachment_id"),
+                    block=block,
+                    section_blocks=sec_blocks,
+                ))
+    return candidates
+
+
+def _slice_block_to_lines(
+    cand: _CandidateBlock,
+    req_start: int,
+    req_end: int,
+) -> _CandidateBlock:
+    """Если крупный многострочный блок шире запрошенного ``--lines``, вырезать точный
+    поддиапазон строк (сохраняя точные номера строк и избегая срезки головой в ``_fragment``)."""
+    b = cand.block
+    b_start = b.get("line_start")
+    b_end = b.get("line_end")
+    if not (isinstance(b_start, int) and isinstance(b_end, int)):
+        return cand
+    if b_start >= req_start and b_end <= req_end:
+        return cand
+    body_lines = str(b.get("text") or "").splitlines()
+    if len(body_lines) != b_end - b_start + 1:
+        return cand
+    lo = max(b_start, req_start)
+    hi = min(b_end, req_end)
+    if lo > hi:
+        return cand
+    sliced = "\n".join(body_lines[lo - b_start : hi - b_start + 1])
+    new_block = dict(b)
+    new_block["line_start"] = lo
+    new_block["line_end"] = hi
+    new_block["lines_label"] = f"строка {lo}" if lo == hi else f"строки {lo}–{hi}"
+    new_block["text"] = sliced
+    return _CandidateBlock(
+        test_result_id=cand.test_result_id,
+        test_name=cand.test_name,
+        section=cand.section,
+        attachment=cand.attachment,
+        attachment_id=cand.attachment_id,
+        block=new_block,
+        section_blocks=cand.section_blocks,
+        score=cand.score,
+    )
+
+
+def _next_source_number(sources: dict[str, dict[str, Any]]) -> int:
+    return max(
+        (int(key[1:]) for key in sources if len(key) > 1 and key[0].upper() == "S" and key[1:].isdigit()),
+        default=0,
+    ) + 1
+
+
+def _pack_and_register(
+    selected: list[_CandidateBlock],
+    sources: dict[str, dict[str, Any]],
+    *,
+    query_tokens: dict[str, float],
+) -> tuple[list[str], list[str]]:
+    """Упаковать выбранные блоки в лимит ``MAX_LOG_QUERY_CHARS``, склеив подряд идущие одного
+    вложения, и зарегистрировать новые ``[S…]`` в ``sources``."""
+    # Убираем дубликаты по (test_result_id, attachment, section, index), сохраняя порядок файла.
+    unique: list[_CandidateBlock] = []
+    seen: set[tuple[int | None, str, str, int]] = set()
+    for item in selected:
+        key = (item.test_result_id, item.attachment, item.section, int(item.block["index"]))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+
+    # Склеиваем подряд идущие блоки одной секции одного теста до COALESCE_MAX_CHARS.
+    groups: list[list[_CandidateBlock]] = []
+    budget_left = MAX_LOG_QUERY_CHARS
+    for item in unique:
+        text = str(item.block.get("text") or "")
+        if len(text) > MAX_LOG_QUERY_CHARS - 200:
+            text = _fragment(text, query_tokens, MAX_LOG_QUERY_CHARS - 200)
+        if not text:
+            continue
+        cost = len(text) + 120  # запас на шапку
+        if groups:
+            last_group = groups[-1]
+            prev = last_group[-1]
+            same_sec = (
+                prev.test_result_id == item.test_result_id
+                and prev.attachment == item.attachment
+                and prev.section == item.section
+                and int(item.block["index"]) == int(prev.block["index"]) + 1
+            )
+            group_chars = sum(len(str(x.block.get("text") or "")) + 2 for x in last_group)
+            if same_sec and group_chars + len(text) <= COALESCE_MAX_CHARS and len(text) + 2 <= budget_left:
+                last_group.append(item)
+                budget_left -= len(text) + 2
+                continue
+        if cost > budget_left:
+            if not groups and budget_left >= 200:
+                groups.append([item])
+                budget_left = 0
+            break
+        groups.append([item])
+        budget_left -= cost
+
+    next_num = _next_source_number(sources)
+    rendered_chunks: list[str] = []
+    assigned_ids: list[str] = []
+    for group in groups:
+        first = group[0]
+        bodies: list[str] = []
+        for item in group:
+            raw = str(item.block.get("text") or "")
+            if len(raw) > MAX_LOG_QUERY_CHARS - 200:
+                raw = _fragment(raw, query_tokens, MAX_LOG_QUERY_CHARS - 200)
+            bodies.append(raw)
+        combined_text = "\n\n".join(bodies)
+        starts: list[int] = [
+            val for x in group if isinstance((val := x.block.get("line_start")), int)
+        ]
+        ends: list[int] = [
+            val for x in group if isinstance((val := x.block.get("line_end")), int)
+        ]
+        if starts and ends:
+            lo, hi = min(starts), max(ends)
+            lines_label: str | None = f"строка {lo}" if lo == hi else f"строки {lo}–{hi}"
+        else:
+            lines_label = group[0].block.get("lines_label")
+        source_id = f"S{next_num}"
+        next_num += 1
+        assigned_ids.append(source_id)
+        sources[source_id] = {
+            "kind": "log",
+            "test_result_id": first.test_result_id,
+            "test_name": first.test_name,
+            "section": first.section,
+            "attachment": first.attachment,
+            "attachment_id": first.attachment_id,
+            "lines": lines_label,
+            "text": combined_text,
+        }
+        prompt_src = PromptSource(
+            id=source_id,
+            kind="log",
+            text=combined_text,
+            test_name=first.test_name,
+            section=first.section,
+            attachment=first.attachment,
+            lines=lines_label,
+            test_result_id=first.test_result_id,
+        )
+        rendered_chunks.append(f"{prompt_src.header()}\n{combined_text}")
+    return rendered_chunks, assigned_ids
+
+
+def _render_fetched_sources(
+    file_id: str,
+    fetched_ids: list[str],
+    sources: dict[str, dict[str, Any]],
+) -> str:
+    from alla_skill_lib.cluster_task import UNTRUSTED_NOTE
+
+    chunks: list[str] = []
+    present: list[str] = []
+    for sid in fetched_ids:
+        rec = sources.get(sid)
+        if not rec:
+            continue
+        present.append(sid)
+        prompt_src = PromptSource(
+            id=sid,
+            kind=str(rec.get("kind") or "log"),
+            text=str(rec.get("text") or ""),
+            test_name=rec.get("test_name"),
+            section=rec.get("section"),
+            attachment=rec.get("attachment"),
+            lines=rec.get("lines"),
+            test_result_id=rec.get("test_result_id"),
+        )
+        chunks.append(f"{prompt_src.header()}\n{prompt_src.text}")
+    if not chunks:
+        return f"Для кластера {file_id} ранее дочитанных кусков лога нет."
+    header_line = (
+        f"Ранее дочитанные куски лога кластера {file_id} ({', '.join(present)}; "
+        "квота не списана — цитируй их в НАБЛЮДЕНИЯ по id куска ниже):"
+    )
+    return "\n\n".join([header_line, UNTRUSTED_NOTE, *chunks])
+
+
+def query_cluster_log(
+    paths: ws.RunPaths,
+    file_id: str,
+    *,
+    search: str | None = None,
+    attachment: str | None = None,
+    lines: str | None = None,
+    around: str | None = None,
+    test_name: str | None = None,
+    show: bool = False,
+) -> tuple[str, str]:
+    """Выполнить контролируемый дочит лога кластера ``file_id``.
+
+    Возвращает ``(status, body)``: статус ``ok`` для всех штатных ответов, подсказок по
+    аргументам, пустого поиска и исчерпания квоты (чтобы ошибка флага не останавливала
+    разбор прогона), и ``error`` только при повреждении служебных файлов разбора.
+    Вызовы сериализуются файловой блокировкой кластера (``_cluster_log_lock``).
+    """
+    store_path = paths.logs_store(file_id)
+    if not store_path.is_file():
+        return (
+            "ok",
+            f"Для кластера {file_id} скрытой части лога нет — весь извлечённый лог уже вошёл "
+            "в задание.",
+        )
+
+    with _cluster_log_lock(paths, file_id):
+        return _query_cluster_log_locked(
+            paths,
+            file_id,
+            store_path,
+            search=search,
+            attachment=attachment,
+            lines=lines,
+            around=around,
+            test_name=test_name,
+            show=show,
+        )
+
+
+def _query_cluster_log_locked(
+    paths: ws.RunPaths,
+    file_id: str,
+    store_path: Path,
+    *,
+    search: str | None,
+    attachment: str | None,
+    lines: str | None,
+    around: str | None,
+    test_name: str | None,
+    show: bool,
+) -> tuple[str, str]:
+    archive = ws.read_json(store_path)
+    sources = load_registry(paths.sources(file_id))
+    if sources is None:
+        return "error", f"Не найден или повреждён реестр источников {paths.sources(file_id)}."
+
+    if show:
+        fetched = [str(x) for x in (archive.get("fetched_ids") or [])]
+        return "ok", _render_fetched_sources(file_id, fetched, sources)
+
+    if not any((search, lines, around)):
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): укажи --search=\"<слово>\", "
+            "--lines <от>-<до>, --around S<номер куска лога> или --show.",
+        )
+
+    norm_search = " ".join((search or "").split())
+    norm_att = " ".join((attachment or "").split())
+    norm_lines = " ".join((lines or "").split())
+    norm_around = (around or "").strip().upper()
+    norm_test = " ".join((test_name or "").split())
+
+    cache_key = json.dumps(
+        [norm_search.lower(), norm_att.lower(), norm_lines, norm_around, norm_test.lower()],
+        ensure_ascii=False,
+    )
+    cache = archive.setdefault("cache", {})
+    if cache_key in cache:
+        return "ok", str(cache[cache_key])
+
+    max_calls = int(archive.get("max_calls") or MAX_LOG_CALLS_PER_CLUSTER)
+    calls_used = int(archive.get("calls_used") or 0)
+    if calls_used >= max_calls:
+        known = ", ".join(
+            sorted(sources, key=lambda key: int(key[1:]) if key[1:].isdigit() else 0)
+        )
+        fetched = [str(x) for x in (archive.get("fetched_ids") or [])]
+        show_note = (
+            f" Показать ранее дочитанные куски ({', '.join(fetched)}) без траты квоты: "
+            + ws.skill_command("log", file_id, "--run", str(paths.root), "--show")
+            if fetched else ""
+        )
+        return (
+            "ok",
+            f"Лимит дочита лога для кластера {file_id} исчерпан ({calls_used}/{max_calls}). "
+            f"Заверши разбор по уже полученным кускам ({known}).{show_note}",
+        )
+
+    selected: list[_CandidateBlock] = []
+    query_tokens = error_tokens(norm_search) if norm_search else {}
+
+    if norm_around:
+        if not _SOURCE_ID_RE.fullmatch(norm_around) or norm_around not in sources:
+            return (
+                "ok",
+                f"Запрос не выполнен (квота не списана): куска {norm_around} нет в реестре "
+                f"кластера {file_id}. Продолжай разбор или укажи существующий кусок лога.",
+            )
+        ref = sources[norm_around]
+        if ref.get("kind") != "log":
+            log_ids = [
+                k for k, v in sources.items() if v.get("kind") == "log"
+            ]
+            hint_ids = (
+                f" Подходящие куски лога: {', '.join(log_ids)}."
+                if log_ids else " Используй --search или --lines."
+            )
+            return (
+                "ok",
+                f"Запрос не выполнен (квота не списана): кусок {norm_around} — не фрагмент "
+                f"лога (вид: {ref.get('kind')}).{hint_ids}",
+            )
+        ref_att = str(ref.get("attachment") or "")
+        ref_sec = str(ref.get("section") or "")
+        ref_start, ref_end = _parse_line_span(ref.get("lines"))
+        ref_tid = ref.get("test_result_id")
+        ref_norm = _normalize_ws(str(ref.get("text") or ""))
+        candidates = _iter_candidates(
+            archive,
+            attachment=ref_att or None,
+            test_name=norm_test or None,
+            section=ref_sec or None,
+        )
+        if ref_tid is not None:
+            filtered = [c for c in candidates if c.test_result_id == ref_tid]
+            if filtered:
+                candidates = filtered
+        anchor_indices: list[int] = []
+        for idx, cand in enumerate(candidates):
+            b = cand.block
+            b_start, b_end = b.get("line_start"), b.get("line_end")
+            if (
+                ref_start is not None
+                and ref_end is not None
+                and isinstance(b_start, int)
+                and isinstance(b_end, int)
+                and not (b_end < ref_start or b_start > ref_end)
+            ):
+                anchor_indices.append(idx)
+            elif ref_norm and _normalize_ws(str(b.get("text") or "")) in ref_norm:
+                anchor_indices.append(idx)
+        if anchor_indices:
+            lo = max(0, min(anchor_indices) - 3)
+            hi = min(len(candidates) - 1, max(anchor_indices) + 3)
+            selected = candidates[lo:hi + 1]
+    else:
+        candidates = _iter_candidates(
+            archive,
+            attachment=norm_att or None,
+            test_name=norm_test or None,
+        )
+        if norm_lines:
+            line_match = _LINES_ARG_RE.fullmatch(norm_lines)
+            if line_match is None:
+                return (
+                    "ok",
+                    f"Запрос не выполнен (квота не списана): неверный диапазон --lines "
+                    f"«{norm_lines}» — укажи вида 120-180 или 120.",
+                )
+            req_start = int(line_match.group("start"))
+            req_end = int(line_match.group("end") or req_start)
+            if req_end < req_start:
+                req_start, req_end = req_end, req_start
+            distinct_atts = {c.attachment for c in candidates}
+            if not norm_att and len(distinct_atts) > 1:
+                names = ", ".join(sorted(distinct_atts))
+                return (
+                    "ok",
+                    f"Запрос не выполнен (квота не списана): в логе кластера {file_id} "
+                    f"несколько вложений ({names}) — укажи --attachment \"<имя>\".",
+                )
+            distinct_tests = sorted({c.test_name for c in candidates if c.test_name})
+            if not norm_test and len(distinct_tests) > 1:
+                names = ", ".join(_clip_map_label(t) for t in distinct_tests)
+                return (
+                    "ok",
+                    f"Запрос не выполнен (квота не списана): это вложение есть у нескольких "
+                    f"примеров ({names}) — укажи --test \"<имя теста>\".",
+                )
+            # Проверяем наличие номеров строк посекционно, а не глобально.
+            sec_has_lines: dict[tuple[int | None, str, str], bool] = {}
+            for cand in candidates:
+                sec_key = (cand.test_result_id, cand.attachment, cand.section)
+                if not sec_has_lines.get(sec_key):
+                    sec_has_lines[sec_key] = (
+                        isinstance(cand.block.get("line_start"), int)
+                        and isinstance(cand.block.get("line_end"), int)
+                    )
+            line_matched: list[_CandidateBlock] = []
+            for cand in candidates:
+                sec_key = (cand.test_result_id, cand.attachment, cand.section)
+                if sec_has_lines.get(sec_key):
+                    b_start = cand.block.get("line_start")
+                    b_end = cand.block.get("line_end")
+                    if (
+                        isinstance(b_start, int)
+                        and isinstance(b_end, int)
+                        and not (b_end < req_start or b_start > req_end)
+                    ):
+                        line_matched.append(_slice_block_to_lines(cand, req_start, req_end))
+                elif req_start <= int(cand.block["index"]) + 1 <= req_end:
+                    line_matched.append(cand)
+            candidates = line_matched
+            selected = candidates
+
+        if norm_search:
+            needle = norm_search.lower()
+            hits: list[tuple[int, int, int, _CandidateBlock]] = []
+            for idx, cand in enumerate(candidates):
+                text_lower = str(cand.block.get("text") or "").lower()
+                if needle in text_lower:
+                    omitted_pri = 0 if not cand.block.get("shown") else 1
+                    lvl = str(cand.block.get("level") or "OTHER")
+                    lvl_pri = {"ERROR": 0, "WARN": 1, "INFO": 2}.get(lvl, 3)
+                    hits.append((omitted_pri, lvl_pri, idx, cand))
+            hits.sort(key=lambda item: (item[0], item[1], item[2]))
+            chosen_positions = sorted({item[2] for item in hits[:8]})
+            selected = [candidates[pos] for pos in chosen_positions]
+
+    calls_used += 1
+    archive["calls_used"] = calls_used
+
+    if not selected:
+        available = sorted({
+            str(sec.get("attachment") or "")
+            for t in archive.get("tests") or []
+            for sec in t.get("sections") or []
+        })
+        msg = (
+            f"По запросу ничего не найдено в скрытом логе кластера {file_id} "
+            f"(вызов {calls_used} из {max_calls}; доступные вложения: {', '.join(available)})."
+        )
+        cache[cache_key] = msg
+        ws.write_json(store_path, archive)
+        return "ok", msg
+
+    chunks, assigned_ids = _pack_and_register(selected, sources, query_tokens=query_tokens)
+    if not chunks:
+        msg = (
+            f"Подходящие блоки не удалось уместить в лимит ответа "
+            f"(вызов {calls_used} из {max_calls})."
+        )
+        cache[cache_key] = msg
+        ws.write_json(store_path, archive)
+        return "ok", msg
+
+    from alla_skill_lib.cluster_task import UNTRUSTED_NOTE
+
+    fetched_ids = list(archive.get("fetched_ids") or [])
+    for sid in assigned_ids:
+        if sid not in fetched_ids:
+            fetched_ids.append(sid)
+    archive["fetched_ids"] = fetched_ids
+
+    header_line = (
+        f"Дочит лога кластера {file_id} (вызов {calls_used} из {max_calls}; "
+        f"новые куски: {', '.join(assigned_ids)} — цитируй их в НАБЛЮДЕНИЯ по id куска ниже):"
+    )
+    body = "\n\n".join([header_line, UNTRUSTED_NOTE, *chunks])
+    cache[cache_key] = body
+    write_registry(paths.sources(file_id), sources)
+    ws.write_json(store_path, archive)
+    return "ok", body

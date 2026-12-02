@@ -432,7 +432,7 @@ def test_headers_of_many_short_errors_with_long_names_stay_within_the_budget() -
     tests = {}
     for test_id, error in ((1, "PoolTimeout"), (2, "NullPointer"), (3, "Deadlock")):
         log = "\n\n".join(f"[строка {n}]\n2026-10-03 10:00:00 [ERROR] {error} {n}"
-                          for n in range(1, 81))
+                          for n in range(1, 501))
         tests[test_id] = FailedTestSummary(
             test_result_id=test_id, name=f"{long_name}-{test_id}", status="failed",
             status_message=f"expected: <200> but was: <500> {error}", failed_step_path="step",

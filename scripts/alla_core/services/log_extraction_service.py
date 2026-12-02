@@ -422,7 +422,7 @@ class LogExtractionConfig:
         self,
         *,
         concurrency: int = 5,
-        max_snippet_chars: int = 64 * 1024,
+        max_snippet_chars: int = 128 * 1024,
         operation_id_keys: tuple[str, ...] = (),
     ) -> None:
         self.concurrency = concurrency

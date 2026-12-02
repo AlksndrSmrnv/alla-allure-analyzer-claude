@@ -7,6 +7,7 @@
   папке разбора и печатает, что агенту делать дальше; когда кластеров без разбора много
   (``PARALLEL_MIN_PENDING`` и больше), раздаёт их пакетами субагентам (``analyze_batch``);
 * ``verify NN [NN…] --run DIR`` — только читающая проверка разборов (для субагентов пакета);
+* ``log NN --run DIR [--search … | --lines A-B | --around S…]`` — контролируемый дочит скрытой части лога кластера (до 3 вызовов, авто-регистрация ``[S…]``);
 * ``skip NN`` — пропустить кластер по просьбе пользователя;
 * ``remember NN`` / ``reject NN <id>`` — обратная связь в базу знаний проекта;
 * ``apply NN [--yes --diff ХЭШ] [--repeat]`` / ``revert NN`` — показать, применить или откатить правку автотеста;
@@ -82,17 +83,27 @@ from alla_skill_lib.batch_task import (
     render_batch_task,
 )
 from alla_skill_lib.cluster_task import (
+    SERVICE_LOG_SECTIONS,
     TaskImage,
     build_cluster_task_with_sources,
     failed_prepare_analysis,
     has_evidence,
     no_evidence_analysis,
-    skipped_analysis,
     project_frames,
     select_log_and_trace,
+    shown_tests,
+    skipped_analysis,
 )
 from alla_skill_lib.code_hints import ProjectIndex, hints_for_cluster
 from alla_skill_lib.errors import USER_ACTION_NOTE, fetch_error_hint
+from alla_skill_lib.log_drilldown import (
+    build_log_archive,
+    fetched_log_hint,
+    has_hidden_service_log,
+    insert_omitted_log_section,
+    query_cluster_log,
+    render_omitted_map,
+)
 from alla_skill_lib.feedback import (
     FEEDBACK_FORMAT,
     NO_RECIPE_RULE,
@@ -326,7 +337,14 @@ def _dispatch(argv: list[str] | None) -> int:
         # Всё после «--» — аргументы скрипта действия расширения, а не скилла.
         cut = argv.index("--")
         argv, extra = argv[:cut], argv[cut + 1:]
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    if argv[:1] == ["log"]:
+        assert isinstance(parser, _Parser)
+        parser.nonfatal_hint = (
+            "квота не потрачена; если поисковая строка начинается с дефиса, передавай "
+            'через знак равенства: --search="- текст"'
+        )
+    args = parser.parse_args(argv)
     args.extra = extra
     global _JOB_DIR
     _JOB_DIR = Path(args.job) if args.job else None
@@ -373,6 +391,17 @@ def _dispatch(argv: list[str] | None) -> int:
         return _cluster_command(args, reports_dir, lambda paths, run, entry: _skip(
             paths, entry, args.reason
         ))
+    if args.command == "log":
+        return _cluster_command(args, reports_dir, lambda paths, run, entry: query_cluster_log(
+            paths,
+            entry["file_id"],
+            search=args.search,
+            attachment=args.attachment,
+            lines=args.lines,
+            around=args.around,
+            test_name=args.test,
+            show=args.show,
+        ))
     if args.command == "apply":
         return _cluster_command(args, reports_dir, lambda paths, run, entry: _apply(
             paths, run, entry, confirm=args.yes, diff_hash=args.diff_hash, repeat=args.repeat
@@ -391,7 +420,14 @@ def _dispatch(argv: list[str] | None) -> int:
 class _Parser(argparse.ArgumentParser):
     """Ошибка аргументов тоже начинается с ``STATUS:`` — так её видит агент."""
 
+    nonfatal_hint: str | None = None
+
     def error(self, message: str) -> Any:
+        if self.nonfatal_hint is not None:
+            print("STATUS: ok")
+            print(f"Неверные аргументы команды: {message} ({self.nonfatal_hint})")
+            print(self.format_usage().strip())
+            raise SystemExit(0)
         print("STATUS: error")
         print(f"Неверные аргументы команды: {message}")
         print(self.format_usage().strip())
@@ -552,6 +588,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="пропустить кластер без разбора (только по просьбе пользователя)",
     )
     skipper.add_argument("--reason", default="", help="почему пропущен (попадёт в отчёт)")
+    log_cmd = commands.add_parser(
+        "log", parents=[common, run_option],
+        help="дочитать скрытую часть лога кластера (поиск, диапазон строк или контекст вокруг S…)",
+    )
+    assert isinstance(log_cmd, _Parser)
+    log_cmd.nonfatal_hint = (
+        "квота не потрачена; если поисковая строка начинается с дефиса, передавай "
+        'через знак равенства: --search="- текст"'
+    )
+    log_cmd.add_argument("--search", help="подстрока для поиска в логе кластера")
+    log_cmd.add_argument("--attachment", help="имя вложения (если вложений несколько)")
+    log_cmd.add_argument("--lines", help="диапазон строк вида 120-180 или номер строки")
+    log_cmd.add_argument("--around", help="id куска лога из задания (например S3) для контекста вокруг")
+    log_cmd.add_argument("--test", help="имя теста (при нескольких примерах с одинаковым именем вложения)")
+    log_cmd.add_argument(
+        "--show", action="store_true",
+        help="показать ранее дочитанные куски лога этого кластера (квоту не тратит)",
+    )
     apply = commands.add_parser(
         "apply", parents=[common, run_option], help="показать или применить правку автотеста",
     )
@@ -1139,6 +1193,22 @@ def _write_run(
                                 for source_id, image in task.images.items()},
             )
             write_registry(paths.sources(file_id), sources)
+            archive = build_log_archive(
+                shown_tests(cluster, tests_by_id, log_snippet),
+                data.full_logs,
+                task.sources,
+            )
+            omitted_lines: list[str] = []
+            if archive is not None:
+                ws.write_json(paths.logs_store(file_id), archive)
+                omitted_lines = render_omitted_map(archive, file_id, paths.root)
+                has_shown_service = any(
+                    source.kind == "log" and (source.section or "лог") in SERVICE_LOG_SECTIONS
+                    for source in task.sources
+                )
+                if not has_shown_service and has_hidden_service_log(archive):
+                    task_args["has_hidden_log"] = True
+                    task = build_cluster_task_with_sources(**task_args, kb_matches=kb_matches)
             # Чьи данные видела модель; при нескольких блоках нужна «СОГЛАСОВАННОСТЬ». Куски
             # данных и примеры от записей базы знаний в задании не зависят.
             entry["examples"] = task.examples
@@ -1168,7 +1238,8 @@ def _write_run(
                     path.unlink(missing_ok=True)
             if placed and not shown_paths:
                 shutil.rmtree(paths.images(file_id), ignore_errors=True)
-            ws.write_text(paths.cluster_task(file_id), task.text)
+            task_text = insert_omitted_log_section(task.text, omitted_lines)
+            ws.write_text(paths.cluster_task(file_id), task_text)
             if task.images:
                 entry["images"] = [{
                     "source_id": source_id,
@@ -1191,6 +1262,7 @@ def _write_run(
             entry.pop("log_digest", None)
             paths.evidence(file_id).unlink(missing_ok=True)
             paths.sources(file_id).unlink(missing_ok=True)
+            paths.logs_store(file_id).unlink(missing_ok=True)
             paths.cluster_task(file_id).unlink(missing_ok=True)
             shutil.rmtree(paths.images(file_id), ignore_errors=True)
             entry.pop("images", None)
@@ -1907,9 +1979,11 @@ def _analyze_body(
     ]
     if automatic:
         progress += f" (ещё {' и '.join(automatic)} разобраны автоматически)"
+    fetched_hint = fetched_log_hint(paths, entry["file_id"])
     return "\n".join([
         f"{_cluster_caption(entry, position, total)}. {progress}.",
         f"1. Прочитай задание: {paths.cluster_task(entry['file_id'])}",
+        *([f"   {fetched_hint}"] if fetched_hint else []),
         f"2. Запиши разбор в файл: {paths.analysis(entry['file_id'])}",
         reference_line(ANALYSIS_FORMAT_REF, "   Формат с примерами (прочитай один раз)"),
         f"3. Выполни: {paths.next_command()}",
@@ -1982,6 +2056,7 @@ def _fix_body(
     analysis: ClusterAnalysis,
     unchanged: int,
 ) -> str:
+    fetched_hint = fetched_log_hint(paths, entry["file_id"])
     return "\n".join([
         f"{_cluster_caption(entry, position, total)} — разбор не прошёл проверку "
         f"(попытка {attempt} из {MAX_FIX_ATTEMPTS}):",
@@ -1991,6 +2066,7 @@ def _fix_body(
         *([LAST_ATTEMPT_ANALYSIS] if attempt == MAX_FIX_ATTEMPTS - 1 else []),
         f"Исправь файл: {paths.analysis(entry['file_id'])}",
         f"Задание кластера: {paths.cluster_task(entry['file_id'])}",
+        *([fetched_hint] if fetched_hint else []),
         "Ожидаемый формат:",
         EXPECTED_FORMAT,
         reference_line(ANALYSIS_FORMAT_REF),
@@ -2474,6 +2550,9 @@ def cmd_verify(run_dir: str | None, clusters: list[str], reports_dir: Path) -> i
                 f"Исправь файл: {path}",
                 f"Задание кластера (данные и куски S…): {paths.cluster_task(file_id)}",
             ]
+            hint = fetched_log_hint(paths, file_id)
+            if hint:
+                lines.append(hint)
         else:
             lines.append(f"Кластер {file_id}: принят.")
     if failed:

@@ -162,7 +162,7 @@ raw деклараций не даёт скрыть токен пустым по
 | `ALLURE_DETAIL_CONCURRENCY` | нет | `10` | Параллелизм запросов результатов (полный expand) |
 | `ALLURE_LOGS_CONCURRENCY` | нет | `5` | Параллелизм скачивания attachments |
 | `ALLURE_LOGS_MAX_ATTACHMENT_BYTES` | нет | `10485760` | Максимум байт из одного вложения (обрезка после ответа MCP) |
-| `ALLURE_LOGS_MAX_SNIPPET_CHARS` | нет | `65536` | Максимум символов финального `log_snippet` одного теста |
+| `ALLURE_LOGS_MAX_SNIPPET_CHARS` | нет | `131072` | Максимум символов финального `log_snippet` одного теста |
 | `ALLURE_CLUSTERING_THRESHOLD` | нет | `0.60` | Порог similarity; ниже — агрессивнее объединение |
 | `ALLURE_CLUSTERING_STEP_STRICT_THRESHOLD` | нет | `0.95` | Hard gate по step path (см. `core-clustering.md`); `0.0` отключает, `1.0` режет при любом отличии |
 | `ALLURE_LOGS_CLUSTERING_WEIGHT` | нет | `0.15` | Вес log channel в кластеризации |
@@ -170,7 +170,7 @@ raw деклараций не даёт скрыть токен пустым по
 | `ALLURE_CLUSTERING_RESOURCE_GATE` | нет | `true` | Gate по хостам и локаторам сообщения (см. `core-clustering.md`, «Кластеризация») |
 | `ALLURE_LLM_PROMPT_MESSAGE_MAX_CHARS` | нет | `0` | `0` сохраняет `statusDetails.message` целиком, `> 0` задаёт лимит в задании |
 | `ALLURE_LLM_PROMPT_TRACE_MAX_CHARS` | нет | `2000` | Лимит trace в задании |
-| `ALLURE_LLM_PROMPT_LOG_MAX_CHARS` | нет | `8000` | Лимит log в задании |
+| `ALLURE_LLM_PROMPT_LOG_MAX_CHARS` | нет | `20000` | Лимит log в задании |
 | `ALLURE_RETRY_MAX_DETAIL_REQUESTS` | нет | `200` | Потолок запросов результата по id (без expand) за ошибками попыток на прогон; `0` — не запрашивать |
 | `ALLURE_IMAGES_PER_PROBLEM` | нет | `3` | Скриншотов на проблему в задании (0–3); `0` — не скачивать |
 | `ALLURE_IMAGES_MAX_BYTES` | нет | `5242880` | Потолок одного скриншота (64 КБ – 20 МБ) |

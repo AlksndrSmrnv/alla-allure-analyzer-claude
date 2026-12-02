@@ -25,6 +25,7 @@ __all__ = [
     "ClusterAnalysisPrompt",
     "PromptExample",
     "PromptSource",
+    "allocate_budgets",
     "build_cluster_examples_prompt",
     "distinct_trace_flags",
     "example_shares",
@@ -33,6 +34,7 @@ __all__ = [
     "LaunchSummaryPrompt",
     "build_cluster_analysis_prompt",
     "build_launch_summary_prompt",
+    "COALESCE_MAX_CHARS",
     "DEFAULT_MESSAGE_MAX_CHARS",
     "SAFETY_MESSAGE_MAX_CHARS",
     "MAX_OPERATION_IDS",
@@ -44,7 +46,8 @@ DEFAULT_MESSAGE_MAX_CHARS: int = 0
 SAFETY_MESSAGE_MAX_CHARS: int = 24_000
 MAX_OPERATION_IDS: int = 8
 DEFAULT_TRACE_MAX_CHARS: int = 2000
-DEFAULT_LOG_MAX_CHARS = 8000
+DEFAULT_LOG_MAX_CHARS = 20_000
+COALESCE_MAX_CHARS = 2500
 
 DATA_HEADING = "## Данные"
 OPERATION_LABEL = "Операция теста"
@@ -52,6 +55,7 @@ _TRUNCATION_SUFFIX = "...[обрезано]"
 
 
 _SECTION_HEADER_RE = re.compile(r"^--- \[(?P<kind>[^\]:\s][^\]:]*?): (?P<name>.+?)\] ---$")
+_SIMPLE_SPAN_RE = re.compile(r"^строк[аи] (?P<start>\d+)(?:–(?P<end>\d+))?$")
 _LOG_KIND_LABELS = {"файл": "лог", "HTTP": "HTTP", "журнал": "журнал"}
 
 
@@ -93,20 +97,111 @@ def _clip_label(text: str) -> str:
     return text if len(text) <= MAX_HEADER_LABEL_CHARS else text[:MAX_HEADER_LABEL_CHARS - 1] + "…"
 
 
+@dataclass
+class _CoalescedPiece:
+    meta: bool
+    header: str | None
+    kind: str
+    attachment: str | None
+    lines: str | None
+    body: str
+
+
+def _parse_simple_span(lines_label: str | None) -> tuple[int, int] | None:
+    if not lines_label:
+        return None
+    match = _SIMPLE_SPAN_RE.fullmatch(lines_label)
+    if match is None:
+        return None
+    start = int(match.group("start"))
+    end = int(match.group("end") or start)
+    return start, end
+
+
+def _coalesced_log_pieces(log_text: str) -> list[_CoalescedPiece]:
+    """Склеить подряд идущие куски одного вложения без пропусков между ними (до
+    ``COALESCE_MAX_CHARS`` на кусок ``S_k``), чтобы не тратить бюджет на шапки ``--- [S_k] ---``.
+
+    Блоки с пометкой повторов (``повторялось …``) и служебные пометки ``meta`` не склеиваются.
+    """
+    result: list[_CoalescedPiece] = []
+    pending: _CoalescedPiece | None = None
+    pending_span: tuple[int, int] | None = None
+    pending_has_lines: bool = False
+
+    def flush() -> None:
+        nonlocal pending, pending_span, pending_has_lines
+        if pending is not None:
+            result.append(pending)
+            pending = None
+            pending_span = None
+            pending_has_lines = False
+
+    for piece in log_pieces(log_text):
+        if piece.meta:
+            flush()
+            result.append(_CoalescedPiece(
+                meta=True, header=piece.header, kind="", attachment=None,
+                lines=None, body=piece.text,
+            ))
+            continue
+        mark, body = split_source_mark(piece.text)
+        lines_label = mark[1:-1] if mark else None
+        header_match = _SECTION_HEADER_RE.match(piece.header or "")
+        raw_kind = header_match.group("kind") if header_match else "файл"
+        section = _LOG_KIND_LABELS.get(raw_kind, raw_kind)
+        attachment = header_match.group("name") if header_match else None
+        span = _parse_simple_span(lines_label)
+        has_repeat = bool(lines_label and "повторял" in lines_label)
+
+        can_merge = (
+            pending is not None
+            and not has_repeat
+            and pending.header == piece.header
+            and len(pending.body) + 2 + len(body) <= COALESCE_MAX_CHARS
+            and (
+                (pending_span is not None and span is not None and span[0] >= pending_span[1])
+                or (not pending_has_lines and lines_label is None)
+            )
+        )
+        if can_merge and pending is not None:
+            pending.body = f"{pending.body}\n\n{body}"
+            if pending_span is not None and span is not None:
+                merged_end = max(pending_span[1], span[1])
+                pending_span = (pending_span[0], merged_end)
+                pending.lines = (
+                    f"строка {pending_span[0]}"
+                    if pending_span[0] == merged_end
+                    else f"строки {pending_span[0]}–{merged_end}"
+                )
+            continue
+
+        flush()
+        item = _CoalescedPiece(
+            meta=False, header=piece.header, kind=section, attachment=attachment,
+            lines=lines_label, body=body,
+        )
+        if has_repeat or (lines_label is not None and span is None):
+            result.append(item)
+        else:
+            pending = item
+            pending_span = span
+            pending_has_lines = lines_label is not None
+    flush()
+    return result
+
+
 def log_header_overhead(log_text: str, test_label: str = "") -> int:
-    """Сколько символов добавят заголовки кусков лога (``S…``, вложение, строки).
+    """Сколько символов добавят заголовки кусков лога (``S…``, вложение, строки) после склейки.
 
     Нужен, чтобы отбирать лог под бюджет задания с учётом заголовков: на логе из
     сотни коротких ошибок они иначе в разы превышают лимит.
     """
     total = 0
-    for piece in log_pieces(log_text):
-        if piece.meta:
+    for item in _coalesced_log_pieces(log_text):
+        if item.meta:
             continue
-        header = _SECTION_HEADER_RE.match(piece.header or "")
-        name = _clip_label(header.group("name")) if header else ""
-        # «--- [S99 · лог <имя> · <строки>] ---» плюс пустая строка; пометка строк уходит из
-        # текста в заголовок, поэтому её длина уже учтена в тексте лога.
+        name = _clip_label(item.attachment) if item.attachment else ""
         total += len("--- [S99 · журнал  · ] ---") + len(name) + 2
         if test_label:  # лог не того теста, что назван у блока: «· тест …» в каждом заголовке
             total += len(" · тест ") + len(_clip_label(test_label))
@@ -240,18 +335,15 @@ def build_cluster_analysis_prompt(
         log_text = _truncate_prompt_text(log_text, log_max_chars)
         log_chars = len(log_text)
         if source_ids:
-            for piece in log_pieces(log_text):
-                if piece.meta:
-                    parts.append(f"\n{piece.text}")
+            for item in _coalesced_log_pieces(log_text):
+                if item.meta:
+                    parts.append(f"\n{item.body}")
                     continue
-                mark, body = split_source_mark(piece.text)
-                header = _SECTION_HEADER_RE.match(piece.header or "")
-                kind = header.group("kind") if header else "файл"
                 add_source(
-                    "log", body, log_test,
-                    section=_LOG_KIND_LABELS.get(kind, kind),
-                    attachment=header.group("name") if header else None,
-                    lines=mark[1:-1] if mark else None,
+                    "log", item.body, log_test,
+                    section=item.kind,
+                    attachment=item.attachment,
+                    lines=item.lines,
                 )
         else:
             parts.append(f"\n--- Фрагмент лога ---\n{log_text}")
@@ -334,7 +426,7 @@ def build_cluster_examples_prompt(
 
     first = examples[0] if examples else None
     trace_shares = redistributed_shares(distinct_trace_flags([e.trace for e in examples]))
-    log_shares = redistributed_shares([bool(e.log) for e in examples])
+    log_budgets = allocate_budgets([len(e.log) if e.log else 0 for e in examples], log_max_chars)
     for index, example in enumerate(examples):
         number = index + 1
         share = example_shares(len(examples), number)
@@ -365,20 +457,17 @@ def build_cluster_examples_prompt(
                 trace = example.short_trace
             add_source("trace", _truncate_prompt_text(trace, budget), example)
         if example.log:
-            log_budget = max(1, int(log_max_chars * log_shares[index]))
+            log_budget = max(1, log_budgets[index])
             log_text = _truncate_prompt_text(example.log, log_budget)
-            for piece in log_pieces(log_text):
-                if piece.meta:
-                    parts.append(f"\n{piece.text}")
+            for item in _coalesced_log_pieces(log_text):
+                if item.meta:
+                    parts.append(f"\n{item.body}")
                     continue
-                mark, body = split_source_mark(piece.text)
-                header = _SECTION_HEADER_RE.match(piece.header or "")
-                kind = header.group("kind") if header else "файл"
                 add_source(
-                    "log", body, example,
-                    section=_LOG_KIND_LABELS.get(kind, kind),
-                    attachment=header.group("name") if header else None,
-                    lines=mark[1:-1] if mark else None,
+                    "log", item.body, example,
+                    section=item.kind,
+                    attachment=item.attachment,
+                    lines=item.lines,
                 )
         if example.log_note:
             parts.append(f"\n{example.log_note}")
@@ -409,6 +498,51 @@ def redistributed_shares(present: Sequence[bool]) -> list[float]:
     if total <= 0.0:
         return weights
     return [weight / total for weight in weights]
+
+
+def allocate_budgets(lengths: Sequence[int], total_budget: int) -> list[int]:
+    """Распределить ``total_budget`` между примерами методом water-filling по весам
+    :func:`example_shares`: неизрасходованный остаток короткого примера (например,
+    короткого HTTP-ответа) переходит длинным примерам, а не сгорает."""
+    count = len(lengths)
+    if count == 0 or total_budget <= 0:
+        return [0] * count
+    result = [0] * count
+    active = [idx for idx, length in enumerate(lengths) if length > 0]
+    remaining = total_budget
+    while active and remaining > 0:
+        weights = [example_shares(count, idx + 1) for idx in active]
+        total_w = sum(weights)
+        if total_w <= 0.0:
+            break
+        tentative: dict[int, int] = {}
+        assigned = 0
+        for idx, weight in zip(active, weights, strict=True):
+            share = int(remaining * weight / total_w)
+            tentative[idx] = share
+            assigned += share
+        leftover = remaining - assigned
+        for idx in active[:leftover]:
+            tentative[idx] += 1
+        satisfied = [idx for idx in active if lengths[idx] <= tentative[idx]]
+        if not satisfied:
+            for idx in active:
+                result[idx] = max(1, tentative[idx])
+            remaining = 0
+            break
+        for idx in satisfied:
+            result[idx] = lengths[idx]
+            remaining -= lengths[idx]
+        active = [idx for idx in active if idx not in set(satisfied)]
+    # Если все примеры поместились и остался неиспользованный бюджет, отдаём запас
+    # равномерно ненулевым примерам, чтобы оценка overhead не вызывала ложную обрезку.
+    if remaining > 0:
+        non_zero = [idx for idx, length in enumerate(lengths) if length > 0]
+        if non_zero:
+            bonus, extra = divmod(remaining, len(non_zero))
+            for pos, idx in enumerate(non_zero):
+                result[idx] += bonus + (1 if pos < extra else 0)
+    return result
 
 
 def distinct_trace_flags(traces: Sequence[str | None]) -> list[bool]:

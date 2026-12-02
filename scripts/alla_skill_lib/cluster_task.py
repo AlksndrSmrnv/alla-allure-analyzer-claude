@@ -24,6 +24,7 @@ from alla_core.services.prompt_builder_service import (
     ClusterAnalysisPrompt,
     PromptExample,
     PromptSource,
+    allocate_budgets,
     build_cluster_analysis_prompt,
     build_cluster_examples_prompt,
     distinct_trace_flags,
@@ -116,12 +117,13 @@ _CLOSING_NOTE = (
     "даже без строк «КОД» и «БАЗА ЗНАНИЙ»."
 )
 _OBSERVATIONS_NOTE = (
-    "НАБЛЮДЕНИЯ — 1–3 строки: id бери из заголовка куска «--- [S… · …] ---» и дословная "
+    "НАБЛЮДЕНИЯ — 1–3 строки: id бери из заголовка куска «--- [S… · …] ---» (из «Данных» "
+    "или из ответа `alla_skill.py log`) и дословная "
     "цитата именно из этого куска (не короче 8 букв и цифр, одной строкой; пропуск внутри "
     "строки — «…»); пояснение после кавычек — через «—» или без него. Цитируй только куски "
     "с таким заголовком: разделы «Кадры стека из кода проекта» и «Строки стек-трейса без "
-    "файлов», шаг теста, операцию теста{kb_block}, повторы, список тестов и пометки "
-    "«[… пропущено …]» и «[лог операции не найден: …]» не цитируй. Первой "
+    "файлов», шаг теста, операцию теста{kb_block}, повторы, список тестов, раздел «Скрытая "
+    "часть лога» и пометки «[… пропущено …]» и «[лог операции не найден: …]» не цитируй. Первой "
     "— строка причины{first}{kb_cause}. Скрипт сверяет цитаты с данными: чужой кусок или "
     "пересказ не примутся; причину, которой в данных нет, она не подтвердит. Без "
     "наблюдений — только при категории «неизвестно» (строку «НАБЛЮДЕНИЯ:» не пиши совсем)."
@@ -227,11 +229,20 @@ def select_log_source(
     cluster: FailureCluster,
     tests_by_id: dict[int, FailedTestSummary],
 ) -> FailedTestSummary | None:
-    """Фактический источник лога, включая его transient контекст отбора."""
+    """Фактический источник лога, включая его transient контекст отбора.
+
+    Предпочитает тест с записями сервиса (``has_service_log``: файл или журнал) тесту,
+    у которого есть только HTTP-сигналы ответа.
+    """
     representative = tests_by_id.get(cluster.representative_test_id or -1)
-    if representative is not None:
-        if representative.log_snippet and representative.log_snippet.strip():
-            return representative
+    if representative is not None and has_service_log(representative.log_snippet):
+        return representative
+    for test_id in cluster.member_test_ids:
+        member = tests_by_id.get(test_id)
+        if member is not None and has_service_log(member.log_snippet):
+            return member
+    if representative is not None and representative.log_snippet and representative.log_snippet.strip():
+        return representative
     for test_id in cluster.member_test_ids:
         member = tests_by_id.get(test_id)
         if member and member.log_snippet and member.log_snippet.strip():
@@ -488,20 +499,23 @@ MIN_LOG_BUDGET = 200
 
 
 def _block_header_overhead(log: str, test_label: str = "") -> int:
-    """Верхняя оценка заголовка одного куска лога ``--- [S99 · …] ---``."""
+    """Средняя оценка заголовка одного блока лога ``--- [S99 · …] ---`` с учётом склейки."""
     from alla_core.utils.log_focus import log_pieces
 
-    max_name = 0
-    for piece in log_pieces(log):
-        if piece.meta or not piece.header:
-            continue
-        inner = piece.header.strip("-[] ")
-        _, _, name = inner.partition(": ")
-        max_name = max(max_name, min(len(" ".join(name.split())), MAX_HEADER_LABEL_CHARS))
-    overhead = len("--- [S99 · журнал  · ] ---") + max_name + 2
-    if test_label:
-        overhead += len(" · тест ") + min(len(" ".join(test_label.split())), MAX_HEADER_LABEL_CHARS)
-    return overhead
+    raw_blocks = sum(1 for piece in log_pieces(log) if not piece.meta)
+    if raw_blocks == 0:
+        return 0
+    total_overhead = log_header_overhead(log, test_label)
+    return max(0, (total_overhead + raw_blocks - 1) // raw_blocks)
+
+
+def _log_demand(log: str, test_label: str = "") -> int:
+    """Бюджет, достаточный чтобы ``fit_log`` пропустил ``log`` без сокращения."""
+    from alla_core.utils.log_focus import log_pieces
+
+    raw_blocks = sum(1 for piece in log_pieces(log) if not piece.meta)
+    overhead = max(log_header_overhead(log, test_label), raw_blocks * _block_header_overhead(log, test_label))
+    return len(log) + overhead
 
 
 def fit_log(log: str, error: str, budget: int, *, truncated: bool, test_label: str = "") -> str:
@@ -540,16 +554,25 @@ def example_tests(
     cluster: FailureCluster,
     tests_by_id: dict[int, FailedTestSummary],
 ) -> list[tuple[str, FailedTestSummary]]:
-    """Примеры кластера с тестами. Ни у одного нет лога, а у участника есть — он добавляется
-    отдельным примером «с логом приложения», со своим сообщением и своей операцией: лог
-    другого теста под сообщением представителя выглядел бы логом его операции."""
+    """Примеры кластера с тестами. Ни у одного нет лога приложения (или вообще никакого лога),
+    а у участника есть — он добавляется отдельным примером «с логом приложения», со своим
+    сообщением и своей операцией: лог другого теста под сообщением представителя выглядел бы
+    логом его операции."""
     found = [(example.role, tests_by_id[example.test_result_id]) for example in cluster.examples
              if example.test_result_id in tests_by_id]
-    if found and not any(test.log_snippet and test.log_snippet.strip()
-                         for _role, test in found):
-        source = select_log_source(cluster, tests_by_id)
-        if source is not None:
-            found.append(("log", source))
+    if found:
+        chosen_ids = {test.test_result_id for _role, test in found}
+        if not any(has_service_log(test.log_snippet) for _role, test in found):
+            source = select_log_source(cluster, tests_by_id)
+            if (
+                source is not None
+                and source.test_result_id not in chosen_ids
+                and (
+                    has_service_log(source.log_snippet)
+                    or not any(test.log_snippet and test.log_snippet.strip() for _role, test in found)
+                )
+            ):
+                found.append(("log", source))
     return found
 
 
@@ -610,6 +633,7 @@ def build_cluster_task_with_sources(
     kb_matches: list[dict[str, Any]] | None = None,
     recurrence: dict[str, Any] | None = None,
     images: dict[int, TaskImage] | None = None,
+    has_hidden_log: bool = False,
 ) -> ClusterTask:
     """Собрать markdown-задание на анализ одного кластера.
 
@@ -627,7 +651,8 @@ def build_cluster_task_with_sources(
         return _examples_task(cluster, examples, settings, kb_matches=kb_matches,
                               recurrence=recurrence, frames=frames, hints=hints,
                               head=(position, total, launch_id, answer_path, next_command),
-                              tests_by_id=tests_by_id, images=shown_images)
+                              tests_by_id=tests_by_id, images=shown_images,
+                              has_hidden_log=has_hidden_log)
     log_test = _single_log_test(cluster, tests_by_id, log_snippet)
     if log_snippet:
         other_test = (log_test.name if log_test is not None and representative is not None
@@ -688,6 +713,7 @@ def build_cluster_task_with_sources(
         has_kb=bool(kb_matches),
         log_not_found=log_not_found,
         has_images=bool(shown_images),
+        has_hidden_log=has_hidden_log,
     )
     shown = []
     if representative is not None:
@@ -711,13 +737,17 @@ def _examples_task(
     head: tuple[int, int, int, str, str],
     tests_by_id: dict[int, FailedTestSummary],
     images: list[TaskImage],
+    has_hidden_log: bool = False,
 ) -> ClusterTask:
     """Задание по нескольким примерам: у каждого свой блок данных и своя доля лимитов."""
     raw_logs = [
         test.log_snippet if test.log_snippet and test.log_snippet.strip() else None
         for _role, test in examples
     ]
-    log_shares = redistributed_shares([bool(log) for log in raw_logs])
+    log_budgets = allocate_budgets(
+        [_log_demand(log) if log else 0 for log in raw_logs],
+        settings.llm_prompt_log_max_chars,
+    )
     trace_shares = redistributed_shares(
         distinct_trace_flags([test.status_trace for _role, test in examples])
     )
@@ -725,7 +755,7 @@ def _examples_task(
     for index, (role, test) in enumerate(examples):
         log = raw_logs[index]
         if log:
-            budget = max(1, int(settings.llm_prompt_log_max_chars * log_shares[index]))
+            budget = max(1, log_budgets[index])
             error = (test.log_selection_error if test.log_selection_error is not None
                      else selection_error_text(test.status_message, test.status_trace,
                                                test.correlation_hint))
@@ -759,6 +789,7 @@ def _examples_task(
         examples=len(examples),
         log_not_found=log_not_found,
         has_images=bool(images),
+        has_hidden_log=has_hidden_log,
     )
     shown = [{"role": role, "test_result_id": test.test_result_id} for role, test in examples]
     return _assemble(cluster, prompt, task, tests_by_id, frames, hints, kb_matches, recurrence,
@@ -883,7 +914,7 @@ def _render_images(
 
 def build_task_text(
     *, has_symptom: bool, has_log: bool, low_evidence: bool, has_kb: bool, examples: int = 1,
-    log_not_found: bool = False, has_images: bool = False,
+    log_not_found: bool = False, has_images: bool = False, has_hidden_log: bool = False,
 ) -> str:
     """Блок «Задание»: формат ответа и подсказки под то, что есть в данных.
 
@@ -927,14 +958,24 @@ def build_task_text(
               + (" (и скриншоту, если он открылся)" if has_images else ""))
         # Обязательного начала «лога в данных нет» больше нет: в проектах без логов оно
         # повторялось у каждой проблемы и ничего не добавляло к выводу.
-        what = (
-            f"1–2 предложения по {by}. Записей операции этого теста в общем логе нет: "
-            "не пиши, что лог пуст или без ошибок, и ошибок других тестов не додумывай."
-        ) if log_not_found else (
-            f"1–2 предложения по {by}. Что лога в данных нет, здесь не пиши; был ли лог и "
-            "что в нём — неизвестно: не пиши, что лог пуст или без ошибок, и содержимое "
-            "лога не выдумывай."
-        )
+        if log_not_found:
+            what = (
+                f"1–2 предложения по {by}. Записей операции этого теста в общем логе нет: "
+                "не пиши, что лог пуст или без ошибок, и ошибок других тестов не додумывай."
+            )
+        elif has_hidden_log:
+            what = (
+                f"1–2 предложения по {by}. Записи лога сервиса не вошли в лимит задания и "
+                "указаны в разделе «Скрытая часть лога» выше — при необходимости дочитай их "
+                "командой оттуда; не пиши, что лога не было или что он пуст, и содержимое "
+                "непрочитанной части не выдумывай."
+            )
+        else:
+            what = (
+                f"1–2 предложения по {by}. Что лога в данных нет, здесь не пиши; был ли лог и "
+                "что в нём — неизвестно: не пиши, что лог пуст или без ошибок, и содержимое "
+                "лога не выдумывай."
+            )
         missing_log = (
             "В «НЕ ХВАТАЕТ» укажи лог операции теста (при 502/503/504 — и балансировщика): "
             "«нет» тут не подходит."

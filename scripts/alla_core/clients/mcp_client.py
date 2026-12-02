@@ -1005,15 +1005,53 @@ def _cap_attachment_bytes(
     mime: str | None,
     allow_head_tail: bool = False,
 ) -> bytes:
-    """Обрезать вложение до ``cap`` байт: для текста безопасно по границе символа UTF-8,
-    сохраняя исходную нумерацию строк с начала файла; для бинарных — ровно ``cap`` байт."""
-    del allow_head_tail  # оставлен для совместимости вызовов; склейка head+tail сбивает номера строк
+    """Обрезать вложение до ``cap`` байт: для бинарных — ровно ``cap`` байт; для
+    многострочного текста при ``allow_head_tail=True`` сохраняет голову (20 %) и хвост (80 %)
+    с маркером числа пропущенных строк (``iter_events`` сохраняет точную нумерацию строк
+    хвоста); для однострочных или короткого лимита — безопасный UTF-8 префикс."""
     if len(data) <= cap or cap <= 0:
         return data[:max(0, cap)]
     kind = (mime or "").lower().split(";")[0].strip()
     is_text_mime = kind.startswith(_TEXT_TYPES) or kind.endswith(("+json", "+xml"))
     if (kind and not is_text_mime) or data.startswith(_BINARY_MAGIC) or b"\x00" in data[:4096]:
         return data[:cap]
+    if allow_head_tail and cap >= 512 and b"\n" in data:
+        # Не вставляем текстовый маркер внутрь структурированного JSON/XML документа
+        # (чтобы не ломать парсеры ijson/json.loads); head+tail — для текстовых и NDJSON-логов.
+        is_structured_doc = kind in (
+            "application/json", "text/json", "application/xml", "text/xml",
+        ) or kind.endswith(("+json", "+xml"))
+        if not is_structured_doc:
+            from alla_core.utils.log_events import ATTACHMENT_GAP_MARKER_FMT, ATTACHMENT_GAP_RE
+
+            reserve = len(ATTACHMENT_GAP_MARKER_FMT.format(lines=999_999_999).encode("utf-8")) + 2
+            if cap > reserve + 256:
+                body_cap = cap - reserve
+                head_cap = max(128, body_cap // 5)
+                tail_cap = body_cap - head_cap
+                head_raw = _trim_utf8_prefix(data, head_cap)
+                head_nl = head_raw.rfind(b"\n")
+                tail_start_min = len(data) - tail_cap
+                tail_nl = data.find(b"\n", tail_start_min)
+                if head_nl >= 0 and tail_nl >= 0 and head_nl + 1 < tail_nl + 1 < len(data):
+                    head = data[:head_nl + 1]
+                    tail = data[tail_nl + 1:]
+                    middle = data[head_nl + 1:tail_nl + 1]
+                    skipped_lines = middle.count(b"\n")
+                    # Если вложение уже резалось ранее (например, _stored_bytes > _max_attachment_bytes),
+                    # учитываем строки внутри проглоченного маркера, чтобы нумерация хвоста не сбивалась.
+                    if b"[\x2e\x2e\x2e " in middle or b"[... " in middle:
+                        for mid_line in middle.decode("utf-8", errors="ignore").splitlines():
+                            prev_gap = ATTACHMENT_GAP_RE.fullmatch(mid_line.strip())
+                            if prev_gap is not None:
+                                skipped_lines += max(0, int(prev_gap.group("lines")) - 1)
+                    if skipped_lines > 0:
+                        marker = (
+                            ATTACHMENT_GAP_MARKER_FMT.format(lines=skipped_lines) + "\n"
+                        ).encode("utf-8")
+                        combined = head + marker + tail
+                        if len(combined) <= cap:
+                            return combined
     return _trim_utf8_prefix(data, cap)
 
 
