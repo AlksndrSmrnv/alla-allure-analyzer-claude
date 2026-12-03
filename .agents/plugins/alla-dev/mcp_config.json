@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "alla-serena": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "SERENA=$(command -v serena || echo \"$HOME/.local/bin/serena\"); exec \"$SERENA\" start-mcp-server --context ide --agent-interface tools --project-from-cwd --mode no-memories --mode no-onboarding --enable-web-dashboard false --log-level WARNING"
+      ]
+    }
+  }
+}

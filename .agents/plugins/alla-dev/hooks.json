@@ -1,0 +1,44 @@
+{
+  "alla-quality": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 ./scripts/alla_hook.py",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 ./scripts/alla_hook.py",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 ./scripts/alla_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "command": "/usr/bin/python3 ./scripts/alla_hook.py",
+        "timeout": 120
+      }
+    ]
+  }
+}

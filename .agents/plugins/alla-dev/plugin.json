@@ -1,0 +1,6 @@
+{
+  "name": "alla-dev",
+  "displayName": "Alla Dev Toolkit",
+  "version": "1.1.0",
+  "description": "Development toolkit for alla-launch: Serena Python MCP, qwen-executor-review subagent, alla-eval and alla-release skills, holdout guard, pre-commit gate, post-edit lint/docs checks, and contextual .claude/rules loading."
+}
