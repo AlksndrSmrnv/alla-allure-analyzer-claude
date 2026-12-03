@@ -116,6 +116,107 @@ def test_quote_parts_must_follow_in_order() -> None:
     assert quote_found("alpha … gamma", text)
     assert quote_found("alpha...delta", text)
     assert not quote_found("gamma … alpha", text)
+    assert not quote_found("", text)
+    assert not quote_found("…", text)
+
+
+def test_json_escaped_quotes_and_controls_match_unescaped_observations() -> None:
+    """Цитата без JSON-экранирования совпадает с сырым JSON-ответом в источнике (N01)."""
+    json_sources = {
+        "S1": {
+            "kind": "message",
+            "text": (
+                'Response body: {"timestamp":"2026-09-01T10:00:00Z","status":500,'
+                '"message":"Cannot invoke \\"Customer.getId()\\" because \\"customer\\" is null"}'
+            ),
+        },
+        "S2": {
+            "kind": "log",
+            "text": (
+                '{"error":"NullPointerException: customer is null\\n\\tat OrderService.create(OrderService.java:42)\\r\\n'
+                'path: C:\\\\new\\\\test\\\\run.log url: https:\\/\\/api.local\\/orders"}'
+            ),
+        },
+        "S3": {
+            "kind": "log",
+            "text": (
+                '{\\"nested\\":\\"Cannot invoke \\\\\\"Customer.getId()\\\\\\"\\\\n'
+                'and double \\\\"orderId\\\\" is missing\\"}'
+            ),
+        },
+    }
+    valid_lines = [
+        '- [S1] «Cannot invoke "Customer.getId()" because "customer" is null»',
+        '- [S1] «Cannot invoke \\"Customer.getId()\\" because \\"customer\\" is null»',
+        '- [S1] «Cannot invoke "Customer.getId()" … "customer" is null»',
+        (
+            '- [S2] «NullPointerException: customer is null '
+            'at OrderService.create(OrderService.java:42) '
+            'path: C:\\new\\test\\run.log url: https://api.local/orders»'
+        ),
+        '- [S3] «Cannot invoke "Customer.getId()" and double "orderId" is missing»',
+    ]
+    for line in valid_lines:
+        text = HEAD + "НАБЛЮДЕНИЯ:\n" + line + "\n" + TAIL
+        assert validate_analysis(
+            parse_analysis(text), Path("."), observed=True, sources=json_sources
+        ) == [], line
+
+
+def test_json_escaped_quote_in_another_source_reports_that_source() -> None:
+    """Запасная проверка JSON-экранирования применяется и при поиске цитаты в других кусках."""
+    json_sources = {
+        "S1": {"kind": "message", "text": "expected: <200> but was: <500>"},
+        "S2": {
+            "kind": "log",
+            "text": (
+                'Response body: {"message":"Cannot invoke \\"Customer.getId()\\" '
+                'because \\"customer\\" is null"}'
+            ),
+        },
+    }
+    text = (
+        HEAD
+        + 'НАБЛЮДЕНИЯ:\n- [S1] «Cannot invoke "Customer.getId()" because "customer" is null»\n'
+        + TAIL
+    )
+    errors = validate_analysis(parse_analysis(text), Path("."), observed=True, sources=json_sources)
+    assert any("есть в S2, а не в S1 — укажи [S2]" in error for error in errors), errors
+
+
+@pytest.mark.parametrize(("line", "expected_error"), [
+    (
+        '- [S1] «Cannot invoke "Customer.getId()" because "order" is null»',
+        "нет в S1",
+    ),
+    (
+        "- [S1] «Cannot invoke Customer.getId() because customer is null»",
+        "нет в S1",
+    ),
+    (
+        '- [S1] «"customer" is null … "Customer.getId()"»',
+        "нет в S1",
+    ),
+    (
+        '- [S1] «"is null"»',
+        "слишком короткая",
+    ),
+])
+def test_json_escape_fallback_still_rejects_hallucinated_reordered_or_short_quotes(
+    line: str, expected_error: str
+) -> None:
+    json_sources = {
+        "S1": {
+            "kind": "message",
+            "text": (
+                'Response body: {"message":"Cannot invoke \\"Customer.getId()\\" '
+                'because \\"customer\\" is null"}'
+            ),
+        },
+    }
+    text = HEAD + "НАБЛЮДЕНИЯ:\n" + line + "\n" + TAIL
+    errors = validate_analysis(parse_analysis(text), Path("."), observed=True, sources=json_sources)
+    assert any(expected_error in error for error in errors), errors
 
 
 def test_next_and_verify_reject_a_quote_from_another_source(

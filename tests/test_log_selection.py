@@ -475,3 +475,154 @@ def test_focus_log_block_overhead_enforces_total_budget_in_one_pass():
     data_pieces = [piece for piece in log_pieces(focused) if not piece.meta]
     assert data_pieces
     assert len(focused) + len(data_pieces) * overhead <= budget
+
+
+def test_warn_outranks_info_and_error_outranks_warn_in_streaming_and_focus():
+    """Приоритет отбора: ERROR (2) > WARN (1) > INFO/DEBUG (0) — и в потоке, и в focus_log."""
+    from alla_core.utils.log_focus import StreamingLogSelector, focus_log
+
+    info_blocks = [
+        f"[строка {i + 1}]\n2026-10-14 11:00:{i:02d}.100 [INFO] OrderService createOrder "
+        f"ORD-11 payload {'x' * 90}"
+        for i in range(15)
+    ]
+    warn_block = (
+        "[строка 20]\n2026-10-14 11:00:20.000 [WARN] CircuitBreaker: upstream latency spike"
+    )
+    error_block = (
+        "[строка 25]\n2026-10-14 11:00:25.000 [ERROR] LedgerEngine: invariant violation"
+    )
+    body = "\n\n".join([*info_blocks, warn_block, error_block])
+    error_text = "OrderService createOrder ORD-11 payload"
+
+    # Бюджет хватает на ERROR + WARN, но не на все INFO (несмотря на совпадение слов в INFO)
+    selector = StreamingLogSelector(error_text, 600)
+    selector.add_section("--- [файл: service.log] ---", body)
+    streamed = selector.render()
+    assert len(streamed) <= 600
+    assert "invariant violation" in streamed
+    assert "upstream latency spike" in streamed
+
+    focused = focus_log(f"--- [файл: service.log] ---\n{body}", error_text, 600)
+    assert len(focused) <= 600
+    assert "invariant violation" in focused
+    assert "upstream latency spike" in focused
+
+    # Очень тесный бюджет (влезает только ERROR): ERROR строго вытесняет WARN
+    padded_warn = warn_block + " " + ("w" * 160)
+    padded_error = error_block + " " + ("e" * 160)
+    tight_selector = StreamingLogSelector(error_text, 380)
+    tight_selector.add_section("--- [файл: service.log] ---", f"{padded_warn}\n\n{padded_error}")
+    tight_streamed = tight_selector.render()
+    assert "invariant violation" in tight_streamed
+    assert "upstream latency spike" not in tight_streamed
+
+    tight_focused = focus_log(
+        f"--- [файл: service.log] ---\n{padded_warn}\n\n{padded_error}", error_text, 380,
+    )
+    assert "invariant violation" in tight_focused
+    assert "upstream latency spike" not in tight_focused
+
+
+def test_structured_json_journal_ranks_error_above_warn_above_info():
+    """В JSON-журнале WARN-запись побеждает INFO с совпавшими словами, а ERROR побеждает WARN."""
+    from alla_core.utils.log_focus import focus_log
+
+    entries = [
+        {
+            "deploymentUnit": "payhub",
+            "logLevel": "INFO",
+            "message": f"OrderService createOrder step {i} " + ("x" * 70),
+        }
+        for i in range(18)
+    ]
+    entries[9] = {
+        "deploymentUnit": "payhub",
+        "logLevel": "WARN",
+        "message": "SettlementLock: retry contention detected",
+    }
+    body = json.dumps(entries, ensure_ascii=False, indent=2)
+    focused = focus_log(
+        f"--- [журнал: journal.json] ---\n{body}",
+        "OrderService createOrder step",
+        900,
+    )
+    assert len(focused) <= 900
+    assert "SettlementLock: retry contention detected" in focused
+
+
+def test_low_priority_budget_and_line_cap_trim_info_without_shrinking_error_or_warn():
+    """``low_priority_budget`` и ``low_priority_max_lines`` режут INFO-шум даже внутри общего
+    лимита 20 КБ, но сохраняют полный бюджет для ERROR/WARN."""
+    from alla_core.utils.log_focus import focus_log
+
+    # 1) 14 КБ чистых INFO (< 20 КБ) всё равно подрезаются до low_priority_budget
+    info_blocks = [
+        f"[строка {i}]\n2026-10-14 10:00:{i % 60:02d} [INFO] Pipeline stage={i:03d} " + ("a" * 160)
+        for i in range(1, 71)
+    ]
+    info_snippet = "--- [файл: app.log] ---\n" + "\n\n".join(info_blocks)
+    assert len(info_snippet) < 20_000
+    capped = focus_log(
+        info_snippet, "unrelated", 20_000,
+        low_priority_budget=4_000, low_priority_max_lines=60,
+    )
+    assert len(capped) < 5_000
+    assert "stage=001" in capped and "stage=070" in capped
+    assert "stage=035" not in capped
+    assert "[… пропущено блоков:" in capped
+
+    # 2) Короткие INFO-строки (мало символов, много строк) режутся по low_priority_max_lines
+    from alla_core.utils.log_focus import log_pieces
+
+    short_info = "--- [файл: short.log] ---\n" + "\n\n".join(
+        f"[строка {i}]\n2026-10-14 10:00:{i % 60:02d} [INFO] tick {i}" for i in range(1, 121)
+    )
+    capped_lines = focus_log(
+        short_info, "unrelated", 20_000,
+        low_priority_budget=6_000, low_priority_max_lines=30,
+    )
+    kept_short_blocks = [piece for piece in log_pieces(capped_lines) if not piece.meta]
+    assert len(kept_short_blocks) == 15  # 15 однострочных блоков × 2 строки в clusters/NN.md = 30
+    assert "tick 1\n" in capped_lines or "tick 1" in capped_lines
+    assert "tick 120" in capped_lines
+    assert "tick 60" not in capped_lines
+
+    # 3) ERROR и WARN сохраняют полный 20 КБ бюджет без урезания по low_priority_budget
+    error_blocks = [
+        f"[строка {i}]\n2026-10-14 10:00:{i % 60:02d} [ERROR] Failure #{i:03d} " + ("e" * 160)
+        for i in range(1, 71)
+    ]
+    error_snippet = "--- [файл: err.log] ---\n" + "\n\n".join(error_blocks)
+    kept_errors = focus_log(
+        error_snippet, "unrelated", 20_000,
+        low_priority_budget=4_000, low_priority_max_lines=30,
+    )
+    assert kept_errors == error_snippet
+
+    warn_blocks = [
+        f"[строка {i}]\n2026-10-14 10:00:{i % 60:02d} [WARN] Warning #{i:03d} " + ("w" * 160)
+        for i in range(1, 71)
+    ]
+    warn_snippet = "--- [файл: warn.log] ---\n" + "\n\n".join(warn_blocks)
+    kept_warns = focus_log(
+        warn_snippet, "unrelated", 20_000,
+        low_priority_budget=4_000, low_priority_max_lines=30,
+    )
+    assert kept_warns == warn_snippet
+
+    # 4) Одиночный гигантский многострочный INFO-блок урезается с сохранением пометки, головы и хвоста
+    huge_info = (
+        "--- [файл: big.log] ---\n[строки 1–160]\n"
+        "2026-10-14 10:00:01 [INFO] Huge dump head\n"
+        + "\n".join(f"  item_{i:03d}=ok" for i in range(1, 159))
+        + "\n  item_tail=done"
+    )
+    capped_single = focus_log(
+        huge_info, "unrelated", 20_000,
+        low_priority_budget=4_800, low_priority_max_lines=24,
+    )
+    assert "[строки 1–160]" in capped_single
+    assert "Huge dump head" in capped_single
+    assert "item_tail=done" in capped_single
+    assert len(capped_single.splitlines()) <= 32

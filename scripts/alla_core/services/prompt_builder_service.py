@@ -40,6 +40,8 @@ __all__ = [
     "MAX_OPERATION_IDS",
     "DEFAULT_TRACE_MAX_CHARS",
     "DEFAULT_LOG_MAX_CHARS",
+    "DEFAULT_LOW_PRIORITY_LOG_MAX_CHARS",
+    "DEFAULT_LOW_PRIORITY_LOG_MAX_LINES",
 ]
 
 DEFAULT_MESSAGE_MAX_CHARS: int = 0
@@ -47,6 +49,11 @@ SAFETY_MESSAGE_MAX_CHARS: int = 24_000
 MAX_OPERATION_IDS: int = 8
 DEFAULT_TRACE_MAX_CHARS: int = 2000
 DEFAULT_LOG_MAX_CHARS = 20_000
+# Потолок для чистых низкоприоритетных блоков (INFO/DEBUG) внутри задания clusters/NN.md:
+# ERROR/WARN сохраняют полный DEFAULT_LOG_MAX_CHARS, а повторяющийся INFO-шум не раздувает
+# файл за порог одного read_file (~24 КБ / ~200 строк); вытесненное доступно через `log`.
+DEFAULT_LOW_PRIORITY_LOG_MAX_CHARS: int = 4_800
+DEFAULT_LOW_PRIORITY_LOG_MAX_LINES: int = 72
 COALESCE_MAX_CHARS = 2500
 
 DATA_HEADING = "## Данные"

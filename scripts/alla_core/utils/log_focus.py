@@ -17,7 +17,13 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from alla_core.utils.log_events import ERROR_LEVELS, SOURCE_MARK_RE, has_error_fields, iter_events
+from alla_core.utils.log_events import (
+    ERROR_LEVELS,
+    SOURCE_MARK_RE,
+    LogEvent,
+    has_error_fields,
+    iter_events,
+)
 
 FOCUS_NOTE = "[лог сокращён: отобраны блоки по связи с ошибкой, пропуски помечены]"
 CONTEXT_LINES = 4
@@ -26,10 +32,19 @@ ERROR_HINT_BONUS = 0.5
 MIN_FRAGMENT_CHARS = 80
 LINE_HEAD_CHARS = 120
 
+PRIORITY_LOW = 0    # обычные записи лога (INFO/DEBUG/TRACE/NOTICE) и их продолжения
+PRIORITY_WARN = 1   # предупреждения (WARN/WARNING/WRN) и их продолжения
+PRIORITY_HIGH = 2   # события-ошибки, поля ошибки и прочие секции (HTTP, не-лог)
+
+_WARN_LEVELS = frozenset({"WARN", "WARNING", "WRN"})
 _JSON_LEVEL_KEYS = frozenset({"level", "loglevel", "severity", "lvl", "log_level"})
-_JSON_NON_ERROR_LEVELS = frozenset({
-    "INFO", "DEBUG", "TRACE", "WARN", "WARNING", "NOTICE", "FINE", "FINER", "FINEST", "VERBOSE",
+_JSON_LOW_LEVELS = frozenset({
+    "INFO", "INFORMATION", "INF", "DEBUG", "DBG", "TRACE", "NOTICE",
+    "FINE", "FINER", "FINEST", "CONFIG", "VERBOSE", "VRB",
 })
+_JSON_NUMERIC_ERROR_LEVELS = frozenset({3, 4, 5, 50, 60})
+_JSON_NUMERIC_WARN_LEVELS = frozenset({2, 40})
+_JSON_NUMERIC_LOW_LEVELS = frozenset({-1, 0, 1, 10, 20, 30})
 _JSON_EXCEPTION_KEYS = frozenset({"exception", "stacktrace", "stack_trace", "stack", "throwable"})
 _JSON_OK_VALUES = frozenset({"", "null", "none", "nil", "ok", "success", "false", "0"})
 
@@ -85,8 +100,8 @@ class _Block:
     header: str | None = None
     source_position: int = 0
     source_total: int = 0
-    # 1 — события-ошибки и прочие секции (HTTP, журнал); 0 — обычные записи лога (INFO/WARN/DEBUG).
-    priority: int = 1
+    # 2 — события-ошибки и прочие секции (HTTP, не-лог); 1 — WARN; 0 — INFO/DEBUG.
+    priority: int = PRIORITY_HIGH
 
     @property
     def cost(self) -> int:
@@ -166,6 +181,28 @@ def _order_by_priority(blocks: list[_Block]) -> list[_Block]:
     return ordered
 
 
+def _rendered_lines(text: str) -> int:
+    """Сколько строк займёт блок в ``clusters/NN.md`` (с учётом пустой строки-разделителя)."""
+    mark, _ = _split_source_mark(text)
+    base = text.count("\n") + 1
+    return base if mark is not None else base + 1
+
+
+def _cap_block_lines(text: str, max_lines: int) -> str:
+    """Урезать одиночный крупный низкоприоритетный блок по числу строк, сохранив голову, хвост и пометку."""
+    if max_lines <= 0 or _rendered_lines(text) <= max_lines:
+        return text
+    mark, body = _split_source_mark(text)
+    body_lines = body.split("\n")
+    allowed = max(3, max_lines - 1)
+    if len(body_lines) <= allowed:
+        return text
+    head_n = max(1, (allowed - 1) // 2)
+    tail_n = max(1, allowed - 1 - head_n)
+    trimmed = "\n".join([*body_lines[:head_n], "[…]", *body_lines[-tail_n:]])
+    return f"{mark}\n{trimmed}" if mark is not None else trimmed
+
+
 def focus_log(
     snippet: str,
     error_text: str,
@@ -173,15 +210,27 @@ def focus_log(
     *,
     log_selection_truncated: bool = False,
     block_overhead: int = 0,
+    low_priority_budget: int | None = None,
+    low_priority_max_lines: int | None = None,
 ) -> str:
     """Вернуть лог не длиннее ``budget`` символов (короткий — без изменений).
 
     ``block_overhead`` — стоимость заголовка одного куска (например, ``--- [S99 · …] ---``),
     чтобы вызывающий (``cluster_task.fit_log``) уложился в бюджет за один проход: итог
     выдерживает ``len(result) + число_выбранных_блоков * block_overhead <= budget``.
+
+    ``low_priority_budget`` / ``low_priority_max_lines`` — отдельный потолок для чистых
+    низкоприоритетных блоков (``INFO``/``DEBUG``, ``priority == PRIORITY_LOW``): события
+    ``ERROR`` и ``WARN`` сохраняют полный ``budget``, а повторяющийся ``INFO``-шум не
+    раздувает ``clusters/NN.md`` за пределы одного ``read_file``.
     """
     extra = max(0, block_overhead)
-    if extra == 0 and len(snippet) <= budget:
+    if (
+        extra == 0
+        and len(snippet) <= budget
+        and (low_priority_budget is None or len(snippet) <= low_priority_budget)
+        and (low_priority_max_lines is None or snippet.count("\n") + 2 <= low_priority_max_lines)
+    ):
         return snippet
     tokens = error_tokens(error_text)
     raw_snippet = snippet
@@ -194,7 +243,7 @@ def focus_log(
     originals: dict[int, str] = {}
     half_budget = max(MIN_FRAGMENT_CHARS, (budget - extra) // 2) if extra else budget // 2
     for section_index, (_header, texts) in enumerate(sections):
-        in_non_error = False
+        continuation_priority: int | None = None
         for original in texts:
             # Старые пропуски — метаданные, а не важные блоки. Они объединяются
             # с новыми пропусками при render; единственная закрепляемая пометка — footer.
@@ -211,10 +260,12 @@ def focus_log(
                     # продолжения к текущей обычной записи; сбрасывают только межблочные
                     # пропуски («[… пропущено блоков: …]» или самостоятельный блок «[…]»).
                     if piece.strip() != "[…]" or original.strip() == "[…]":
-                        in_non_error = False
+                        continuation_priority = None
                     blocks.append(_Block(section_index, position, "", 0.0, None, gap=True))
                     continue
-                block_priority, in_non_error = _classify_block(piece, in_non_error=in_non_error)
+                block_priority, continuation_priority = _classify_block(
+                    piece, continuation_priority=continuation_priority,
+                )
                 originals[position] = piece
                 text = piece.strip("\n")
                 blocks.append(_Block(
@@ -224,7 +275,20 @@ def focus_log(
                 ))
 
     non_gap_count = sum(1 for b in blocks if not b.gap)
-    if len(raw_snippet) + non_gap_count * extra <= budget:
+    low_blocks = [b for b in blocks if not b.gap and b.priority == PRIORITY_LOW]
+    low_over_budget = (
+        low_priority_budget is not None
+        and sum(b.cost + extra for b in low_blocks) > low_priority_budget
+    )
+    low_over_lines = (
+        low_priority_max_lines is not None
+        and sum(_rendered_lines(b.text) for b in low_blocks) > low_priority_max_lines
+    )
+    if (
+        len(raw_snippet) + non_gap_count * extra <= budget
+        and not low_over_budget
+        and not low_over_lines
+    ):
         return raw_snippet
 
     base_overhead = _overhead(sections) + (len(footer) + 2 if footer else 0)
@@ -233,28 +297,82 @@ def focus_log(
         b.position: min(len(b.text), half_budget) + 2 + extra
         for b in blocks if not b.gap
     }
+    low_max_single = (
+        max(MIN_FRAGMENT_CHARS, low_priority_budget - extra - 2)
+        if low_priority_budget is not None
+        else None
+    )
+    low_half = (
+        max(MIN_FRAGMENT_CHARS, (low_priority_budget - extra) // 2)
+        if low_priority_budget is not None
+        else None
+    )
+    low_capped_costs = (
+        {b.position: min(len(b.text), low_half) + 2 + extra for b in low_blocks}
+        if low_half is not None
+        else {}
+    )
     for block in blocks:
         if block.gap:
             continue
         # Считаем конкуренцию только с блоками не ниже нашего приоритета, чтобы пачка INFO
-        # (priority=0) не урезала единственный крупный ERROR-блок (priority=1) до half_budget.
+        # (priority=0) не урезала единственный крупный ERROR/WARN-блок до half_budget.
         other_cost = sum(
             capped_costs[other.position]
             for other in blocks
             if not other.gap and other.position != block.position and other.priority >= block.priority
         )
         block_limit = min(max_single, max(half_budget, budget - base_overhead - extra - 2 - other_cost))
+        if (
+            block.priority == PRIORITY_LOW
+            and low_priority_budget is not None
+            and low_max_single is not None
+            and low_half is not None
+        ):
+            other_low_cost = sum(
+                low_capped_costs[other.position]
+                for other in low_blocks
+                if other.position != block.position
+            )
+            low_limit = min(
+                low_max_single,
+                max(low_half, low_priority_budget - extra - 2 - other_low_cost),
+            )
+            block_limit = min(block_limit, low_limit)
         if len(block.text) > block_limit:
             block.text = _shrink_block(block.text, tokens, block_limit)
+        if (
+            block.priority == PRIORITY_LOW
+            and low_priority_max_lines is not None
+            and _rendered_lines(block.text) > low_priority_max_lines
+        ):
+            block.text = _cap_block_lines(block.text, low_priority_max_lines)
 
     priority = _order_by_priority(blocks)
     chosen: list[_Block] = []
     available = budget - _overhead(sections) - (len(footer) + 2 if footer else 0)
+    low_available = (
+        min(available, low_priority_budget)
+        if low_priority_budget is not None
+        else None
+    )
+    low_lines_left = low_priority_max_lines
     for block in priority:
         block_cost = block.cost + extra
-        if block_cost <= available:
-            chosen.append(block)
-            available -= block_cost
+        if block_cost > available:
+            continue
+        if block.priority == PRIORITY_LOW:
+            if low_available is not None and block_cost > low_available:
+                continue
+            block_lines = _rendered_lines(block.text)
+            if low_lines_left is not None and block_lines > low_lines_left:
+                continue
+            if low_available is not None:
+                low_available -= block_cost
+            if low_lines_left is not None:
+                low_lines_left -= block_lines
+        chosen.append(block)
+        available -= block_cost
 
     result = _render(sections, blocks, {b.position for b in chosen}, footer=footer)
     while len(result) + len(chosen) * extra > budget and chosen:
@@ -265,10 +383,17 @@ def focus_log(
         # блока (из исходного текста), чем одни пометки о пропусках. Если
         # пояснение съест почти весь лимит — без него: обрезку и так видно по «…».
         best = originals[priority[0].position].strip("\n")
+        effective_budget = budget
+        if priority[0].priority == PRIORITY_LOW and low_priority_budget is not None:
+            effective_budget = min(budget, max(MIN_FRAGMENT_CHARS, low_priority_budget))
         # Footer не должен вытеснить весь полезный текст. Tiny-budget fallback
         # может опустить заголовки промпта, но всегда выбирает настоящий блок.
         footer_suffix = f"\n\n{footer}" if footer else ""
-        fallback_budget = budget - extra if extra and budget - extra >= MIN_FRAGMENT_CHARS else budget
+        fallback_budget = (
+            effective_budget - extra
+            if extra and effective_budget - extra >= MIN_FRAGMENT_CHARS
+            else effective_budget
+        )
         room = fallback_budget - len(FOCUS_NOTE) - 2 - len(footer_suffix)
         if room >= MIN_FRAGMENT_CHARS:
             return f"{FOCUS_NOTE}\n\n{_marked_fragment(best, tokens, room)}{footer_suffix}"
@@ -363,7 +488,7 @@ def _score(text: str, tokens: dict[str, float]) -> float:
 
 
 def _classify_json_object(body: str) -> int | None:
-    """Приоритет многострочного JSON-объекта журнала: 1 — ошибка/поля ошибки, 0 — INFO/WARN/DEBUG."""
+    """Приоритет многострочного JSON-объекта журнала: 2 — ошибка/поля ошибки, 1 — WARN, 0 — INFO/DEBUG."""
     stripped = body.strip()
     if "\n" not in stripped or not (stripped.startswith("{") and stripped.endswith("}")):
         return None
@@ -374,57 +499,87 @@ def _classify_json_object(body: str) -> int | None:
     if not isinstance(obj, dict):
         return None
     if has_error_fields(stripped):
-        return 1
-    found_non_error_level = False
+        return PRIORITY_HIGH
+    found_warn_level = False
+    found_low_level = False
     for key, val in obj.items():
         kl = str(key).lower()
-        if kl in _JSON_LEVEL_KEYS and isinstance(val, str):
-            upper = val.strip().upper()
-            if upper in ERROR_LEVELS:
-                return 1
-            if upper in _JSON_NON_ERROR_LEVELS:
-                found_non_error_level = True
+        if kl in _JSON_LEVEL_KEYS:
+            if isinstance(val, str):
+                upper = val.strip().upper()
+                if upper in ERROR_LEVELS:
+                    return PRIORITY_HIGH
+                if upper in _WARN_LEVELS:
+                    found_warn_level = True
+                elif upper in _JSON_LOW_LEVELS:
+                    found_low_level = True
+            elif isinstance(val, int) and not isinstance(val, bool):
+                if val in _JSON_NUMERIC_ERROR_LEVELS:
+                    return PRIORITY_HIGH
+                if val in _JSON_NUMERIC_WARN_LEVELS:
+                    found_warn_level = True
+                elif val in _JSON_NUMERIC_LOW_LEVELS:
+                    found_low_level = True
         elif kl in _JSON_EXCEPTION_KEYS and val is not None:
             if isinstance(val, str):
                 if val.strip().lower() not in _JSON_OK_VALUES:
-                    return 1
+                    return PRIORITY_HIGH
             elif val:
-                return 1
-    return 0 if found_non_error_level else None
+                return PRIORITY_HIGH
+    if found_warn_level:
+        return PRIORITY_WARN
+    if found_low_level:
+        return PRIORITY_LOW
+    return None
 
 
-def _classify_block(text: str, *, in_non_error: bool) -> tuple[int, bool]:
-    """Приоритет блока (1 — ошибка или не-лог, 0 — обычная запись лога) и состояние
-    «продолжаем обычную запись» для следующего абзаца той же секции.
+def _event_priority(event: LogEvent) -> int:
+    if event.kind != "level" or event.reports_error:
+        return PRIORITY_HIGH
+    if event.level and event.level.upper() in _WARN_LEVELS:
+        return PRIORITY_WARN
+    return PRIORITY_LOW
+
+
+def _classify_block(text: str, *, continuation_priority: int | None) -> tuple[int, int | None]:
+    """Приоритет блока (2 — ошибка или не-лог, 1 — WARN, 0 — INFO/DEBUG) и приоритет
+    продолжения для следующего абзаца той же секции.
 
     Ошибки лога (уровень ошибки, Traceback, исключение, поля ошибки ответа) всегда идут
-    выше обычных записей (INFO/WARN/DEBUG), даже если в обычной записи больше общих слов
-    с текстом ошибки теста.
+    выше WARN, а WARN — выше обычных записей (INFO/DEBUG), даже если в INFO больше общих
+    слов с текстом ошибки теста.
     """
     _, body = _split_source_mark(text)
     events = list(iter_events(body))
     if any(event.kind != "plain" for event in events):
-        non_error = all(event.kind == "level" and not event.reports_error for event in events)
-        tail_non_error = events[-1].kind == "level" and not events[-1].reports_error
-        return (0 if non_error else 1), tail_non_error
+        block_priority = max(_event_priority(event) for event in events)
+        last = events[-1]
+        tail_cont: int | None = None
+        if last.kind == "level" and not last.reports_error:
+            tail_cont = (
+                PRIORITY_WARN
+                if last.level and last.level.upper() in _WARN_LEVELS
+                else PRIORITY_LOW
+            )
+        return block_priority, tail_cont
     json_priority = _classify_json_object(body)
     if json_priority is not None:
-        return json_priority, False
-    if in_non_error and not has_error_fields(body):
-        return 0, True
-    return 1, False
+        return json_priority, None
+    if continuation_priority is not None and not has_error_fields(body):
+        return continuation_priority, continuation_priority
+    return PRIORITY_HIGH, None
 
 
-def _block_score(text: str, tokens: dict[str, float], *, priority: int = 1) -> float:
+def _block_score(text: str, tokens: dict[str, float], *, priority: int = PRIORITY_HIGH) -> float:
     """Пересечение с ошибкой + небольшой бонус блокам с явной ошибкой приложения.
 
     Бонус меньше одного совпавшего слова: он лишь поднимает ERROR-блоки над
     «шумом» (HTTP-сигналы, INFO-журнал), когда пересечения нет ни у кого. Поля ошибки
     ответа (``"errorCode":6``) — та же явная ошибка, хоть запись и INFO. Для обычных
-    записей лога (``priority == 0``) бонус не ставится, чтобы слово ``error`` в тексте
-    INFO не поднимало его над более ранними записями.
+    записей лога (``priority == PRIORITY_LOW``) бонус не ставится, чтобы слово ``error``
+    в тексте INFO не поднимало его над более ранними записями.
     """
-    bonus = ERROR_HINT_BONUS if priority > 0 and _has_error_hint(text) else 0.0
+    bonus = ERROR_HINT_BONUS if priority > PRIORITY_LOW and _has_error_hint(text) else 0.0
     return _score(text, tokens) + bonus
 
 
@@ -735,9 +890,11 @@ class StreamingLogSelector:
     def _offer_section(self, source: int, header: str, body: str) -> None:
         assert self.budget is not None
         texts = _split_blocks(body)
-        in_non_error = False
+        continuation_priority: int | None = None
         for source_position, raw in enumerate(texts):
-            block_priority, in_non_error = _classify_block(raw, in_non_error=in_non_error)
+            block_priority, continuation_priority = _classify_block(
+                raw, continuation_priority=continuation_priority,
+            )
             text = _shrink_block(raw, self.tokens, self.budget // 2) if len(raw) > self.budget // 2 else raw
             block = _Block(
                 source, self._position, text,

@@ -299,6 +299,54 @@ def test_serial_flag_is_remembered(
     assert _next(run_dir, capsys).startswith("STATUS: analyze\n")  # без флага — всё ещё по одному
 
 
+def test_prepare_serial_skips_batches_on_six_or_more_clusters(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    FakeTestOps(many_launch(9)).install(monkeypatch)
+    code, out = _run(["prepare", "900", "--serial", "--project-root", str(project)], capsys)
+    assert code == 0 and out.startswith("STATUS: analyze\n"), out
+    assert "analyze_batch" not in out
+    run_dir = Path(next(line for line in out.splitlines() if line.startswith("Папка разбора:"))
+                   .split(":", 1)[1].strip())
+    assert not (run_dir / "batches").exists()
+    assert json.loads((run_dir / "state.json").read_text(encoding="utf-8"))["workers"] == 1
+    # Следующий next помнит workers=1 и тоже не создаёт batches/.
+    out = _next(run_dir, capsys)
+    assert out.startswith("STATUS: analyze\n")
+    assert not (run_dir / "batches").exists()
+
+
+def test_prepare_serial_resumes_unfinished_run_in_serial_mode(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    fake = FakeTestOps(many_launch(6))
+    fake.install(monkeypatch)
+    run_dir, _, out = _prepare(project, capsys, launch_id=900)
+    assert out.startswith("STATUS: analyze_batch\n")
+    requests_before = len(fake.requests)
+
+    code, out = _run(["prepare", "900", "--serial", "--project-root", str(project)], capsys)
+    assert code == 0 and out.startswith("STATUS: analyze\n"), out
+    assert "Продолжаю неоконченный разбор прогона #900" in out
+    assert "Прошлая волна" not in out
+    assert len(fake.requests) == requests_before
+    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["workers"] == 1
+    assert "batched" not in state and "wave" not in state
+
+
+def test_prepare_serial_is_preserved_in_project_choice_commands(
+    project: Path, testops: FakeTestOps, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setenv("ALLURE_PROJECT_ID", "orders=5,payments=7")
+    code, out = _run(
+        ["prepare", "777", "--module", "billing", "--serial", "--project-root", str(project)],
+        capsys,
+    )
+    assert code == 1 and out.startswith("STATUS: error")
+    assert "--module orders" in out and "--serial" in out
+
+
 def test_workers_limit_the_wave(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:

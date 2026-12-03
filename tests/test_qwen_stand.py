@@ -1853,18 +1853,20 @@ def test_log_drilldown_fixture_prepares_archive_map_and_retrievable_cause(
     assert [entry["file_id"] for entry in run["clusters"]] == ["01"]
 
     task_text = (run_dir / "clusters" / "01.md").read_text(encoding="utf-8")
+    assert len(task_text.encode("utf-8")) < 20_000
+    assert len(task_text.splitlines()) < 160
     assert OMITTED_HEADER in task_text
     assert "alla_skill.py log 01 --run" in task_text
-    assert "1 WARN" in task_text
+    assert "выделяются: строка 45 SettlementEngine" in task_text
     for marker in LOG_DRILLDOWN_CAUSE_MARKERS:
         assert marker not in task_text
 
     logs_store = run_dir / "evidence" / "01.logs.json"
     assert logs_store.is_file()
 
-    # 1) --search="WARN" находит скрытую строку и регистрирует новый [S_k]
+    # 1) --search="aborted" (по outcome=aborted_mid_pipeline в хвосте лога) находит скрытую строку
     code_search, out_search = _run(
-        ["log", "01", "--run", str(run_dir), "--search=WARN"], capsys,
+        ["log", "01", "--run", str(run_dir), "--search=aborted"], capsys,
     )
     assert code_search == 0
     assert out_search.startswith("STATUS: ok\n")
@@ -1872,17 +1874,19 @@ def test_log_drilldown_fixture_prepares_archive_map_and_retrievable_cause(
 
     archive = json.loads(logs_store.read_text(encoding="utf-8"))
     assert archive["calls_used"] == 1
-    assert len(archive["fetched_ids"]) == 1
-    fetched_sid = archive["fetched_ids"][0]
+    assert archive["fetched_ids"]
     sources = json.loads((run_dir / "evidence" / "01.sources.json").read_text(encoding="utf-8"))
-    assert fetched_sid in sources and "FR-77" in sources[fetched_sid]["text"]
+    assert any(
+        sid in sources and "FR-77" in sources[sid]["text"]
+        for sid in archive["fetched_ids"]
+    )
 
-    # 2) --lines по точному диапазону из карты пропусков тоже достаёт первопричину за один вызов
+    # 2) строка 45 внутри скрытого диапазона карты пропусков и достаётся через --lines
     span_match = re.search(r"скрыто:\s+строки\s+(\d+)[–-](\d+)", task_text)
     assert span_match is not None, task_text
-    span = f"{span_match.group(1)}-{span_match.group(2)}"
+    assert int(span_match.group(1)) <= 45 <= int(span_match.group(2))
     code_lines, out_lines = _run(
-        ["log", "01", "--run", str(run_dir), "--attachment", "payhub.log", "--lines", span],
+        ["log", "01", "--run", str(run_dir), "--attachment", "payhub.log", "--lines", "42-48"],
         capsys,
     )
     assert code_lines == 0
@@ -1894,12 +1898,12 @@ def _drilldown_run(
     tmp_path: Path,
     *,
     log_called: bool = True,
-    log_cmd_args: str = 'log 01 --run {run_dir} --search="WARN"',
+    log_cmd_args: str = 'log 01 --run {run_dir} --search="aborted"',
     has_archive: bool = True,
     has_map: bool = True,
     fetched_ids: list[str] | None = None,
     fetched_text: str = (
-        "2026-09-01 10:00:45.120 [exec-4] [operUID=op-tr-4091] WARN  "
+        "2026-09-01 10:00:45.120 [exec-4] [operUID=op-tr-4091] INFO  "
         "SettlementEngine: ledger hold aborted by rule FR-77 "
         "(duplicate idempotency lock lock_4091_v2 in SettlementLedger.reserveHold)"
     ),

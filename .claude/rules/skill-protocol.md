@@ -17,7 +17,7 @@ paths:
 
 ## Команды
 
-`prepare <id|URL> [--fresh]`, `next [run_dir | --run DIR] [--workers N | --serial]`,
+`prepare <id|URL> [--fresh] [--serial]`, `next [run_dir | --run DIR] [--workers N | --serial]`,
 `verify N [N…] --run DIR`, `log N --run DIR [--search … | --lines A-B | --around S…]`,
 `skip N --run DIR`, `check`, `clean`,
 `review [run_dir | --run DIR] [--no-model]`,

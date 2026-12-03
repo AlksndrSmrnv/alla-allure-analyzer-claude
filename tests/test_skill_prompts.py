@@ -162,8 +162,12 @@ def test_rules_keep_the_core_directives() -> None:
         # Поиск начинался и при готовой подсказке (стенд Qwen: E07, E10 glob, A01 grep).
         "Открывай только файлы из раздела", "ни glob, ни grep_search, ни командами shell",
         "классы приложения из лога и трейса живут в его репозитории",
+        "небольшой файл теста читай один раз целиком",
+        "не перечитывай уже открытый файл перекрывающимися кусками",
         "тесты и сборку не запускай", "Код мог измениться после прогона",
-        "код расходится с трейсом", "что его поменяли, ты не знаешь",
+        "код расходится с трейсом",
+        "не утверждай и не предполагай, что код меняли после прогона",
+        "что его поменяли, ты не знаешь",
     ):
         assert phrase in text, phrase
 
@@ -629,3 +633,60 @@ def test_short_trace_preserves_chained_python_exceptions() -> None:
     assert "ValueError: invalid currency code ZZZ" in compacted
     assert "The above exception was the direct cause of the following exception:" in compacted
     assert "RuntimeError: submit failed" in compacted
+
+
+def test_cluster_task_caps_repetitive_info_filler_while_keeping_full_error_budget() -> None:
+    """Повторяющийся INFO-шум не раздувает ``clusters/NN.md`` за пределы одного ``read_file``,
+    а ERROR-логи и несколько примеров сохраняют свои бюджеты."""
+    from alla_core.config import Settings
+    from alla_core.models.clustering import ClusterExample, ClusterSignature, FailureCluster
+    from alla_core.models.testops import FailedTestSummary
+    from alla_skill_lib.cluster_task import build_cluster_task_with_sources
+
+    noisy_info = "--- [файл: payhub.log] ---\n" + "\n\n".join(
+        f"[строка {i}]\n2026-10-14 10:00:{i % 60:02d} [INFO] TransferPipeline stage={i:03d} "
+        + ("z" * 190)
+        for i in range(1, 81)
+    )
+    t1 = FailedTestSummary(
+        test_result_id=1, name="submitTransfer", status="failed",
+        status_message="expected: <200> but was: <500>",
+        status_trace="org.opentest4j.AssertionFailedError: expected 200\n\tat ru.company.T.t(T.java:10)",
+        log_snippet=noisy_info,
+    )
+    cluster = FailureCluster(
+        cluster_id="c1", label="transfer", signature=ClusterSignature(),
+        member_test_ids=[1], member_count=1, representative_test_id=1,
+        example_message=t1.status_message,
+    )
+    task = build_cluster_task_with_sources(
+        cluster=cluster, position=1, total=1, launch_id=1, answer_path="/a.md",
+        next_command="next", tests_by_id={1: t1}, log_snippet=noisy_info,
+        full_trace=t1.status_trace, frames=[], hints=[], settings=Settings(),
+    )
+    assert len(task.text.encode("utf-8")) < 20_000
+    assert len(task.text.splitlines()) < 190
+    assert "stage=001" in task.text and "stage=080" in task.text
+    assert "stage=040" not in task.text
+
+    # Несколько примеров с длинными INFO-логами делят общий низкоприоритетный лимит
+    t2 = FailedTestSummary(
+        test_result_id=2, name="cancelTransfer", status="failed",
+        status_message="expected: <200> but was: <502>",
+        status_trace="org.opentest4j.AssertionFailedError: expected 200\n\tat ru.company.T.t2(T.java:20)",
+        log_snippet=noisy_info,
+    )
+    multi_cluster = FailureCluster(
+        cluster_id="c2", label="transfer", signature=ClusterSignature(),
+        member_test_ids=[1, 2], member_count=2, representative_test_id=1,
+        example_message=t1.status_message,
+        examples=[ClusterExample(role="typical", test_result_id=1),
+                  ClusterExample(role="different", test_result_id=2)],
+    )
+    multi_task = build_cluster_task_with_sources(
+        cluster=multi_cluster, position=1, total=1, launch_id=1, answer_path="/a.md",
+        next_command="next", tests_by_id={1: t1, 2: t2}, log_snippet=noisy_info,
+        full_trace=t1.status_trace, frames=[], hints=[], settings=Settings(),
+    )
+    assert len(multi_task.text.encode("utf-8")) < 22_000
+    assert len(multi_task.text.splitlines()) < 200

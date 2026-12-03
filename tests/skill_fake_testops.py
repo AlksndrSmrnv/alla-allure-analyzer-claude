@@ -612,10 +612,11 @@ _DRILLDOWN_COMPONENTS = (
 def log_drilldown_launch(launch_id: int = 795) -> LaunchFixture:
     """Большой лог операции (> 20 КБ): первопричина в вытесненной середине (сценарий L03).
 
-    В ``clusters/01.md`` попадают начало и хвост лога (только INFO: старт и завершение с 500
-    после обрыва конвейера), а строка 45 с ``WARN SettlementEngine`` (правило ``FR-77``,
-    ``lock_4091_v2`` в ``SettlementLedger.reserveHold``) вытесняется в скрытый диапазон карты
-    пропусков и находится командой ``alla_skill.py log`` (``--search`` или ``--lines``).
+    В ``clusters/01.md`` попадают компактные начало и хвост лога (только INFO: старт и
+    завершение с 500 после обрыва конвейера), а строка 45 с бизнес-решением
+    ``INFO SettlementEngine`` (правило ``FR-77``, ``lock_4091_v2`` в
+    ``SettlementLedger.reserveHold``) вытесняется в скрытый диапазон карты пропусков и
+    находится командой ``alla_skill.py log`` (``--search`` или ``--lines``).
     """
     total = 90
     log_lines = [
@@ -627,7 +628,7 @@ def log_drilldown_launch(launch_id: int = 795) -> LaunchFixture:
     for index in range(2, total):
         if index == 45:
             log_lines.append(
-                "2026-09-01 10:00:45.120 [http-nio-8080-exec-4] [operUID=op-tr-4091] WARN  "
+                "2026-09-01 10:00:45.120 [http-nio-8080-exec-4] [operUID=op-tr-4091] INFO  "
                 "SettlementEngine: ledger hold aborted by rule FR-77 "
                 "(duplicate idempotency lock lock_4091_v2 in SettlementLedger.reserveHold); "
                 "rolling back transfer pipeline for merchant=M-4091 amount=250000"

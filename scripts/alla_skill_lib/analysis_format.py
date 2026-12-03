@@ -535,6 +535,9 @@ LOG_NOT_FOUND_ERROR = (
 MIN_QUOTE_CHARS = 8  # значимых символов (буквы и цифры) в цитате наблюдения
 _ELLIPSIS_RE = re.compile(r"…|\.{3,}")
 _QUOTE_NORMALIZE = str.maketrans({char: '"' for char in "«»“”„‘’`'"})
+_JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "n": " ", "r": " ", "t": " "}
+_JSON_ESCAPE_RE = re.compile(r'\\(["\\/nrt])')
+_MAX_JSON_UNESCAPE_PASSES = 2
 OBSERVATION_LINE = "«- [S3] «дословная цитата»»"
 
 
@@ -543,16 +546,46 @@ def normalize_quote_text(text: str) -> str:
     return " ".join(text.translate(_QUOTE_NORMALIZE).casefold().split())
 
 
-def quote_found(quote: str, text: str) -> bool:
-    """Цитата есть в тексте: части между «…» идут в нём по порядку."""
-    haystack = normalize_quote_text(text)
+def _unescape_json_escapes(text: str) -> str:
+    """Раскрыть один слой JSON-экранирования (\\\", \\\\, \\/, \\n, \\r, \\t)."""
+    return _JSON_ESCAPE_RE.sub(lambda match: _JSON_ESCAPES[match.group(1)], text)
+
+
+def _parts_found(parts: list[str], haystack: str) -> bool:
+    """Все части цитаты идут в нормализованном тексте по порядку."""
+    if not parts:
+        return False
     position = 0
-    for part in quote_parts(quote):
+    for part in parts:
         found = haystack.find(part, position)
         if found < 0:
             return False
         position = found + len(part)
     return True
+
+
+def quote_found(quote: str, text: str) -> bool:
+    """Цитата есть в тексте: части между «…» идут в нём по порядку.
+
+    Сначала сверяет нормализованный текст как есть; если не совпало и в источнике
+    есть обратные слеши, пробует раскрыть до двух слоёв JSON-экранирования
+    (``\\"``, ``\\\\``, ``\\/``, ``\\n``, ``\\r``, ``\\t``), чтобы цитата,
+    скопированная из JSON-строки без экранирования, совпадала со своим куском.
+    """
+    parts = quote_parts(quote)
+    if _parts_found(parts, normalize_quote_text(text)):
+        return True
+    if "\\" not in text:
+        return False
+    candidate = text
+    for _ in range(_MAX_JSON_UNESCAPE_PASSES):
+        unescaped = _unescape_json_escapes(candidate)
+        if unescaped == candidate:
+            return False
+        if _parts_found(parts, normalize_quote_text(unescaped)):
+            return True
+        candidate = unescaped
+    return False
 
 
 def quote_parts(quote: str) -> list[str]:

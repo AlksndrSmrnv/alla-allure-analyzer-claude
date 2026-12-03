@@ -1187,3 +1187,104 @@ def test_compact_brief_shortens_verbose_tags_and_keeps_header_crisp(tmp_path: Pa
     assert "[повторяется: 4 прогона]" in header_line
     assert "уже была в 4 других прогонах" not in header_line
     assert len(header_line) <= 165
+
+
+# --- детерминированная разбивка по категориям в summary_task.md ---------------------
+
+
+def test_summary_category_totals_counts_unmerged_and_singular_plural(tmp_path: Path) -> None:
+    run9 = _run([2] * 9)
+    texts9 = [APP, ENV, TEST] * 3
+    analyses9 = {entry["file_id"]: parse_analysis(t) for entry, t in zip(run9["clusters"], texts9)}
+    data9 = build_summary_data(run9, analyses9, set())
+    header9 = data9.split("\n\n--- Проблема ", 1)[0]
+    assert "Итого по категориям (9 проблем): приложение — 3, окружение — 3, тест — 3" in header9
+    assert "данные —" not in header9 and "неизвестно —" not in header9
+
+    run1 = _run([3])
+    data1 = build_summary_data(run1, {"01": parse_analysis(APP)}, set())
+    assert "Итого по категориям (1 проблема): приложение — 1" in data1
+
+    run3 = _run([1, 1, 1])
+    analyses3 = {
+        "01": parse_analysis(DATA),
+        "02": parse_analysis(UNKNOWN),
+        "03": parse_analysis("сломанный формат"),
+    }
+    data3 = build_summary_data(run3, analyses3, {"03"})
+    assert "Итого по категориям (3 проблемы): данные — 1, неизвестно — 1, не ясна — 1" in data3
+
+    task = build_summary_task(run9, analyses9, set(), RunPaths(tmp_path), data=data9)
+    assert "Итого по категориям (9 проблем): приложение — 3, окружение — 3, тест — 3" in task
+    summary_prompt = " ".join(report.SUMMARY_TASK.split())
+    assert "«Итого по категориям»" in summary_prompt
+    assert "не пересчитывай их вручную" in summary_prompt
+
+
+def test_summary_category_totals_respects_related_merges_and_separate() -> None:
+    run = _run([3, 2, 4, 1])
+    analyses = {
+        "01": parse_analysis(APP),
+        "02": parse_analysis(APP),
+        "03": parse_analysis(TEST),
+        "04": parse_analysis(TEST),
+    }
+    related = _related(([1, 2], "общий баг сервиса"), ([3, 4], "устарел код ответа"), run=run)
+
+    merged_all = build_summary_data(run, analyses, set(), related=related, separate=set())
+    assert "Итого по категориям (2 проблемы): приложение — 1, тест — 1" in merged_all
+
+    # Проблема 03 с правкой агента (separate) не объединяется с 04 — итого 3 проблемы.
+    with_fix = build_summary_data(run, analyses, set(), related=related, separate={"03"})
+    assert "Итого по категориям (3 проблемы): приложение — 1, тест — 2" in with_fix
+    assert with_fix != merged_all
+
+
+def test_summary_category_totals_respects_confirmed_kb_and_changes_hash() -> None:
+    import hashlib
+    from alla_skill_lib.kb import KBRecord
+    from alla_skill_lib.known_issues import KnownIssues, KnownRecord, known_issue_analysis
+
+    run = _run([4, 3, 2])
+    kb_rec = KBRecord(
+        id="pool_1234",
+        title="Пул БД исчерпан",
+        category="env",
+        description="Соединения зависли.",
+        resolution_steps=["Перезапустить сервис."],
+        error_example="HikariPool",
+        created={"date": "2026-11-15"},
+    )
+    known_rec = KnownRecord(
+        kb_dir="/kb", id=kb_rec.id, title=kb_rec.title, category="окружение",
+        description=kb_rec.description, first_step="Перезапустить сервис.", created="2026-11-15",
+    )
+    known = KnownIssues(refs={"01": known_rec}, auto={"01"})
+    analyses = {
+        "01": parse_analysis(known_issue_analysis(kb_rec, ("S1", "HikariPool timeout"))),
+        "02": parse_analysis(ENV),
+        "03": parse_analysis("сломанный формат"),
+    }
+    before = build_summary_data(run, analyses, {"03"}, known=known, confirmed={})
+    assert "Итого по категориям (3 проблемы): окружение — 2, не ясна — 1" in before
+
+    confirmed = {
+        "02": {
+            "extension": "sut-code",
+            "category": "приложение",
+            "cause": "Баг в контроллере",
+            "fix": ["Починить контроллер"],
+        },
+        "03": {
+            "source": "feedback",
+            "category": "тест",
+            "cause": "Локатор устарел",
+            "fix": ["Обновить локатор"],
+        },
+    }
+    after = build_summary_data(run, analyses, {"03"}, known=known, confirmed=confirmed)
+    assert "Итого по категориям (3 проблемы): приложение — 1, окружение — 1, тест — 1" in after
+    assert (
+        hashlib.sha256(before.encode("utf-8")).hexdigest()
+        != hashlib.sha256(after.encode("utf-8")).hexdigest()
+    )

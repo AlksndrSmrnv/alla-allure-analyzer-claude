@@ -36,8 +36,10 @@ paths:
 - `state.json` пишет только основной агент. Невалидный или недописанный разбор
   возвращается обычным `fix`/`analyze` по одному (лимит попыток прежний).
 - Хвост меньше порога, `fix`, `propose`, `relate`, `summary` идут по одному.
-- `next --workers N` (1–`MAX_WORKERS`=8; `--serial` = 1) сохраняется в `state.json`; это
-  запасной путь без субагентов.
+- `prepare <id|URL> --serial` и `next --workers N` (1–`MAX_WORKERS`=8; `--serial` = 1)
+  сохраняют `workers` в `state.json`: `prepare --serial` сразу пропускает `analyze_batch` и не
+  создаёт `batches/` (в том числе в фоновом задании и при продолжении неоконченного разбора);
+  это запасной путь без субагентов.
 
 ## Шаг `relate` (`cli._related_step`, `related.py`)
 

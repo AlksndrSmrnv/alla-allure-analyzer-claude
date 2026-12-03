@@ -20,6 +20,8 @@ from alla_core.config import Settings
 from alla_core.models.clustering import FailureCluster
 from alla_core.models.testops import FailedTestSummary
 from alla_core.services.prompt_builder_service import (
+    DEFAULT_LOW_PRIORITY_LOG_MAX_CHARS,
+    DEFAULT_LOW_PRIORITY_LOG_MAX_LINES,
     MAX_HEADER_LABEL_CHARS,
     ClusterAnalysisPrompt,
     PromptExample,
@@ -86,11 +88,14 @@ RULES = """\
   assertion. Если в приложенном логе нет явных ошибок — прямо скажи об этом и строй
   вывод по ошибке и трейсу. «Шаг теста» — вспомогательный контекст, не доказательство.
 - Код автотестов: Открывай только файлы из раздела «Где искать код автотеста»
-  (read_file), не больше 3 файлов на кластер (скриншоты — не код, в лимит не входят).
+  (read_file), не больше 3 файлов на кластер (скриншоты — не код, в лимит не входят);
+  небольшой файл теста читай один раз целиком, не перечитывай уже открытый файл
+  перекрывающимися кусками.
   Код сам не ищи — ни glob, ни grep_search, ни командами shell (классы приложения из
   лога и трейса живут в его репозитории, не здесь). Ничего не изменяй, тесты и сборку
   не запускай. Код мог измениться после прогона: при несовпадении с трейсом напиши,
-  что код расходится с трейсом (что его поменяли, ты не знаешь), и разбирай по данным."""
+  что код расходится с трейсом — не утверждай и не предполагай, что код меняли после
+  прогона (что его поменяли, ты не знаешь), и разбирай по данным."""
 
 # Подсказок нет — значит, и кадры стека не сопоставились с файлами проекта
 # (hints_for_cluster пробует и их). Отсылка «открой файлы из кадров» вела к поиску: модель
@@ -518,16 +523,32 @@ def _log_demand(log: str, test_label: str = "") -> int:
     return len(log) + overhead
 
 
-def fit_log(log: str, error: str, budget: int, *, truncated: bool, test_label: str = "") -> str:
+def fit_log(
+    log: str,
+    error: str,
+    budget: int,
+    *,
+    truncated: bool,
+    test_label: str = "",
+    low_priority_budget: int | None = DEFAULT_LOW_PRIORITY_LOG_MAX_CHARS,
+    low_priority_max_lines: int | None = DEFAULT_LOW_PRIORITY_LOG_MAX_LINES,
+) -> str:
     """Отобрать лог так, чтобы вместе с заголовками кусков (``--- [S3 · …] ---``) он
     уложился в ``budget``: на логе из сотни коротких ошибок заголовки иначе в разы
-    превышают лимит задания."""
+    превышают лимит задания. Чистый ``INFO``/``DEBUG``-шум дополнительно ограничивается
+    ``low_priority_budget`` / ``low_priority_max_lines``, чтобы ``clusters/NN.md``
+    читался за один ``read_file``."""
     overhead = _block_header_overhead(log, test_label)
+    effective_low_budget = (
+        min(budget, low_priority_budget) if low_priority_budget is not None else None
+    )
     try:
         text = focus_log(
             log, error, budget,
             log_selection_truncated=truncated,
             block_overhead=overhead,
+            low_priority_budget=effective_low_budget,
+            low_priority_max_lines=low_priority_max_lines,
         )
     except TypeError:
         text = focus_log(log, error, budget, log_selection_truncated=truncated)
@@ -539,11 +560,16 @@ def fit_log(log: str, error: str, budget: int, *, truncated: bool, test_label: s
         if excess <= 0 or target <= MIN_LOG_BUDGET:
             break
         target = max(MIN_LOG_BUDGET, target - excess)
+        loop_low_budget = (
+            min(target, effective_low_budget) if effective_low_budget is not None else None
+        )
         try:
             text = focus_log(
                 log, error, target,
                 log_selection_truncated=truncated,
                 block_overhead=overhead,
+                low_priority_budget=loop_low_budget,
+                low_priority_max_lines=low_priority_max_lines,
             )
         except TypeError:
             text = focus_log(log, error, target, log_selection_truncated=truncated)
@@ -744,10 +770,13 @@ def _examples_task(
         test.log_snippet if test.log_snippet and test.log_snippet.strip() else None
         for _role, test in examples
     ]
-    log_budgets = allocate_budgets(
-        [_log_demand(log) if log else 0 for log in raw_logs],
-        settings.llm_prompt_log_max_chars,
+    log_demands = [_log_demand(log) if log else 0 for log in raw_logs]
+    log_budgets = allocate_budgets(log_demands, settings.llm_prompt_log_max_chars)
+    low_log_budgets = allocate_budgets(
+        log_demands,
+        min(settings.llm_prompt_log_max_chars, DEFAULT_LOW_PRIORITY_LOG_MAX_CHARS),
     )
+    low_line_shares = redistributed_shares([bool(log) for log in raw_logs])
     trace_shares = redistributed_shares(
         distinct_trace_flags([test.status_trace for _role, test in examples])
     )
@@ -756,10 +785,17 @@ def _examples_task(
         log = raw_logs[index]
         if log:
             budget = max(1, log_budgets[index])
+            low_budget = max(1, low_log_budgets[index])
+            low_lines = max(12, int(DEFAULT_LOW_PRIORITY_LOG_MAX_LINES * low_line_shares[index]))
             error = (test.log_selection_error if test.log_selection_error is not None
                      else selection_error_text(test.status_message, test.status_trace,
                                                test.correlation_hint))
-            log = fit_log(log, error, budget, truncated=test.log_selection_truncated)
+            log = fit_log(
+                log, error, budget,
+                truncated=test.log_selection_truncated,
+                low_priority_budget=low_budget,
+                low_priority_max_lines=low_lines,
+            )
         trace_budget = (
             max(1, int(settings.llm_prompt_trace_max_chars * trace_shares[index]))
             if trace_shares[index] > 0.0

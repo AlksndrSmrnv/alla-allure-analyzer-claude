@@ -86,7 +86,9 @@ SUMMARY_RULES = """\
 SUMMARY_TASK = """\
 Напиши итог по прогону:
 1. Одно-два предложения: что случилось и насколько это серьёзно (сколько тестов
-   упало и сколько разных проблем).
+   упало и сколько разных проблем). Если упоминаешь разбивку проблем по категориям,
+   бери точные числа из строки «Итого по категориям» в шапке данных — не пересчитывай
+   их вручную.
 2. Самые важные 1–3 проблемы: что упало и почему. Сначала те, что затрагивают
    больше тестов или похожи на ошибку самого приложения. Причина в разборе
    «неизвестно» — так и скажи и назови, каких данных не хватает; своих версий
@@ -193,6 +195,7 @@ CATEGORY_LABELS = {
     "неизвестно": "причина не ясна",
 }
 FLAGGED_LABEL = "причина не ясна — разбор не прошёл проверку формата"
+_SUMMARY_CATEGORY_ORDER = ("приложение", "окружение", "данные", "тест", "неизвестно", "не ясна")
 
 
 @dataclass
@@ -336,15 +339,80 @@ def build_summary_data(
     ]})
     numbers = {entry["cluster_id"]: int(entry["file_id"]) for entry in listed}
     prompt = build_launch_summary_prompt(clustering, triage, cluster_analyses, numbers)
+    totals = _summary_category_totals(run, analyses, flagged, related, separate, confirmed)
+    user_prompt = prompt.user_prompt
+    if totals:
+        header, sep, body = user_prompt.partition("\n\n--- ")
+        user_prompt = f"{header}\n{totals}{sep}{body}" if sep else f"{user_prompt}\n{totals}"
     rest = largest[MAX_SUMMARY_LISTED:]
     return "\n".join([
-        prompt.user_prompt,
+        user_prompt,
         *(["", _summary_rest(rest, analyses, flagged, rejected, known.auto if known else set(),
                              confirmed or {})]
           if rest else []),
         *(["", *_summary_known(known)] if known and known.groups else []),
         *(["", *_summary_related(related, run, separate or set())] if related and related.groups else []),
     ])
+
+
+def _problem_category(
+    file_id: str,
+    analyses: Mapping[str, ClusterAnalysis],
+    flagged: set[str],
+    confirmed: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """Итоговая категория проблемы в отчёте (подтверждение инженера сильнее разбора)."""
+    sure = (confirmed or {}).get(file_id)
+    if sure is not None:
+        return str(sure["category"])
+    category = analyses[file_id].category
+    return "не ясна" if file_id in flagged or category is None else category
+
+
+def _summary_category_totals(
+    run: dict[str, Any],
+    analyses: Mapping[str, ClusterAnalysis],
+    flagged: set[str],
+    related: Related | None = None,
+    separate: set[str] | None = None,
+    confirmed: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """Детерминированная разбивка итоговых проблем отчёта по категориям.
+
+    Учитывает объединения ``related`` (кроме ``separate`` — проблем с правкой агента) и
+    подтверждённые инженером категории (``confirmed``), чтобы числа совпадали с отчётом.
+    """
+    entries = run["clusters"]
+    if not entries:
+        return ""
+    separate_ids = separate or set()
+    units: list[list[dict[str, Any]]] = []
+    placed: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        file_id = entry["file_id"]
+        group = related.group_of(file_id) if related is not None else None
+        key = group.file_ids[0] if group is not None and file_id not in separate_ids else None
+        if key is not None and key in placed:
+            placed[key].append(entry)
+            continue
+        unit = [entry]
+        units.append(unit)
+        if key is not None:
+            placed[key] = unit
+
+    counts: Counter[str] = Counter()
+    for unit in units:
+        largest = max(unit, key=lambda entry: (int(entry["member_count"]), -int(entry["file_id"])))
+        counts[_problem_category(largest["file_id"], analyses, flagged, confirmed)] += 1
+
+    total = len(units)
+    order = {name: idx for idx, name in enumerate(_SUMMARY_CATEGORY_ORDER)}
+    parts = [
+        f"{cat} — {counts[cat]}"
+        for cat in sorted(counts, key=lambda name: (order.get(name, len(order)), name))
+    ]
+    noun = _plural(total, "проблема", "проблемы", "проблем")
+    return f"Итого по категориям ({total} {noun}): " + ", ".join(parts)
 
 
 def build_summary_task(
@@ -445,12 +513,7 @@ def _summary_rest(
     confirmed_map = confirmed or {}
     for entry in rest:
         file_id = entry["file_id"]
-        sure = confirmed_map.get(file_id)
-        if sure is not None:
-            key = str(sure["category"])
-        else:
-            category = analyses[file_id].category
-            key = "не ясна" if file_id in flagged or category is None else category
+        key = _problem_category(file_id, analyses, flagged, confirmed_map)
         problems[key] += 1
         tests[key] += int(entry["member_count"])
     total = sum(tests.values())

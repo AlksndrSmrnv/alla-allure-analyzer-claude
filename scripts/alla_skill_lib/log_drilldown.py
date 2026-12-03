@@ -49,6 +49,10 @@ MAX_LOG_QUERY_CHARS = 4_000
 MAX_FULL_LOG_CHARS_PER_TEST = 2_000_000
 MAX_MAP_LINES = 8
 MAX_RANGES_PER_SECTION = 4
+_STANDOUT_MIN_RUN = 5
+_MAX_STANDOUT_HINTS = 2
+_STANDOUT_DOMINANT_MIN = 5
+_STANDOUT_RARE_MAX = 2
 
 OMITTED_HEADER = "--- Скрытая часть лога (не вошла в лимит задания) ---"
 _SECTION_HEADER_RE = re.compile(r"^--- \[(?P<kind>[^\]:\s][^\]:]*?): (?P<name>.+?)\] ---$")
@@ -58,6 +62,30 @@ _SOURCE_ID_RE = re.compile(r"^S(?P<num>\d+)$", re.IGNORECASE)
 _LOG_KIND_LABELS = {"файл": "лог", "HTTP": "HTTP", "журнал": "журнал"}
 _WARN_LEVELS = frozenset({"WARN", "WARNING"})
 _JSON_LEVEL_KEYS = frozenset({"level", "loglevel", "severity", "lvl", "log_level"})
+_JSON_COMPONENT_KEYS = (
+    "logger", "logger_name", "loggername", "component", "service",
+    "source", "module", "category", "deploymentunit",
+)
+_INFO_LEVEL_IN_LINE_RE = re.compile(
+    r"(?:^|[\s\[|])(?P<level>INFO|INFORMATION|INF|DEBUG|DBG|TRACE|NOTICE|FINE|FINER|FINEST|VERBOSE|VRB)"
+    r"(?:[\s\]|:]|$)",
+)
+_LEADING_TS_RE = re.compile(
+    r"^\d{4}[-/.]\d{2}[-/.]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?\s+"
+)
+_BRACKET_GROUP_RE = re.compile(r"^\[(?P<inner>[^\]\n]{1,128})\]\s*")
+_DELIM_COMPONENT_RE = re.compile(
+    r"^(?P<comp>[A-Za-z][A-Za-z0-9_.-]{2,128})(?:\s*:(?!/|\d)|\s+-\s)"
+)
+_THREAD_GROUP_RE = re.compile(r"(?:exec|worker|thread|pool|nio|task)-\d|\d{2,}", re.IGNORECASE)
+_SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{2,31}$")
+_SAFE_LONG_DOTTED_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{2,128}$")
+_STANDOUT_HINT_RE = re.compile(
+    r"\b(?:abort(?:ed|ing)?|reject(?:ed|ing)?|denied|rollback|rolling\s+back|"
+    r"conflict|duplicate|timeout|timed\s+out|refused|blocked|exceeded|invalid|"
+    r"failed|failure|error(?!\s*[:=]\s*(?:0\b|false\b|null\b|none\b|ok\b|\"\"|'')))\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_line_span(lines_label: str | None) -> tuple[int | None, int | None]:
@@ -236,6 +264,138 @@ def _format_level_counts(blocks: list[dict[str, Any]]) -> str:
     return ", ".join(parts)
 
 
+def _sanitize_component(raw: str) -> str | None:
+    """Проверить и при необходимости сократить до последнего сегмента безопасный ASCII-идентификатор."""
+    token = raw.strip()
+    if not token:
+        return None
+    if "." in token and _SAFE_LONG_DOTTED_RE.fullmatch(token):
+        tail = token.rsplit(".", 1)[-1]
+        if _SAFE_COMPONENT_RE.fullmatch(tail):
+            return tail
+    if _SAFE_COMPONENT_RE.fullmatch(token):
+        return token
+    return None
+
+
+def _extract_component(text: str) -> str | None:
+    """Извлечь безопасный ASCII-идентификатор логгера/компонента из строки лога или JSON-записи."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            lowered = {str(k).lower(): v for k, v in obj.items()}
+            for key in _JSON_COMPONENT_KEYS:
+                val = lowered.get(key)
+                if isinstance(val, str):
+                    safe = _sanitize_component(val)
+                    if safe is not None:
+                        return safe
+            return None
+
+    first_line = stripped.splitlines()[0]
+    match = _INFO_LEVEL_IN_LINE_RE.search(first_line)
+    if match is None:
+        return None
+    rest = first_line[match.end():].lstrip(" \t|:-")
+    ts_match = _LEADING_TS_RE.match(rest)
+    if ts_match is not None:
+        rest = rest[ts_match.end():].lstrip(" \t|:-")
+
+    bracket_candidate: str | None = None
+    for _ in range(4):
+        group = _BRACKET_GROUP_RE.match(rest)
+        if group is None:
+            break
+        inner = group.group("inner").strip()
+        if (
+            bracket_candidate is None
+            and "=" not in inner
+            and " " not in inner
+            and not _THREAD_GROUP_RE.search(inner)
+        ):
+            bracket_candidate = _sanitize_component(inner)
+        rest = rest[group.end():].lstrip(" \t|:-")
+
+    delim_match = _DELIM_COMPONENT_RE.match(rest)
+    if delim_match is not None:
+        safe = _sanitize_component(delim_match.group("comp"))
+        if safe is not None:
+            return safe
+    return bracket_candidate
+
+
+def _standout_hints(run: list[dict[str, Any]]) -> list[str]:
+    """Выделить до 2 нетипичных строк в однородном INFO-пропуске (без ERROR/WARN).
+
+    Возвращает только номер строки/блока и (для редкого структурированного компонента)
+    безопасный ASCII-идентификатор (``строка 45 SettlementEngine``), никогда не сырой текст лога.
+    """
+    if len(run) < _STANDOUT_MIN_RUN:
+        return []
+    if any(b.get("level") in ("ERROR", "WARN") for b in run):
+        return []
+
+    components = [_extract_component(str(b.get("text") or "")) for b in run]
+    comp_counts: dict[str, int] = {}
+    for comp in components:
+        if comp is not None:
+            comp_counts[comp] = comp_counts.get(comp, 0) + 1
+    dominant_count = max(comp_counts.values(), default=0)
+    has_dominant = dominant_count >= _STANDOUT_DOMINANT_MIN
+
+    rare_indices = {
+        idx for idx, comp in enumerate(components)
+        if has_dominant and comp is not None and comp_counts[comp] <= _STANDOUT_RARE_MAX
+    }
+    raw_hint_indices = [
+        idx for idx, block in enumerate(run)
+        if _STANDOUT_HINT_RE.search(str(block.get("text") or ""))
+    ]
+    max_hint_matches = max(2, len(run) // 5)
+    hint_indices = (
+        set(raw_hint_indices)
+        if 0 < len(raw_hint_indices) <= max_hint_matches
+        else set()
+    )
+
+    candidate_indices = rare_indices | hint_indices
+    if not candidate_indices:
+        return []
+
+    ranked = sorted(
+        candidate_indices,
+        key=lambda idx: (
+            -(2 if (idx in rare_indices and idx in hint_indices)
+              else 1 if idx in hint_indices
+              else 0),
+            idx,
+        ),
+    )[:_MAX_STANDOUT_HINTS]
+    ranked.sort()
+
+    labels: list[str] = []
+    for idx in ranked:
+        block = run[idx]
+        line_start = block.get("line_start")
+        where = (
+            f"строка {line_start}"
+            if isinstance(line_start, int)
+            else f"блок {int(block['index']) + 1}"
+        )
+        comp = components[idx]
+        if comp is not None and idx in rare_indices:
+            labels.append(f"{where} {comp}")
+        else:
+            labels.append(where)
+    return labels
+
+
 def _format_range(run: list[dict[str, Any]]) -> str:
     starts = [b["line_start"] for b in run if isinstance(b.get("line_start"), int)]
     ends = [b["line_end"] for b in run if isinstance(b.get("line_end"), int)]
@@ -245,14 +405,18 @@ def _format_range(run: list[dict[str, Any]]) -> str:
     else:
         span = f"блоки {run[0]['index'] + 1}–{run[-1]['index'] + 1}" if len(run) > 1 else f"блок {run[0]['index'] + 1}"
     counts = _format_level_counts(run)
-    err_hint = ""
+    hint = ""
     first_err = next((b for b in run if b.get("level") == "ERROR"), None)
     if first_err is not None:
         if isinstance(first_err.get("line_start"), int):
-            err_hint = f"; есть ERROR на стр. {first_err['line_start']}"
+            hint = f"; есть ERROR на стр. {first_err['line_start']}"
         else:
-            err_hint = f"; есть ERROR в блоке {int(first_err['index']) + 1}"
-    return f"{span} ({counts}{err_hint})"
+            hint = f"; есть ERROR в блоке {int(first_err['index']) + 1}"
+    else:
+        standouts = _standout_hints(run)
+        if standouts:
+            hint = f"; выделяются: {', '.join(standouts)}"
+    return f"{span} ({counts}{hint})"
 
 
 def render_omitted_map(

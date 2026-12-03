@@ -1,8 +1,9 @@
 """CLI скилла alla-launch.
 
-* ``prepare <launch_id|URL>`` — получить прогон из TestOps, кластеризовать
-  падения, сопоставить с базой знаний проекта и историей, разложить задания;
-  неоконченный разбор того же прогона продолжает (``--fresh`` — начать заново);
+* ``prepare <launch_id|URL> [--fresh] [--serial]`` — получить прогон из TestOps,
+  кластеризовать падения, сопоставить с базой знаний проекта и историей, разложить задания;
+  неоконченный разбор того же прогона продолжает (``--fresh`` — начать заново,
+  ``--serial`` — разбирать кластеры по одному, без субагентов);
 * ``next [run_dir] [--workers N | --serial]`` — конечный автомат: смотрит на файлы в
   папке разбора и печатает, что агенту делать дальше; когда кластеров без разбора много
   (``PARALLEL_MIN_PENDING`` и больше), раздаёт их пакетами субагентам (``analyze_batch``);
@@ -359,7 +360,7 @@ def _dispatch(argv: list[str] | None) -> int:
     if args.command == "prepare":
         return cmd_prepare(args.launch_id, project_root, reports_dir, fresh=args.fresh,
                            in_job=_JOB_DIR is not None, repeat=_same_command(argv),
-                           module=args.module, project=args.project)
+                           module=args.module, project=args.project, serial=args.serial)
     if args.command == "next":
         return cmd_next(
             args.run_dir or args.run, reports_dir, workers=1 if args.serial else args.workers
@@ -500,6 +501,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--project",
         type=_project_id,
         help="номер проекта TestOps прогона или ссылка вида …/project/5/launches (вместо --module)",
+    )
+    prepare.add_argument(
+        "--serial",
+        action="store_true",
+        help="разбирать кластеры по одному, без субагентов (то же, что next --serial)",
     )
     step = commands.add_parser("next", parents=[common], help="следующий шаг разбора")
     step.add_argument("run_dir", nargs="?", help="папка разбора (по умолчанию последняя)")
@@ -713,12 +719,16 @@ def _finish_job(
     started: float,
     running: Callable[[jobs.JobState], str],
     repeat: str,
+    *,
+    on_done: Callable[[str, int], int] | None = None,
 ) -> int:
     """Дождаться фонового задания команды до ``jobs.WAIT_BUDGET`` от её начала и ответить:
     итог задания как есть, ``running`` (``running(state)`` — текст) или ошибка."""
     state = jobs.wait(files, jobs.WAIT_BUDGET - (time.monotonic() - started))
     if state.state == "done":
         output, code = jobs.deliver(files)
+        if on_done is not None:
+            return on_done(output, code)
         print(output, end="" if output.endswith("\n") else "\n")
         return code
     if state.overdue:
@@ -751,6 +761,7 @@ def cmd_prepare(
     repeat: str | None = None,
     module: str | None = None,
     project: int | None = None,
+    serial: bool = False,
 ) -> int:
     """Выгрузить прогон и подготовить задания.
 
@@ -766,42 +777,52 @@ def cmd_prepare(
     """
     started = time.monotonic()
     if RUN_IN_BACKGROUND and not in_job:
-        repeat = repeat or ws.skill_command("prepare", str(launch_id))
+        repeat = repeat or ws.skill_command(
+            "prepare", str(launch_id), *(["--serial"] if serial else [])
+        )
         slot = jobs.job_slot(reports_dir, f"prepare-{launch_id}")
         with jobs.start_lock(slot):
             files = slot.current()
             # Идущая выгрузка этого прогона (или законченная, чей итог ещё не показан) — её
             # итог, даже с --fresh: повтор после running не должен начинать её заново.
-            if files is None or not jobs.job_state(files).active:
+            attached = files is not None and jobs.job_state(files).active
+            if not attached:
                 if not fresh:
                     unfinished = ws.find_unfinished_run(reports_dir, launch_id)
                     if unfinished is not None:
-                        return _resume(unfinished, launch_id, reports_dir)
+                        return _resume(unfinished, launch_id, reports_dir, serial=serial)
                 settings = _prepare_settings(project_root)
                 if isinstance(settings, int):
                     return 2
                 choice = _prepare_project(settings, launch_id, module, project, fresh=fresh,
-                                          paths=(project_root, reports_dir))
+                                          serial=serial, paths=(project_root, reports_dir))
                 if isinstance(choice, int):
                     return choice
                 files = jobs.start(slot, ["prepare", str(launch_id), "--fresh",
+                                          *(["--serial"] if serial else []),
                                           *_project_args(choice),
                                           "--project-root", str(project_root),
                                           "--reports-dir", str(reports_dir)])
+        assert files is not None
+        on_done = (
+            (lambda output, code: _deliver_attached_serial(output, code, launch_id))
+            if attached and serial
+            else None
+        )
         return _finish_job(files, started,
                            lambda state: _prepare_running(launch_id, state, str(repeat)),
-                           str(repeat))
+                           str(repeat), on_done=on_done)
 
     if not fresh:
         unfinished = ws.find_unfinished_run(reports_dir, launch_id)
         if unfinished is not None:
-            return _resume(unfinished, launch_id, reports_dir)
+            return _resume(unfinished, launch_id, reports_dir, serial=serial)
 
     env_file = ws.active_env_file(project_root)
     settings = _prepare_settings(project_root)
     if isinstance(settings, int):
         return settings
-    choice = _prepare_project(settings, launch_id, module, project, fresh=fresh,
+    choice = _prepare_project(settings, launch_id, module, project, fresh=fresh, serial=serial,
                               paths=(project_root, reports_dir))
     if isinstance(choice, int):
         return choice
@@ -827,6 +848,7 @@ def cmd_prepare(
                     launch_id,
                     env_file,
                     fresh=fresh and not in_job,
+                    serial=serial,
                     paths=(project_root, reports_dir),
                 )
             return _fetch_failed(launch_id, exc, settings, env_file)
@@ -843,6 +865,7 @@ def cmd_prepare(
                 launch_id,
                 choice,
                 fresh=fresh and not in_job,
+                serial=serial,
                 paths=(project_root, reports_dir),
             )
 
@@ -855,7 +878,13 @@ def cmd_prepare(
         run = _write_run(paths, data, settings, project_root, resolved)
     ws.remember_last_run(reports_dir, paths)
     _note_session(paths)
+    if serial:
+        _set_workers(paths, 1)
 
+    return _print_prepare_result(paths, launch_id, run)
+
+
+def _print_prepare_result(paths: ws.RunPaths, launch_id: int, run: dict[str, Any]) -> int:
     status, body = next_step(paths)
     counts = run["counts"]
     name = f" «{run['launch_name']}»" if run.get("launch_name") else ""
@@ -871,6 +900,28 @@ def cmd_prepare(
         print(f"Внимание: {warning}")
     print(body)
     return _exit_code(status)
+
+
+def _prepare_output_run_dir(output: str) -> Path | None:
+    for line in output.splitlines():
+        if line.startswith("Папка разбора:"):
+            raw = line.split(":", 1)[1].strip()
+            return Path(raw) if raw else None
+    return None
+
+
+def _deliver_attached_serial(output: str, code: int, launch_id: int) -> int:
+    """Применить ``--serial`` к итогу фонового ``prepare``, запущенного без этого флага."""
+    run_dir = _prepare_output_run_dir(output) if code == 0 else None
+    if run_dir is not None:
+        paths = ws.RunPaths(run_dir)
+        if paths.run_json.is_file():
+            _set_workers(paths, 1)
+            shutil.rmtree(paths.root / "batches", ignore_errors=True)
+            if output.startswith("STATUS: analyze_batch\n"):
+                return _print_prepare_result(paths, launch_id, ws.read_json(paths.run_json))
+    print(output, end="" if output.endswith("\n") else "\n")
+    return code
 
 
 def _prepare_settings(project_root: Path) -> Settings | int:
@@ -894,10 +945,12 @@ def _prepare_settings(project_root: Path) -> Settings | int:
 
 
 def _prepare_extra_args(
-    *, fresh: bool, paths: tuple[Path, Path] | None = None,
+    *, fresh: bool, serial: bool = False, paths: tuple[Path, Path] | None = None,
 ) -> list[str]:
-    """Флаги ``--fresh``/``--project-root``/``--reports-dir`` для повторной команды ``prepare``."""
+    """Флаги ``--fresh``/``--serial``/``--project-root``/``--reports-dir`` для повторной команды ``prepare``."""
     extra = ["--fresh"] if fresh else []
+    if serial:
+        extra.append("--serial")
     if paths is not None:
         root, reports = paths
         if root != ws.detect_project_root():
@@ -912,10 +965,11 @@ def _ask_project_id(
     env_file: Path,
     *,
     fresh: bool,
+    serial: bool = False,
     paths: tuple[Path, Path] | None = None,
 ) -> int:
     """Сервер MCP требует ``projectId``, а ``ALLURE_PROJECT_ID`` пуст: спросить номер в чате."""
-    extra = _prepare_extra_args(fresh=fresh, paths=paths)
+    extra = _prepare_extra_args(fresh=fresh, serial=serial, paths=paths)
     print("STATUS: error")
     print(
         f"Поиску результатов TestOps нужен номер проекта (projectId), а ALLURE_PROJECT_ID "
@@ -938,10 +992,11 @@ def _empty_launch(
     choice: ProjectChoice,
     *,
     fresh: bool,
+    serial: bool = False,
     paths: tuple[Path, Path] | None = None,
 ) -> int:
     """Прогон пуст или не найден в проверенных проектах TestOps."""
-    extra = _prepare_extra_args(fresh=fresh, paths=paths)
+    extra = _prepare_extra_args(fresh=fresh, serial=serial, paths=paths)
     print("STATUS: error")
     if choice.id is None and not choice.candidates:
         print(
@@ -965,14 +1020,14 @@ def _empty_launch(
 
 def _prepare_project(
     settings: Settings, launch_id: int, module: str | None, project: int | None, *, fresh: bool,
-    paths: tuple[Path, Path] | None = None,
+    serial: bool = False, paths: tuple[Path, Path] | None = None,
 ) -> ProjectChoice | int:
     """Проект прогона (или кандидаты автоопределения); неизвестный ``--module`` — ``error``."""
     try:
         return choose_project(settings, module=module, project=project)
     except ProjectNotChosen as exc:
         modules = [item for item in exc.projects if item.module]
-        extra = _prepare_extra_args(fresh=fresh, paths=paths)
+        extra = _prepare_extra_args(fresh=fresh, serial=serial, paths=paths)
         print("STATUS: error")
         if exc.unknown is not None:
             print(f"Модуля «{exc.unknown}» нет в ALLURE_PROJECT_ID: там модули "
@@ -1038,11 +1093,13 @@ def _fetch_failed(
     return 1
 
 
-def _resume(paths: ws.RunPaths, launch_id: int, reports_dir: Path) -> int:
+def _resume(paths: ws.RunPaths, launch_id: int, reports_dir: Path, *, serial: bool = False) -> int:
     """Продолжить неоконченный разбор вместо нового: выгрузка не повторяется."""
     run = ws.read_json(paths.run_json)
     ws.remember_last_run(reports_dir, paths)
     _note_session(paths)
+    if serial:
+        _set_workers(paths, 1)
     status, body = next_step(paths)
     name = f" «{run['launch_name']}»" if run.get("launch_name") else ""
     print(f"STATUS: {status}")
@@ -1050,7 +1107,10 @@ def _resume(paths: ws.RunPaths, launch_id: int, reports_dir: Path) -> int:
         f"Продолжаю неоконченный разбор прогона #{launch_id}{name} "
         f"(создан {run.get('created_at', '?')}); данные из TestOps заново не запрашиваю."
     )
-    print(f"Начать заново: {ws.skill_command('prepare', str(launch_id), '--fresh')}")
+    fresh_cmd = ws.skill_command(
+        "prepare", str(launch_id), "--fresh", *(["--serial"] if serial else [])
+    )
+    print(f"Начать заново: {fresh_cmd}")
     print(f"Папка разбора: {paths.root}")
     print(body)
     return _exit_code(status)
@@ -1386,6 +1446,16 @@ def _review_running(state: jobs.JobState, repeat: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _set_workers(paths: ws.RunPaths, workers: int) -> None:
+    """Сохранить число субагентов в ``state.json`` (1 — разбор по одному, без пакетов)."""
+    state = _read_state(paths)
+    state["workers"] = workers
+    # явный запрос числа субагентов: выданные раньше пакеты можно раздать заново
+    state.pop("batched", None)
+    state.pop("wave", None)
+    ws.write_json(paths.state_json, state)
+
+
 def cmd_next(run_dir: str | None, reports_dir: Path, workers: int | None = None) -> int:
     try:
         paths = ws.resolve_run(run_dir, reports_dir)
@@ -1398,12 +1468,7 @@ def cmd_next(run_dir: str | None, reports_dir: Path, workers: int | None = None)
             print("STATUS: error")
             print(f"--workers: нужно число от 1 до {MAX_WORKERS} (1 — по одному, без субагентов).")
             return 1
-        state = _read_state(paths)
-        state["workers"] = workers
-        # явный запрос числа субагентов: выданные раньше пакеты можно раздать заново
-        state.pop("batched", None)
-        state.pop("wave", None)
-        ws.write_json(paths.state_json, state)
+        _set_workers(paths, workers)
     _note_session(paths)
     status, body = next_step(paths)
     run = ws.read_json(paths.run_json)

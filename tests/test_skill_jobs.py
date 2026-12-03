@@ -282,6 +282,148 @@ def test_config_error_is_answered_without_a_job(
 def test_same_command_drops_fresh_and_job() -> None:
     assert cli._same_command(["prepare", "7", "--fresh", "--job", "/tmp/j"]) == \
         ws.skill_command("prepare", "7")
+    assert cli._same_command(["prepare", "7", "--fresh", "--serial", "--job", "/tmp/j"]) == \
+        ws.skill_command("prepare", "7", "--serial")
+
+
+def test_background_prepare_forwards_serial_flag_to_job_and_repeat(
+    autotests: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    allow_testops(autotests, "https://testops.example", endpoint="https://testops.example")
+    from skill_fixtures import use_memory_keyring
+
+    use_memory_keyring(monkeypatch, TOKEN)
+    started_args: list[list[str]] = []
+
+    def fake_start(slot: jobs.JobSlot, args: list[str]) -> jobs.JobFiles:
+        started_args.append(args)
+        files = jobs.JobFiles(slot.root / "fake-run")
+        files.root.mkdir(parents=True, exist_ok=True)
+        return files
+
+    monkeypatch.setattr(jobs, "start", fake_start)
+    monkeypatch.setattr(jobs, "wait", lambda files, budget: jobs.JobState("running", time.time(), "выгрузка"))
+
+    code, out = _prepare(autotests, capsys, "--fresh", "--serial")
+    assert code == 0 and out.startswith("STATUS: running"), out
+    assert started_args and "--serial" in started_args[0]
+    repeat_line = out.rstrip().splitlines()[-1]
+    assert "--serial" in repeat_line and "--fresh" not in repeat_line
+
+
+@loopback_test
+def test_background_prepare_serial_skips_batches_on_six_clusters(
+    autotests: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from skill_fake_testops import many_launch
+
+    try:
+        credentials.store_token(TOKEN, scope="workspace", project_root=autotests)
+    except ConfigurationError as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise
+        pytest.skip(f"системное хранилище ключей ОС недоступно для фонового subprocess: {exc}")
+    try:
+        with FakeTestOpsServer(many_launch(6)) as server:
+            allow_testops(autotests, server.endpoint, endpoint=server.endpoint)
+            code, out = _run(
+                ["prepare", "900", "--serial", "--project-root", str(autotests)],
+                capsys,
+            )
+    finally:
+        try:
+            credentials.delete_token(scope="workspace", project_root=autotests)
+        except ConfigurationError:
+            pass
+
+    assert code == 0 and out.startswith("STATUS: analyze\n"), out
+    assert "analyze_batch" not in out
+    run_dir = Path(next(line for line in out.splitlines()
+                        if line.startswith("Папка разбора:")).split(":", 1)[1].strip())
+    assert not (run_dir / "batches").exists()
+    assert json.loads((run_dir / "state.json").read_text(encoding="utf-8"))["workers"] == 1
+
+
+def test_background_prepare_serial_attaches_to_undelivered_non_serial_job(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Если фоновый prepare стартовал без --serial и успел выдать analyze_batch,
+    подключение с prepare ID --serial применяет workers=1, убирает batches/ и даёт analyze."""
+    from skill_fake_testops import many_launch
+
+    FakeTestOps(many_launch(6)).install(monkeypatch)
+    code, batch_out = _run(["prepare", "900", "--project-root", str(project)], capsys)
+    assert code == 0 and batch_out.startswith("STATUS: analyze_batch\n"), batch_out
+    run_dir = Path(next(line for line in batch_out.splitlines()
+                        if line.startswith("Папка разбора:")).split(":", 1)[1].strip())
+    assert (run_dir / "batches").is_dir()
+
+    # Имитируем завершённое, но ещё не доставленное фоновое задание от prepare 900 без --serial.
+    slot = _slot(project, "prepare-900")
+    files = jobs.JobFiles(slot.root / "20261203150000-abc123")
+    files.root.mkdir(parents=True)
+    (slot.root / "current").write_text(files.root.name, encoding="utf-8")
+    files.pid.write_text(f"999999 {time.time():.0f}", encoding="utf-8")
+    files.output.write_text(batch_out, encoding="utf-8")
+    files.exit.write_text("0", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "RUN_IN_BACKGROUND", True)
+    monkeypatch.setattr(
+        jobs, "start",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("должно подключаться к текущему job")),
+    )
+
+    code, out = _run(["prepare", "900", "--serial", "--project-root", str(project)], capsys)
+    assert code == 0 and out.startswith("STATUS: analyze\n"), out
+    assert "analyze_batch" not in out
+    assert str(run_dir) in out
+    assert files.delivered.is_file()
+    assert not (run_dir / "batches").exists()
+    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["workers"] == 1
+    assert "batched" not in state and "wave" not in state
+
+
+@loopback_test
+def test_background_prepare_serial_attaches_to_live_non_serial_job(
+    autotests: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Живой фоновый prepare без --serial → повтор с --serial подключается и выдаёт analyze."""
+    from skill_fake_testops import many_launch
+
+    try:
+        credentials.store_token(TOKEN, scope="workspace", project_root=autotests)
+    except ConfigurationError as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise
+        pytest.skip(f"системное хранилище ключей ОС недоступно для фонового subprocess: {exc}")
+    try:
+        with FakeTestOpsServer(many_launch(6), delay=0.15) as server:
+            allow_testops(autotests, server.endpoint, endpoint=server.endpoint)
+            monkeypatch.setattr(jobs, "WAIT_BUDGET", 0.3)
+            code, first = _run(["prepare", "900", "--project-root", str(autotests)], capsys)
+            assert code == 0 and first.startswith("STATUS: running"), first
+            pid = _job(autotests, "prepare-900").pid.read_text(encoding="utf-8")
+
+            monkeypatch.setattr(jobs, "WAIT_BUDGET", 60.0)
+            code, out = _run(
+                ["prepare", "900", "--serial", "--project-root", str(autotests)], capsys,
+            )
+    finally:
+        try:
+            credentials.delete_token(scope="workspace", project_root=autotests)
+        except ConfigurationError:
+            pass
+
+    assert code == 0 and out.startswith("STATUS: analyze\n"), out
+    assert "analyze_batch" not in out
+    assert _job(autotests, "prepare-900").pid.read_text(encoding="utf-8") == pid
+    run_dir = Path(next(line for line in out.splitlines()
+                        if line.startswith("Папка разбора:")).split(":", 1)[1].strip())
+    assert not (run_dir / "batches").exists()
+    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["workers"] == 1
+    assert "batched" not in state and "wave" not in state
 
 
 def test_review_with_model_runs_as_a_job(
