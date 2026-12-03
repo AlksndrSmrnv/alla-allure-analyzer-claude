@@ -610,3 +610,333 @@ def test_build_task_text_has_hidden_log_avoids_unknown_log_contradiction() -> No
     )
     assert "Скрытая часть лога" in text
     assert "был ли лог и что в нём — неизвестно" not in text
+
+
+def test_clipped_names_match_and_unknown_filters_are_free_with_inventory(tmp_path: Path) -> None:
+    """Обрезанные с «…» имена вложений/тестов из карты совпадут, а опечатка в ``--attachment``
+    или ``--test`` вернёт ``STATUS: ok`` со списком валидных имён без траты квоты."""
+    from alla_core.services.prompt_builder_service import PromptSource
+    from alla_skill_lib.log_drilldown import _clip_map_label, build_log_archive
+    from alla_skill_lib.sources import registry, write_registry
+
+    run_dir = tmp_path / "run-clip"
+    paths = ws.RunPaths(run_dir)
+    paths.logs_store("01").parent.mkdir(parents=True, exist_ok=True)
+
+    long_att = "billing-gateway-production-payment-processing-service-application-node-01.log"
+    long_test_1 = "com.acme.billing.PaymentTransferIntegrationSuite::shouldRejectFrozenAccountForVipCustomer"
+    long_test_2 = "com.acme.billing.PaymentTransferIntegrationSuite::shouldRejectFrozenAccountForBasicCustomer"
+    assert len(long_att) > 60 and len(long_test_1) > 60
+
+    full_1 = (
+        f"--- [файл: {long_att}] ---\n"
+        "[строка 1]\n2026-10-14 12:00:01 [INFO]  Start   transfer\n\n"
+        "[строка 2]\n2026-10-14 12:00:02 [ERROR] VIP_CAUSE_TOKEN rejected"
+    )
+    full_2 = (
+        f"--- [файл: {long_att}] ---\n"
+        "[строка 1]\n2026-10-14 12:00:03 [ERROR] BASIC_CAUSE_TOKEN rejected"
+    )
+    t1 = FailedTestSummary(test_result_id=1, name=long_test_1, status="failed")
+    t2 = FailedTestSummary(test_result_id=2, name=long_test_2, status="failed")
+    shown = PromptSource(
+        id="S1", kind="message", text="AssertionError: expected 200",
+        test_name=long_test_1, test_result_id=1,
+    )
+    archive = build_log_archive([t1, t2], {1: full_1, 2: full_2}, (shown,))
+    assert archive is not None
+    ws.write_json(paths.logs_store("01"), archive)
+    write_registry(paths.sources("01"), registry((shown,), {1: t1, 2: t2}))
+
+    # 1) Несуществующее вложение и тест — бесплатно, со списком доступных вложений и тестов
+    st_miss, body_miss = query_cluster_log(
+        paths, "01", attachment="wrong.log", test_name="wrongTest", search="rejected",
+    )
+    assert st_miss == "ok"
+    assert "квота не списана" in body_miss
+    assert long_att in body_miss
+    assert long_test_1 in body_miss and long_test_2 in body_miss
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 0
+
+    # 2) Многотестовая подсказка --lines печатает полные имена тестов (не обрезанные одинаково)
+    st_ambig, body_ambig = query_cluster_log(
+        paths, "01", attachment=_clip_map_label(long_att), lines="1-2",
+    )
+    assert st_ambig == "ok" and "квота не списана" in body_ambig
+    assert long_test_1 in body_ambig and long_test_2 in body_ambig
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 0
+
+    # 3) Скопированное из карты обрезанное имя вложения с «…» и нормализация пробелов в --search
+    clipped_att = _clip_map_label(long_att)
+    assert clipped_att.endswith("…")
+    st_ok, body_ok = query_cluster_log(
+        paths, "01", attachment=clipped_att, test_name=long_test_1, search="Start transfer",
+    )
+    assert st_ok == "ok" and "Start   transfer" in body_ok
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 1
+
+
+def test_search_prioritizes_later_error_over_earlier_info_within_budget(tmp_path: Path) -> None:
+    """Ранние крупные INFO-блоки не вытесняют более поздний ERROR-блок за лимит 4000 символов,
+    а отобранные блоки выводятся в хронологическом порядке файла."""
+    from alla_core.services.prompt_builder_service import PromptSource
+    from alla_skill_lib.log_drilldown import build_log_archive
+    from alla_skill_lib.sources import registry, write_registry
+
+    run_dir = tmp_path / "run-prio"
+    paths = ws.RunPaths(run_dir)
+    paths.logs_store("01").parent.mkdir(parents=True, exist_ok=True)
+
+    blocks = [
+        f"[строка {i}]\n2026-10-14 12:00:{i:02d} [INFO] COMMON_NEEDLE info-block-{i:02d} " + ("a" * 1100)
+        for i in range(1, 7)
+    ]
+    blocks.append(
+        "[строка 50]\n2026-10-14 12:01:00 [ERROR] COMMON_NEEDLE FATAL_LATE_ERROR " + ("e" * 1100)
+    )
+    full_log = "--- [файл: svc.log] ---\n" + "\n\n".join(blocks)
+    t1 = FailedTestSummary(test_result_id=1, name="testPrio", status="failed")
+    shown = PromptSource(id="S1", kind="message", text="fail", test_name="testPrio", test_result_id=1)
+    archive = build_log_archive([t1], {1: full_log}, (shown,))
+    assert archive is not None
+    ws.write_json(paths.logs_store("01"), archive)
+    write_registry(paths.sources("01"), registry((shown,), {1: t1}))
+
+    status, body = query_cluster_log(paths, "01", search="COMMON_NEEDLE")
+    assert status == "ok"
+    assert "FATAL_LATE_ERROR" in body
+    # Вывод идёт в порядке файла: ранний INFO (если поместился) — до позднего ERROR
+    assert "info-block-01" in body
+    assert body.index("info-block-01") < body.index("FATAL_LATE_ERROR")
+
+
+def test_map_templates_use_single_quotes_no_inline_hash_and_conditional_around(
+    tmp_path: Path,
+) -> None:
+    """Шаблоны карты пропусков используют одиночные кавычки, без ``#`` на строке ``--show``,
+    а ``--around`` показывается только если в секции со скрытыми блоками есть показанные."""
+    from alla_core.services.prompt_builder_service import PromptSource
+    from alla_skill_lib.log_drilldown import build_log_archive, render_omitted_map
+
+    full_log = (
+        "--- [HTTP: resp.json] ---\nHTTP статус: 500\n\n"
+        "--- [файл: app.log] ---\n[строка 1]\n2026-10-14 12:00:01 [ERROR] hidden-only"
+    )
+    t1 = FailedTestSummary(test_result_id=1, name="testOne", status="failed")
+    shown_http = PromptSource(
+        id="S1", kind="log", text="HTTP статус: 500",
+        test_name="testOne", section="HTTP", attachment="resp.json", test_result_id=1,
+    )
+    archive = build_log_archive([t1], {1: full_log}, (shown_http,))
+    assert archive is not None
+    lines = render_omitted_map(archive, "01", tmp_path / "run")
+    rendered = "\n".join(lines)
+    assert "--search='<слово>'" in rendered
+    assert "--attachment '<имя вложения>'" in rendered
+    assert "--around" not in rendered  # HTTP показан целиком, а app.log скрыт целиком
+    show_lines = [ln for ln in lines if "--show" in ln]
+    assert len(show_lines) == 1 and "#" not in show_lines[0]
+
+
+def test_whitespace_conflicting_flags_and_fragmented_around_and_bad_cluster(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Пробельный ``--search``, конфликтующие флаги и несуществующий кластер в ``log``
+    возвращают ``STATUS: ok`` без списания квоты, а ``--around`` находит урезанный блок без строк."""
+    from alla_core.services.prompt_builder_service import PromptSource
+    from alla_skill_lib.log_drilldown import build_log_archive
+    from alla_skill_lib.sources import registry, write_registry
+
+    skill_fixtures._isolate_skill(tmp_path, monkeypatch)
+    project = tmp_path / "proj"
+    (project / ".git").mkdir(parents=True)
+    run_dir = project / ws.REPORTS_DIRNAME / "999-20261014-120000"
+    paths = ws.RunPaths(run_dir)
+    paths.logs_store("01").parent.mkdir(parents=True, exist_ok=True)
+    ws.write_json(paths.run_json, {
+        "schema": ws.RUN_SCHEMA,
+        "launch_id": 999,
+        "project_root": str(project),
+        "clusters": [{"file_id": "01", "cluster_id": "c1", "label": "fail", "member_count": 1}],
+    })
+
+    # Секция без номеров строк; блок 2 показан в урезанном виде с «…»
+    long_mid = "HEAD_ANCHOR_PREFIX " + ("m" * 400) + " MIDDLE_KEY_SEGMENT " + ("n" * 400) + " TAIL_END"
+    full_log = (
+        "--- [журнал: events.json] ---\n"
+        '{"msg": "BEFORE_NEIGHBOR_BLOCK"}\n\n'
+        f"{long_mid}\n\n"
+        '{"msg": "AFTER_NEIGHBOR_BLOCK"}'
+    )
+    t1 = FailedTestSummary(test_result_id=1, name="testFrag", status="failed")
+    frag_shown = PromptSource(
+        id="S2", kind="log",
+        text="HEAD_ANCHOR_PREFIX … MIDDLE_KEY_SEGMENT…",
+        test_name="testFrag", section="журнал", attachment="events.json", test_result_id=1,
+    )
+    archive = build_log_archive([t1], {1: full_log}, (frag_shown,))
+    assert archive is not None
+    ws.write_json(paths.logs_store("01"), archive)
+    write_registry(paths.sources("01"), registry((frag_shown,), {1: t1}))
+
+    # Пробельные и конфликтующие флаги — бесплатно
+    for kwargs in (
+        {"search": "   "},
+        {"around": "S2", "search": "BEFORE"},
+        {"around": "S2", "lines": "1-2"},
+        {"show": True, "search": "BEFORE"},
+    ):
+        st, body = query_cluster_log(paths, "01", **kwargs)
+        assert st == "ok" and "квота не списана" in body, kwargs
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 0
+
+    # --around находит урезанный блок без номеров строк и отдаёт его соседей
+    st_ar, body_ar = query_cluster_log(paths, "01", around="S2")
+    assert st_ar == "ok"
+    assert "BEFORE_NEIGHBOR_BLOCK" in body_ar and "AFTER_NEIGHBOR_BLOCK" in body_ar
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 1
+
+    # CLI: неверный селектор кластера (например `log S3`) при валидном --run — STATUS: ok (код 0)
+    rc = cli.main(["log", "S3", "--run", str(run_dir), "--search=x", "--project-root", str(project)])
+    assert rc == 0
+    out_bad_cluster = capsys.readouterr().out
+    assert out_bad_cluster.startswith("STATUS: ok\n")
+    assert "01" in out_bad_cluster and "--around" in out_bad_cluster
+
+    # CLI: несуществующий --run по-прежнему STATUS: error (код 1)
+    rc_err = cli.main([
+        "log", "01", "--run", str(project / ws.REPORTS_DIRNAME / "no-such-run"),
+        "--search=x", "--project-root", str(project),
+    ])
+    assert rc_err == 1
+    assert capsys.readouterr().out.startswith("STATUS: error\n")
+
+
+def test_batch_task_mentions_log_drilldown_positively(tmp_path: Path) -> None:
+    """Задание пакета называет ``alla_skill.py log`` в шаге «Что делать» и уточняет прямой запрет."""
+    from alla_skill_lib.batch_task import render_batch_task
+
+    paths = ws.RunPaths(tmp_path / "run-1")
+    text = render_batch_task(
+        paths, 1, [{"file_id": "01", "label": "Boom", "member_count": 2}], launch_id=42,
+    )
+    what_to_do = text.split("## Что делать", 1)[1].split("## Проверка", 1)[0]
+    assert "alla_skill.py log" in what_to_do
+    assert "выполни команду проверки" in text
+    assert "напрямую (дочит скрытой части лога — только через `alla_skill.py log`)" in text
+
+
+def test_ambiguous_clipped_test_and_attachment_selectors_are_free_and_exact_wins(
+    tmp_path: Path,
+) -> None:
+    """Неоднозначные обрезанные ``--test`` / ``--attachment`` возвращают ``STATUS: ok`` с полными
+    именами без списания квоты, а точное совпадение (``app.log`` vs ``my-app.log``) однозначно."""
+    from alla_core.services.prompt_builder_service import PromptSource
+    from alla_skill_lib.log_drilldown import _clip_map_label, build_log_archive
+    from alla_skill_lib.sources import registry, write_registry
+
+    run_dir = tmp_path / "run-ambig"
+    paths = ws.RunPaths(run_dir)
+    paths.logs_store("01").parent.mkdir(parents=True, exist_ok=True)
+
+    att_a = "billing-gateway-production-payment-processing-service-node-01.log"
+    att_b = "billing-gateway-production-payment-processing-service-node-02.log"
+    assert _clip_map_label(att_a) == _clip_map_label(att_b)
+
+    t_a_name = "com.acme.billing.PaymentTransferIntegrationSuite::shouldRejectFrozenAccountForVipCustomer"
+    t_b_name = "com.acme.billing.PaymentTransferIntegrationSuite::shouldRejectFrozenAccountForBasicCustomer"
+    assert _clip_map_label(t_a_name) == _clip_map_label(t_b_name)
+
+    full_1 = (
+        f"--- [файл: {att_a}] ---\n[строка 1]\n2026-10-14 12:00:01 [ERROR] NODE1_ERR\n\n"
+        f"--- [файл: {att_b}] ---\n[строка 1]\n2026-10-14 12:00:02 [ERROR] NODE2_ERR\n\n"
+        "--- [файл: app.log] ---\n[строка 1]\n2026-10-14 12:00:03 [ERROR] EXACT_APP_ERR\n\n"
+        "--- [файл: my-app.log] ---\n[строка 1]\n2026-10-14 12:00:04 [ERROR] SUB_APP_ERR"
+    )
+    full_2 = (
+        "--- [файл: app.log] ---\n[строка 1]\n2026-10-14 12:00:05 [ERROR] SECOND_TEST_ERR"
+    )
+    t1 = FailedTestSummary(test_result_id=1, name=t_a_name, status="failed")
+    t2 = FailedTestSummary(test_result_id=2, name=t_b_name, status="failed")
+    shown = PromptSource(id="S1", kind="message", text="fail", test_name=t_a_name, test_result_id=1)
+    archive = build_log_archive([t1, t2], {1: full_1, 2: full_2}, (shown,))
+    assert archive is not None
+    ws.write_json(paths.logs_store("01"), archive)
+    write_registry(paths.sources("01"), registry((shown,), {1: t1, 2: t2}))
+
+    # 1) Обрезанный --test совпадает с двумя тестами -> бесплатная подсказка с полными именами
+    for kwargs in (
+        {"attachment": "app.log", "lines": "1", "test_name": _clip_map_label(t_a_name)},
+        {"search": "ERR", "test_name": _clip_map_label(t_a_name)},
+    ):
+        st, body = query_cluster_log(paths, "01", **kwargs)
+        assert st == "ok" and "квота не списана" in body, kwargs
+        assert t_a_name in body and t_b_name in body
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 0
+
+    # 2) Обрезанный --attachment совпадает с двумя вложениями -> бесплатная подсказка с полными именами
+    st_att, body_att = query_cluster_log(
+        paths, "01", attachment=_clip_map_label(att_a), test_name=t_a_name, lines="1",
+    )
+    assert st_att == "ok" and "квота не списана" in body_att
+    assert att_a in body_att and att_b in body_att
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 0
+
+    # 3) Точное совпадение --attachment='app.log' не конфликтует с 'my-app.log'
+    st_exact, body_exact = query_cluster_log(
+        paths, "01", attachment="app.log", test_name=t_a_name, lines="1",
+    )
+    assert st_exact == "ok"
+    assert "EXACT_APP_ERR" in body_exact
+    assert "SUB_APP_ERR" not in body_exact
+    assert ws.read_json(paths.logs_store("01"))["calls_used"] == 1
+
+
+def test_search_packing_caches_fragment_calls_on_large_blocks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Крупный блок фрагментируется ровно один раз за запрос ``--search``, а не на каждой
+    последующей проверке кандидата в цикле упаковки."""
+    from alla_core.services.prompt_builder_service import PromptSource
+    from alla_skill_lib import log_drilldown
+    from alla_skill_lib.log_drilldown import build_log_archive
+    from alla_skill_lib.sources import registry, write_registry
+
+    run_dir = tmp_path / "run-perf"
+    paths = ws.RunPaths(run_dir)
+    paths.logs_store("01").parent.mkdir(parents=True, exist_ok=True)
+
+    huge_error = (
+        "[строки 1–2000]\n2026-10-14 12:00:01 [ERROR] NEEDLE_TOKEN\n"
+        + "\n".join(f"  frame-{i:04d} " + ("x" * 80) for i in range(1, 2000))
+        + "\nHUGE_TAIL_ERROR"
+    )
+    small_infos = [
+        f"[строка {i}]\n2026-10-14 12:00:{i % 60:02d} [INFO] NEEDLE_TOKEN small-{i:02d}"
+        for i in range(2001, 2051)
+    ]
+    full_log = "--- [файл: big.log] ---\n" + "\n\n".join([huge_error, *small_infos])
+    t1 = FailedTestSummary(test_result_id=1, name="testPerf", status="failed")
+    shown = PromptSource(id="S1", kind="message", text="fail", test_name="testPerf", test_result_id=1)
+    archive = build_log_archive([t1], {1: full_log}, (shown,))
+    assert archive is not None
+    ws.write_json(paths.logs_store("01"), archive)
+    write_registry(paths.sources("01"), registry((shown,), {1: t1}))
+
+    orig_fragment = log_drilldown._fragment
+    calls = 0
+
+    def counting_fragment(text: str, tokens: dict[str, float], room: int) -> str:
+        nonlocal calls
+        calls += 1
+        return orig_fragment(text, tokens, room)
+
+    monkeypatch.setattr(log_drilldown, "_fragment", counting_fragment)
+
+    status, body = query_cluster_log(paths, "01", search="NEEDLE_TOKEN")
+    assert status == "ok"
+    assert "NEEDLE_TOKEN" in body
+    assert calls == 1

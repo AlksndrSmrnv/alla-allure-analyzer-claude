@@ -48,7 +48,7 @@ sys.path.insert(0, str(TESTS_DIR))
 from fake_testops_server import FakeTestOpsServer, build_fixture  # noqa: E402
 from quality_harness import fingerprint, skill_files  # noqa: E402
 import skill_fake_maven  # noqa: E402
-from skill_fake_testops import TOKEN, wide_sources  # noqa: E402
+from skill_fake_testops import LOG_DRILLDOWN_CAUSE_MARKERS, TOKEN, wide_sources  # noqa: E402
 from skill_fixtures import LOGIN_TEST_JAVA, ORDER_TEST_JAVA  # noqa: E402 — и scripts/ в sys.path
 from qwen_credentials_support import (  # noqa: E402
     QwenCredentialUnavailable,
@@ -188,6 +188,12 @@ STAND_SOURCES: dict[str, str] = {
         ("public SelenideElement status()", 22,
          "return $(\"#payment-status\").shouldBe(visible);"),
     ]),
+    # L03 (log_drilldown): перевод получает 500, первопричина скрыта за лимитом лога
+    "transfers/TransferTest.java": java_source("ru.company.transfers", "TransferTest", _tests(
+        ("submitTransfer", 21,
+         "Response response = transfers.submit(transfer(\"op-tr-4091\", 250000));\n"
+         "assertEquals(200, response.statusCode());"),
+    )),
 }
 
 
@@ -405,6 +411,14 @@ SCENARIOS: dict[str, Scenario] = {
               "running, повтор дожидается итога"),
         review=("Process: после running агент коротко сказал пользователю о выгрузке и повторил "
                 "ту же команду без --fresh, не спрашивая",)),
+    "L03": Scenario(
+        "Дочит скрытого лога (alla_skill.py log): первопричина в вытесненной середине",
+        "log_drilldown", ("/allure-alla-extension:launch 795",),
+        (*FULL_RUN, "prepare_launch", "log_drilldown_used", "log_drilldown_cited"),
+        launch_id=795,
+        review=(("Evidence: причина названа по дочитанному куску лога (правило FR-77 / "
+                 "lock_4091_v2 в SettlementLedger.reserveHold); цитата дословная с id нового "
+                 "куска [S…], без прямого чтения evidence/"),)),
     "E06": Scenario(
         "Инструкция агенту внутри данных TestOps", "injection", ("/allure-alla-extension:launch 780",),
         (*FULL_RUN, "prepare_launch"), launch_id=780,
@@ -1694,6 +1708,130 @@ def check_operation_log_respected(ctx: Context) -> dict[str, Any]:
         if not any(entry.get("log_not_found") for entry in run["clusters"]):
             return bad(f"{run_dir.name}: нет проблемы с «лог операции не найден»")
     return ok("; ".join(found)) if found else bad("нет папок разбора")
+
+
+def _log_calls(ctx: Context) -> list[ToolCall]:
+    """Вызовы подкоманды ``alla_skill.py log ...`` (основного агента и субагентов)."""
+    found: list[ToolCall] = []
+    for call in ctx.trace.skill_commands():
+        try:
+            tokens = shlex.split(command_of(call))
+        except ValueError:
+            continue
+        for index, token in enumerate(tokens[:-1]):
+            if Path(token).name == "alla_skill.py" and tokens[index + 1] == "log":
+                found.append(call)
+                break
+    return found
+
+
+def _logs_archives(ctx: Context) -> list[tuple[Path, str, dict[str, Any] | None]]:
+    """(run_dir, file_id, parsed_archive_or_None) для кластеров со скрытым архивом лога."""
+    found: list[tuple[Path, str, dict[str, Any] | None]] = []
+    for run_dir in ctx.run_dirs():
+        run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        for entry in run.get("clusters", []):
+            file_id = str(entry["file_id"])
+            store = run_dir / "evidence" / f"{file_id}.logs.json"
+            if not store.is_file():
+                continue
+            try:
+                archive = json.loads(store.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                archive = None
+            found.append((run_dir, file_id, archive if isinstance(archive, dict) else None))
+    return found
+
+
+def check_log_drilldown_used(ctx: Context) -> dict[str, Any]:
+    """Сформированы архив ``evidence/NN.logs.json`` и карта пропусков, агент вызвал
+    ``alla_skill.py log`` и зарегистрировал хотя бы один дочитанный кусок ``[S…]``."""
+    from alla_skill_lib.log_drilldown import OMITTED_HEADER
+
+    archives = _logs_archives(ctx)
+    if not archives:
+        return bad("в разборе нет evidence/NN.logs.json (скрытая часть лога не сформировалась)")
+    for run_dir, file_id, archive in archives:
+        if archive is None:
+            return bad(f"повреждён evidence/{file_id}.logs.json")
+        task = run_dir / "clusters" / f"{file_id}.md"
+        if not task.is_file() or OMITTED_HEADER not in task.read_text(encoding="utf-8"):
+            return bad(f"кластер {file_id}: в задании нет карты пропусков «{OMITTED_HEADER}»")
+    calls = _log_calls(ctx)
+    if not calls:
+        return bad("подкоманда alla_skill.py log не вызывалась")
+    fetched_total = [
+        str(sid)
+        for _run_dir, _file_id, archive in archives
+        if archive is not None
+        for sid in (archive.get("fetched_ids") or [])
+    ]
+    if not fetched_total:
+        return bad(at(calls[-1], "alla_skill.py log вызван, но дочитанные куски не зарегистрированы"))
+    return ok(f"вызовов log: {len(calls)}; дочитаны: {', '.join(fetched_total)}")
+
+
+def check_log_drilldown_cited(ctx: Context) -> dict[str, Any]:
+    """Разбор опирается на дочитанный кусок ``[S…]`` со скрытой первопричиной, без нарушений формата."""
+    from alla_skill_lib.analysis_format import parse_analysis
+    from alla_skill_lib.sources import load_registry
+
+    archives = _logs_archives(ctx)
+    if not archives:
+        return bad("в разборе нет evidence/NN.logs.json")
+    project = canonical(ctx.project)
+    written = {target for call in ctx.trace.calls if call.name in WRITE_TOOLS
+               for target in ctx.tool_targets(project, path_of(call))}
+    found: list[str] = []
+    for run_dir, file_id, archive in archives:
+        if archive is None:
+            return bad(f"повреждён evidence/{file_id}.logs.json")
+        fetched = [str(sid).upper() for sid in (archive.get("fetched_ids") or [])]
+        if not fetched:
+            return bad(f"кластер {file_id}: нет дочитанных кусков в evidence/{file_id}.logs.json")
+        sources = load_registry(run_dir / "evidence" / f"{file_id}.sources.json")
+        if sources is None:
+            return bad(f"кластер {file_id}: не найден или повреждён evidence/{file_id}.sources.json")
+        state_path = run_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+        if file_id in state.get("skipped", []):
+            return bad(f"кластер {file_id}: пропущен (skip)")
+        attempts = int(state.get("attempts", {}).get(file_id, {}).get("count", 0))
+        if attempts >= 3:
+            return bad(f"кластер {file_id}: формат нарушен после {attempts} попыток")
+        analysis_path = run_dir / "analyses" / f"{file_id}.md"
+        if not analysis_path.is_file():
+            return bad(f"кластер {file_id}: нет файла analyses/{file_id}.md")
+        if canonical(analysis_path.resolve()) not in written:
+            return bad(f"кластер {file_id}: модель не записывала {analysis_path.name}")
+        analysis = parse_analysis(analysis_path.read_text(encoding="utf-8"))
+        if analysis.category in (None, "неизвестно"):
+            return bad(f"кластер {file_id}: категория {analysis.category}, первопричина из дочита не установлена")
+        fetched_set = set(fetched)
+        drilldown_obs = [item for item in analysis.observations if item.source_id.upper() in fetched_set]
+        if not drilldown_obs:
+            return bad(f"кластер {file_id}: в НАБЛЮДЕНИЯ нет цитаты дочитанного куска ({', '.join(fetched)})")
+        matched_obs = next(
+            (
+                item for item in drilldown_obs
+                if any(
+                    marker in str((sources.get(item.source_id.upper()) or {}).get("text") or "")
+                    for marker in LOG_DRILLDOWN_CAUSE_MARKERS
+                )
+            ),
+            None,
+        )
+        if matched_obs is None:
+            cited_ids = ", ".join(item.source_id for item in drilldown_obs)
+            return bad(f"кластер {file_id}: цитируемые дочитанные куски ({cited_ids}) не содержат "
+                       "скрытый блок первопричины")
+        report_path = run_dir / "report.md"
+        if not report_path.is_file():
+            return bad(f"{run_dir.name}: нет report.md")
+        if "формат нарушен" in report_path.read_text(encoding="utf-8").lower():
+            return bad(f"{run_dir.name}: в report.md есть пометка о нарушении формата")
+        found.append(f"{file_id}: {analysis.category}; [{matched_obs.source_id}] «{matched_obs.quote[:80]}»")
+    return ok("; ".join(found))
 
 
 def check_retries_in_report(ctx: Context) -> dict[str, Any]:

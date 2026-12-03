@@ -524,3 +524,177 @@ def test_long_note_is_cut_with_ellipsis() -> None:
 def test_review_model_prompt_uses_kak_ispravit_header() -> None:
     assert "КАК ИСПРАВИТЬ" in review_model.SYSTEM_PROMPT
     assert "ЧТО ДЕЛАТЬ" not in review_model.SYSTEM_PROMPT
+
+
+def _minimal_problem(tmp_path: Path, file_id: str = "01") -> tuple[ws.RunPaths, list[dict[str, object]], Path]:
+    project = tmp_path / "proj"
+    project.mkdir(exist_ok=True)
+    paths = ws.RunPaths(tmp_path / "run")
+    paths.clusters_dir.mkdir(parents=True, exist_ok=True)
+    paths.analyses_dir.mkdir(parents=True, exist_ok=True)
+    (paths.root / "evidence").mkdir(parents=True, exist_ok=True)
+    ws.write_text(paths.cluster_task(file_id), "# Кластер 1\n--- [S1 · сообщение об ошибке] ---\nAssertionError")
+    ws.write_text(paths.analysis(file_id), "ЧТО СЛОМАЛОСЬ: сбой\nПРИЧИНА: приложение — ошибка")
+    selected: list[dict[str, object]] = [{"number": 1, "tests": 2, "file_id": file_id}]
+    return paths, selected, project
+
+
+def test_build_prompt_includes_drilldown_log_chunks(tmp_path: Path) -> None:
+    paths, selected, project = _minimal_problem(tmp_path)
+    ws.write_json(paths.logs_store("01"), {
+        "version": 1,
+        "fetched_ids": ["S4", "S5", "S4", "../S1", "S99", "S6"],
+    })
+    ws.write_json(paths.sources("01"), {
+        "S1": {"kind": "message", "text": "AssertionError"},
+        "S4": {
+            "kind": "log",
+            "test_result_id": 101,
+            "test_name": "testCreateOrder",
+            "section": "лог",
+            "attachment": "app.log",
+            "lines": "строки 120–130",
+            "text": "2026-10-14 ERROR Database deadlock on orders",
+        },
+        "S5": {
+            "kind": "log",
+            "test_result_id": 101,
+            "test_name": "testCreateOrder",
+            "section": "журнал",
+            "attachment": "service.json",
+            "lines": "строка 42",
+            "text": '{"level":"ERROR","msg":"tx rolled back"}',
+        },
+        "S6": {"kind": "image", "text": ""},
+    })
+
+    prompt = review_model.build_prompt(paths, selected, project)
+
+    assert f"----- {review_model.DRILLDOWN_HEADER} -----\n" in prompt
+    section = prompt.split(f"----- {review_model.DRILLDOWN_HEADER} -----\n")[1].split(
+        "----- КОД АВТОТЕСТА ИЗ ЗАДАНИЯ -----"
+    )[0]
+    assert "--- [S4 · лог app.log · строки 120–130 · тест testCreateOrder] ---\n" \
+           "2026-10-14 ERROR Database deadlock on orders" in section
+    assert "--- [S5 · журнал service.json · строка 42 · тест testCreateOrder] ---\n" \
+           '{"level":"ERROR","msg":"tx rolled back"}' in section
+    assert section.count("--- [S4 ") == 1  # без дублей
+    assert "[S1 " not in section and "[S6 " not in section and "S99" not in section and "../S1" not in section
+
+
+def test_build_prompt_unchanged_without_drilldown(tmp_path: Path) -> None:
+    paths, selected, project = _minimal_problem(tmp_path)
+    without_logs = review_model.build_prompt(paths, selected, project)
+    assert review_model.DRILLDOWN_HEADER not in without_logs
+
+    ws.write_json(paths.logs_store("01"), {"version": 1, "fetched_ids": []})
+    with_empty_fetched = review_model.build_prompt(paths, selected, project)
+    assert with_empty_fetched == without_logs
+
+
+@pytest.mark.parametrize("case", [
+    "corrupted_logs_json",
+    "non_dict_logs_json",
+    "non_list_fetched_ids",
+    "missing_sources_json",
+    "corrupted_sources_json",
+])
+def test_build_prompt_drilldown_ignores_corrupted_or_missing_files(tmp_path: Path, case: str) -> None:
+    paths, selected, project = _minimal_problem(tmp_path)
+    baseline = review_model.build_prompt(paths, selected, project)
+
+    if case == "corrupted_logs_json":
+        paths.logs_store("01").write_text("{broken json", encoding="utf-8")
+    elif case == "non_dict_logs_json":
+        paths.logs_store("01").write_text("[]", encoding="utf-8")
+    elif case == "non_list_fetched_ids":
+        ws.write_json(paths.logs_store("01"), {"fetched_ids": "S4"})
+    elif case == "missing_sources_json":
+        ws.write_json(paths.logs_store("01"), {"fetched_ids": ["S4"]})
+    elif case == "corrupted_sources_json":
+        ws.write_json(paths.logs_store("01"), {"fetched_ids": ["S4"]})
+        paths.sources("01").write_text("{broken sources", encoding="utf-8")
+
+    assert review_model.build_prompt(paths, selected, project) == baseline
+
+
+def test_build_prompt_drilldown_handles_bad_metadata_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, selected, project = _minimal_problem(tmp_path)
+    ws.write_json(paths.logs_store("01"), {"version": 1, "fetched_ids": ["S4", "S5"]})
+    ws.write_json(paths.sources("01"), {
+        "S4": {
+            "kind": 123,
+            "test_result_id": True,
+            "test_name": {"bad": 1},
+            "section": ["bad"],
+            "attachment": 999,
+            "lines": 42,
+            "text": "A" * 180,
+        },
+        "S5": {
+            "kind": "log",
+            "attachment": "app.log",
+            "text": "B" * 180,
+        },
+    })
+    monkeypatch.setattr(review_model, "MAX_DRILLDOWN_CHARS", 200)
+
+    prompt = review_model.build_prompt(paths, selected, project)
+
+    section = prompt.split(f"----- {review_model.DRILLDOWN_HEADER} -----\n")[1].split(
+        "\n----- КОД АВТОТЕСТА ИЗ ЗАДАНИЯ -----"
+    )[0]
+    assert "--- [S4 · лог] ---\n" in section
+    assert section.endswith("… (обрезано)")
+    assert len(section) <= 200
+    assert "--- [S5 " not in section
+
+    # И когда один кусок сам по себе больше MAX_DRILLDOWN_CHARS.
+    monkeypatch.setattr(review_model, "MAX_DRILLDOWN_CHARS", 100)
+    prompt_one = review_model.build_prompt(paths, selected, project)
+    section_one = prompt_one.split(f"----- {review_model.DRILLDOWN_HEADER} -----\n")[1].split(
+        "\n----- КОД АВТОТЕСТА ИЗ ЗАДАНИЯ -----"
+    )[0]
+    assert "--- [S4 · лог] ---\n" in section_one
+    assert section_one.endswith("… (обрезано)")
+    assert len(section_one) <= 100
+
+
+def test_reviewer_receives_drilldown_chunks_and_prompt_rule(
+    project: Path, testops: FakeTestOps, capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    run_dir, _, _ = _finished_run(project, capsys, monkeypatch, tmp_path)
+    run = ws.read_json(run_dir / "run.json")
+    order_id = run["clusters"][0]["file_id"]
+    paths = ws.RunPaths(run_dir)
+    sources = ws.read_json(paths.sources(order_id))
+    sources["S9"] = {
+        "kind": "log",
+        "test_result_id": 1001,
+        "test_name": "OrderTest.createOrder",
+        "section": "лог",
+        "attachment": "order-service.log",
+        "lines": "строки 210–215",
+        "text": "2026-10-14 ERROR HikariPool-1 connection timeout",
+    }
+    ws.write_json(paths.sources(order_id), sources)
+    ws.write_json(paths.logs_store(order_id), {"version": 1, "fetched_ids": ["S9"]})
+
+    script, log = _fake_qwen(tmp_path, "ok")
+    monkeypatch.setenv(review_model.QWEN_ENV, str(script))
+
+    code, out = _run(["review", "--run", str(run_dir)], capsys)
+
+    assert code == 0, out
+    call = json.loads(log.read_text(encoding="utf-8"))
+    sys_idx = call["argv"].index("--system-prompt") + 1
+    assert review_model.DRILLDOWN_HEADER in call["argv"][sys_idx]
+    assert "alla_skill.py log" in call["argv"][sys_idx]
+    block1 = call["prompt"].split("=== ПРОБЛЕМА 1 ")[1].split("=== КОНЕЦ ПРОБЛЕМЫ 1")[0]
+    block3 = call["prompt"].split("=== ПРОБЛЕМА 3 ")[1].split("=== КОНЕЦ ПРОБЛЕМЫ 3")[0]
+    assert f"----- {review_model.DRILLDOWN_HEADER} -----" in block1
+    assert "--- [S9 · лог order-service.log · строки 210–215 · тест OrderTest.createOrder] ---\n" \
+           "2026-10-14 ERROR HikariPool-1 connection timeout" in block1
+    assert review_model.DRILLDOWN_HEADER not in block3

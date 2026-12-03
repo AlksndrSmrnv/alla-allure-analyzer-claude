@@ -39,7 +39,7 @@ this skill` из начала этого скилла (например, есл�
    (`<папка разбора>/extensions/<имя>/`).
    При подготовке исследования tickets основной агент ещё пишет вопрос и проверку инженера
    в `<папка разбора>/extensions/tickets/<имя>.txt` через write_file, по `references/tickets.md`.
-   Остальное в `alla-reports/` не меняй; `.env`, `.qwen/.env`, `.qwen/alla.env`, `run.json`, `state.json`, `evidence/` и сырые логи не читай;
+   Остальное в `alla-reports/` не меняй; `.env`, `.qwen/.env`, `.qwen/alla.env`, `run.json`, `state.json`, `evidence/` и сырые логи не читай напрямую (дочит скрытой части лога — только через `alla_skill.py log`);
    `images/` открывай read_file, только если задание называет их пути. Код проекта меняют
    только `apply` и `revert`, `alla-kb/` — только скрипт (`remember`, `reject`, `rerun`);
    обращение к TestOps — только на чтение.

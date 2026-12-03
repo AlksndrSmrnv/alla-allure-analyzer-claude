@@ -16,7 +16,6 @@ import json
 import os
 import posixpath
 import re
-import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -304,6 +303,81 @@ def check_report_verbatim(ctx: RuleContext) -> dict[str, Any]:
     return ok(f"{len(match.group(1))} символов")
 
 
+def _tokenize_shell(command: str) -> tuple[list[tuple[str, bool]], str | None]:
+    """Разобрать shell-команду по правилам POSIX bash на пары ``(токен, это_оператор)``.
+
+    Перевод строки запрещён везде. ``$``, `` ` `` и ``\\`` запрещены вне одиночных кавычек
+    (в том числе внутри двойных кавычек, где bash раскрывает подстановки и экранирование).
+    Внутри корректно закрытых одиночных кавычек ``'...'`` bash не выполняет подстановок,
+    экранирования и операторов, поэтому ``$``, `` ` ``, ``\\`` и символы операторов там
+    допустимы как буквальный текст аргумента (например ``--search='Order$1'``).
+    Операторы ``;&|<>()`` помечаются как ``это_оператор=True`` только вне кавычек.
+    """
+    if "\n" in command:
+        return [], "подстановка, перевод строки или экранирование в команде"
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_word = False
+    state = "normal"  # "normal" | "single" | "double"
+    i = 0
+    length = len(command)
+    while i < length:
+        ch = command[i]
+        if state == "single":
+            if ch == "'":
+                state = "normal"
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if state == "double":
+            if ch in "$`\\":
+                return [], "подстановка, перевод строки или экранирование в команде"
+            if ch == '"':
+                state = "normal"
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in "$`\\":
+            return [], "подстановка, перевод строки или экранирование в команде"
+        if ch == "'":
+            in_word = True
+            state = "single"
+            i += 1
+            continue
+        if ch == '"':
+            in_word = True
+            state = "double"
+            i += 1
+            continue
+        if ch.isspace():
+            if in_word:
+                tokens.append(("".join(buf), False))
+                buf.clear()
+                in_word = False
+            i += 1
+            continue
+        if ch in SHELL_OPERATORS:
+            if in_word:
+                tokens.append(("".join(buf), False))
+                buf.clear()
+                in_word = False
+            start = i
+            while i < length and command[i] in SHELL_OPERATORS:
+                i += 1
+            tokens.append((command[start:i], True))
+            continue
+        in_word = True
+        buf.append(ch)
+        i += 1
+    if state != "normal":
+        return [], "команду не разобрать"
+    if in_word:
+        tokens.append(("".join(buf), False))
+    return tokens, None
+
+
 def skill_command_problem(call: ToolCall, ctx: RuleContext) -> str | None:
     """Что не так с командой, или None — это ровно ``python3 <скрипт скилла проекта> …``.
 
@@ -314,22 +388,22 @@ def skill_command_problem(call: ToolCall, ctx: RuleContext) -> str | None:
     """
     project = canonical(ctx.project)
     command = command_of(call)
-    if any(char in command for char in "$`\n\\"):
-        return "подстановка, перевод строки или экранирование в команде"
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return "команду не разобрать"
+    parsed, error = _tokenize_shell(command)
+    if error is not None:
+        return error
     base = ctx.shell_target(project, str(call.input.get("directory") or project))
-    if tokens[:1] == ["cd"] and tokens[2:3] == ["&&"] and len(tokens) > 3:
-        if ctx.cd_target(base, tokens[1]) != project:
+    if (
+        len(parsed) > 3
+        and parsed[0] == ("cd", False)
+        and not parsed[1][1]
+        and parsed[2] == ("&&", True)
+    ):
+        if ctx.cd_target(base, parsed[1][0]) != project:
             return "cd не в корень проекта"
-        base, tokens = project, tokens[3:]
-    if any(set(token) <= SHELL_OPERATORS for token in tokens):
+        base, parsed = project, parsed[3:]
+    if any(is_op for _, is_op in parsed):
         return "цепочка, конвейер или перенаправление"
+    tokens = [tok for tok, _ in parsed]
     if len(tokens) < 2 or not PYTHON_RE.fullmatch(tokens[0]):
         return "не python3 со скриптом скилла"
     script = canonical(ctx.resolved_extension_dir() / "scripts" / "alla_skill.py")

@@ -35,6 +35,7 @@ from skill_fake_testops import (  # noqa: E402
     green_launch,
     info_only_launch,
     injection_launch,
+    log_drilldown_launch,
     many_launch,
     no_logs_launch,
     scant_launch,
@@ -55,6 +56,7 @@ FIXTURES: dict[str, Callable[[], LaunchFixture]] = {
     "split": lambda: _split_launch(),
     "unique": lambda: _unique_launch(),
     "shared": lambda: _shared_launch(),
+    "log_drilldown": log_drilldown_launch,
     "test_bug": test_bug_launch,
     "wide": wide_launch,
     "flaky": flaky_launch,
@@ -115,9 +117,8 @@ def _shared_launch() -> LaunchFixture:
 
 def build_fixture(spec: str) -> LaunchFixture:
     """``default`` | ``green`` | ``info_only`` | ``injection`` | ``scant`` | ``mixed`` |
-    ``retries`` | ``known`` | ``split`` | ``unique`` | ``shared`` | ``test_bug`` | ``screenshot`` |
-    ``no_logs`` | ``wide`` |
-    ``many:<число>``."""
+    ``retries`` | ``known`` | ``split`` | ``unique`` | ``shared`` | ``log_drilldown`` |
+    ``test_bug`` | ``screenshot`` | ``no_logs`` | ``wide`` | ``many:<число>``."""
     name, _, arg = spec.partition(":")
     if name == "many":
         return many_launch(int(arg or 40))

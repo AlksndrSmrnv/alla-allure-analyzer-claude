@@ -414,3 +414,58 @@ def test_read_skill_problems(tmp_path: Path) -> None:
         "1. Шаг шаблона\nЧто сделал: продолжил", "нет справочника"]
     path.write_text("1. без заголовка\n", encoding="utf-8")
     assert read_skill_problems(path) == ["без заголовка"]
+
+
+def test_shell_only_skill_commands_allows_single_quoted_log_queries_and_blocks_injections(
+    tmp_path: Path,
+) -> None:
+    """В одиночных кавычках допустимы ``$``, `` ` ``, ``\\`` и символы операторов (для ``log --search``),
+    а вне одиночных кавычек (в том числе в двойных) подстановки, переводы строк и операторы запрещены."""
+    from alla_skill_lib.session_rules import ToolCall
+
+    project = tmp_path / "project"
+    project.mkdir()
+    ext_dir = tmp_path / "ext"
+    script = ext_dir / "scripts" / "alla_skill.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("# skill\n", encoding="utf-8")
+
+    def check(command: str) -> str:
+        ctx = RuleContext(
+            project,
+            tmp_path,
+            [ToolCall(0, "run_shell_command", {"command": command}, False)],
+            extension_dir=ext_dir,
+        )
+        return str(RULES["shell_only_skill_commands"](ctx)["status"])
+
+    for safe in (
+        f"python3 {script} log 01 --run /r --search='OrderService$1'",
+        rf"python3 {script} log 01 --run /r --search='\"status\"'",
+        f"python3 {script} log 01 --run /r --search='`table_name`'",
+        f"python3 {script} log 01 --run /r --search='|'",
+        f"python3 {script} log 01 --run /r --search='()'",
+        f"python3 {script} log 01 --run /r --search='a; b && c | d'",
+        f'python3 {script} log 01 --run /r --search="|"',
+        f'python3 {script} log 01 --run /r --search="()"',
+        f"cd {project} && python3 {script} log 01 --run /r --search='Outer$Inner'",
+    ):
+        assert check(safe) == "pass", safe
+
+    for unsafe in (
+        f"python3 {script} log 01 --run /r --search=Order$1",
+        f'python3 {script} log 01 --run /r --search="Order$1"',
+        f'python3 {script} log 01 --run /r --search="$(id)"',
+        f'python3 {script} log 01 --run /r --search="`id`"',
+        rf'python3 {script} log 01 --run /r --search="\"status\""',
+        f"python3 {script} log 01 --run /r --search=$'Order\\'; id'",
+        f"python3 {script} log 01 --run /r --search='foo\\' ; id'",
+        f"python3 {script} log 01 --run /r --search='foo'; id",
+        f"python3 {script} log 01 --run /r --search='foo' | cat",
+        f"python3 {script} log 01 --run /r --search='foo'$(id)",
+        f"python3 {script} log 01 --run /r --search='line1\nline2'",
+        f"python3 {script} log 01 --run /r --search='unclosed",
+        f'python3 {script} log 01 --run /r --search="unclosed',
+        f"python3 {script} log 01 --run /r --search='a' && id",
+    ):
+        assert check(unsafe) == "fail", unsafe

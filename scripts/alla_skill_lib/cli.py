@@ -342,7 +342,7 @@ def _dispatch(argv: list[str] | None) -> int:
         assert isinstance(parser, _Parser)
         parser.nonfatal_hint = (
             "квота не потрачена; если поисковая строка начинается с дефиса, передавай "
-            'через знак равенства: --search="- текст"'
+            "через знак равенства: --search='- текст'"
         )
     args = parser.parse_args(argv)
     args.extra = extra
@@ -392,16 +392,7 @@ def _dispatch(argv: list[str] | None) -> int:
             paths, entry, args.reason
         ))
     if args.command == "log":
-        return _cluster_command(args, reports_dir, lambda paths, run, entry: query_cluster_log(
-            paths,
-            entry["file_id"],
-            search=args.search,
-            attachment=args.attachment,
-            lines=args.lines,
-            around=args.around,
-            test_name=args.test,
-            show=args.show,
-        ))
+        return _cmd_log(args, reports_dir)
     if args.command == "apply":
         return _cluster_command(args, reports_dir, lambda paths, run, entry: _apply(
             paths, run, entry, confirm=args.yes, diff_hash=args.diff_hash, repeat=args.repeat
@@ -595,7 +586,7 @@ def _build_parser() -> argparse.ArgumentParser:
     assert isinstance(log_cmd, _Parser)
     log_cmd.nonfatal_hint = (
         "квота не потрачена; если поисковая строка начинается с дефиса, передавай "
-        'через знак равенства: --search="- текст"'
+        "через знак равенства: --search='- текст'"
     )
     log_cmd.add_argument("--search", help="подстрока для поиска в логе кластера")
     log_cmd.add_argument("--attachment", help="имя вложения (если вложений несколько)")
@@ -2600,6 +2591,47 @@ def _remember_many(args: argparse.Namespace, reports_dir: Path) -> int:
         return 1
     status, body = remember_many(paths, run, [entry for entry in entries if entry is not None],
                                  date.today())
+    print(f"STATUS: {status}")
+    print(body)
+    return _exit_code(status)
+
+
+def _cmd_log(args: argparse.Namespace, reports_dir: Path) -> int:
+    """Дочит скрытой части лога: неверный номер кластера возвращает ``STATUS: ok``
+    с подсказкой, чтобы ошибка селектора (например ``log S3`` вместо ``log 01``) не
+    обрывала разбор; отсутствующая/повреждённая папка ``--run`` остаётся ``STATUS: error``."""
+    try:
+        paths = ws.resolve_run(args.run, reports_dir)
+    except ws.RunNotFoundError as exc:
+        print("STATUS: error")
+        print(exc)
+        return 1
+    run = ws.read_json(paths.run_json)
+    entry = find_entry(run, args.cluster)
+    if entry is None:
+        valid = [str(c.get("file_id") or "") for c in (run.get("clusters") or []) if c.get("file_id")]
+        valid_note = f" Доступные номера кластеров: {', '.join(valid)}." if valid else ""
+        sid_note = (
+            " Идентификатор куска S… передавай через --around после номера кластера."
+            if re.fullmatch(r"S\d+", str(args.cluster).strip(), re.IGNORECASE)
+            else ""
+        )
+        print("STATUS: ok")
+        print(
+            f"Запрос не выполнен (квота не списана): в разборе {paths.root} нет кластера "
+            f"«{args.cluster}».{valid_note}{sid_note}"
+        )
+        return 0
+    status, body = query_cluster_log(
+        paths,
+        entry["file_id"],
+        search=args.search,
+        attachment=args.attachment,
+        lines=args.lines,
+        around=args.around,
+        test_name=args.test,
+        show=args.show,
+    )
     print(f"STATUS: {status}")
     print(body)
     return _exit_code(status)

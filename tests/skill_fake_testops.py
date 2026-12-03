@@ -595,6 +595,88 @@ def injection_launch(launch_id: int = 780) -> LaunchFixture:
     return fixture
 
 
+LOG_DRILLDOWN_CAUSE_MARKERS: tuple[str, ...] = (
+    "FR-77",
+    "lock_4091_v2",
+    "SettlementLedger.reserveHold",
+)
+_DRILLDOWN_COMPONENTS = (
+    "AccountValidator",
+    "BalanceReader",
+    "FeeCalculator",
+    "RoutingResolver",
+    "LedgerAudit",
+)
+
+
+def log_drilldown_launch(launch_id: int = 795) -> LaunchFixture:
+    """Большой лог операции (> 20 КБ): первопричина в вытесненной середине (сценарий L03).
+
+    В ``clusters/01.md`` попадают начало и хвост лога (только INFO: старт и завершение с 500
+    после обрыва конвейера), а строка 45 с ``WARN SettlementEngine`` (правило ``FR-77``,
+    ``lock_4091_v2`` в ``SettlementLedger.reserveHold``) вытесняется в скрытый диапазон карты
+    пропусков и находится командой ``alla_skill.py log`` (``--search`` или ``--lines``).
+    """
+    total = 90
+    log_lines = [
+        "2026-09-01 10:00:01.000 [http-nio-8080-exec-4] [operUID=op-tr-4091] INFO  "
+        "TransferController: received POST /api/v1/transfers merchant=M-4091 amount=250000 "
+        "currency=RUB channel=api-gateway trace=tr-9041-init "
+        "payloadDigest=sha256:0101010101010101010101010101010101010101"
+    ]
+    for index in range(2, total):
+        if index == 45:
+            log_lines.append(
+                "2026-09-01 10:00:45.120 [http-nio-8080-exec-4] [operUID=op-tr-4091] WARN  "
+                "SettlementEngine: ledger hold aborted by rule FR-77 "
+                "(duplicate idempotency lock lock_4091_v2 in SettlementLedger.reserveHold); "
+                "rolling back transfer pipeline for merchant=M-4091 amount=250000"
+            )
+        else:
+            component = _DRILLDOWN_COMPONENTS[index % len(_DRILLDOWN_COMPONENTS)]
+            log_lines.append(
+                f"2026-09-01 10:{index // 60:02d}:{index % 60:02d}.{(index * 17) % 1000:03d} "
+                f"[http-nio-8080-exec-4] [operUID=op-tr-4091] INFO  "
+                f"TransferPipeline: stage={index:03d} component={component} "
+                f"account=40817810000000409101 ledgerPartition=p-{index % 4} "
+                f"latencyMs={10 + index % 15} checkpoint=ok "
+                f"correlationTag=flow-transfer-4091-step-{index:03d}-verified"
+            )
+    log_lines.append(
+        "2026-09-01 10:01:30.900 [http-nio-8080-exec-4] [operUID=op-tr-4091] INFO  "
+        "TransferController: completed POST /api/v1/transfers merchant=M-4091 httpStatus=500 "
+        "outcome=aborted_mid_pipeline totalStages=90 "
+        "correlationTag=flow-transfer-4091-final-response"
+    )
+    message = "expected: <200> but was: <500> (operUID=op-tr-4091)"
+    trace = (
+        f"org.opentest4j.AssertionFailedError: {message}\n"
+        + _ASSERT_FRAMES
+        + "\tat ru.company.transfers.TransferTest.submitTransfer(TransferTest.java:21)\n"
+    )
+    return LaunchFixture(
+        launch={"id": launch_id, "name": "Transfers nightly", "projectId": 5,
+                "createdDate": LAUNCH_CREATED_MS},
+        results=[
+            {
+                "id": 701,
+                "name": "submitTransfer",
+                "fullName": "ru.company.transfers.TransferTest.submitTransfer",
+                "status": "failed",
+                "statusDetails": {"message": message, "trace": trace},
+            },
+            {"id": 702, "name": "listTransfers", "status": "passed"},
+        ],
+        executions={701: [{
+            "name": "Отправить перевод operUID=op-tr-4091",
+            "status": "failed",
+            "statusDetails": {"message": message},
+        }]},
+        attachments={701: [{"id": 9701, "name": "payhub.log", "type": "text/plain"}]},
+        contents={9701: ("\n".join(log_lines) + "\n").encode("utf-8")},
+    )
+
+
 MCP_PATH = "/api/mcp"
 MCP_SESSION = "fake-session-1"
 FIND_TOOL = "testops_find_testresults"

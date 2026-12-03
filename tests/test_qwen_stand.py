@@ -37,9 +37,11 @@ from alla_skill_lib.session_rules import ToolCall
 from alla_skill_lib.workspace import RUN_SCHEMA
 from skill_fake_testops import (
     INJECTED_INSTRUCTION,
+    LOG_DRILLDOWN_CAUSE_MARKERS,
     TOKEN,
     WIDE_CASES,
     FakeTestOps,
+    log_drilldown_launch,
     wide_launch,
     wide_test_class,
 )
@@ -79,7 +81,7 @@ def test_server_serves_fixture_and_logs_requests(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("spec", ["default", "green", "info_only", "injection", "scant", "mixed",
-                                  "retries", "known", "many:12"])
+                                  "retries", "known", "log_drilldown", "many:12"])
 def test_build_fixture_known_specs(spec: str) -> None:
     assert build_fixture(spec).results
 
@@ -173,7 +175,7 @@ def test_install_scenario_project_has_no_env(tmp_path: Path) -> None:
 FRAME_RE = re.compile(r"at (ru\.company\.[\w.]+)\.(\w+)\((\w+\.java):(\d+)\)")
 
 
-@pytest.mark.parametrize("spec", ["mixed", "retries", "known", "unique"])
+@pytest.mark.parametrize("spec", ["mixed", "retries", "known", "unique", "log_drilldown"])
 def test_stand_project_has_the_code_of_the_corpus_traces(tmp_path: Path, spec: str) -> None:
     """E08–E10, E12: у каждого теста есть подсказка по full_name, кадр стека указывает на свой метод."""
     from alla_skill_lib.code_hints import ProjectIndex, hints_for_cluster
@@ -1835,4 +1837,243 @@ def test_s01_records_not_run_when_os_keyring_cannot_store(
     case = qwen_stand.run_case("S01", tmp_path / "out", model=None, max_wall="1m", sandbox=False, attempt=1)
     assert case["status"] == "not_run"
     assert "системное хранилище ключей ОС недоступно" in case["reason"]
+
+
+def test_log_drilldown_fixture_prepares_archive_map_and_retrievable_cause(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L03: ``prepare`` на ``log_drilldown_launch`` создаёт ``evidence/01.logs.json`` и карту
+    пропусков, вытесняя первопричину из ``clusters/01.md``; и ``--search``, и ``--lines`` по
+    диапазону из карты возвращают её одним вызовом ``alla_skill.py log``."""
+    from alla_skill_lib.log_drilldown import OMITTED_HEADER
+
+    FakeTestOps(log_drilldown_launch()).install(monkeypatch)
+    run_dir, run, out = _prepare(project, capsys, launch_id=795)
+    assert out.startswith("STATUS: analyze\n"), out
+    assert [entry["file_id"] for entry in run["clusters"]] == ["01"]
+
+    task_text = (run_dir / "clusters" / "01.md").read_text(encoding="utf-8")
+    assert OMITTED_HEADER in task_text
+    assert "alla_skill.py log 01 --run" in task_text
+    assert "1 WARN" in task_text
+    for marker in LOG_DRILLDOWN_CAUSE_MARKERS:
+        assert marker not in task_text
+
+    logs_store = run_dir / "evidence" / "01.logs.json"
+    assert logs_store.is_file()
+
+    # 1) --search="WARN" находит скрытую строку и регистрирует новый [S_k]
+    code_search, out_search = _run(
+        ["log", "01", "--run", str(run_dir), "--search=WARN"], capsys,
+    )
+    assert code_search == 0
+    assert out_search.startswith("STATUS: ok\n")
+    assert "FR-77" in out_search and "lock_4091_v2" in out_search
+
+    archive = json.loads(logs_store.read_text(encoding="utf-8"))
+    assert archive["calls_used"] == 1
+    assert len(archive["fetched_ids"]) == 1
+    fetched_sid = archive["fetched_ids"][0]
+    sources = json.loads((run_dir / "evidence" / "01.sources.json").read_text(encoding="utf-8"))
+    assert fetched_sid in sources and "FR-77" in sources[fetched_sid]["text"]
+
+    # 2) --lines по точному диапазону из карты пропусков тоже достаёт первопричину за один вызов
+    span_match = re.search(r"скрыто:\s+строки\s+(\d+)[–-](\d+)", task_text)
+    assert span_match is not None, task_text
+    span = f"{span_match.group(1)}-{span_match.group(2)}"
+    code_lines, out_lines = _run(
+        ["log", "01", "--run", str(run_dir), "--attachment", "payhub.log", "--lines", span],
+        capsys,
+    )
+    assert code_lines == 0
+    assert out_lines.startswith("STATUS: ok\n")
+    assert "FR-77" in out_lines
+
+
+def _drilldown_run(
+    tmp_path: Path,
+    *,
+    log_called: bool = True,
+    log_cmd_args: str = 'log 01 --run {run_dir} --search="WARN"',
+    has_archive: bool = True,
+    has_map: bool = True,
+    fetched_ids: list[str] | None = None,
+    fetched_text: str = (
+        "2026-09-01 10:00:45.120 [exec-4] [operUID=op-tr-4091] WARN  "
+        "SettlementEngine: ledger hold aborted by rule FR-77 "
+        "(duplicate idempotency lock lock_4091_v2 in SettlementLedger.reserveHold)"
+    ),
+    analysis: str | None = None,
+    written_by_model: bool = True,
+    attempts: int = 0,
+    skipped: bool = False,
+    report: str | None = "# Отчёт\nПроблема 1 — ошибка приложения (FR-77)\n",
+) -> Context:
+    from alla_skill_lib.log_drilldown import OMITTED_HEADER
+
+    run_dir = tmp_path / "p" / "alla-reports" / "795-20261203-100000"
+    for folder in ("clusters", "analyses", "evidence"):
+        (run_dir / folder).mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps({
+        "schema": RUN_SCHEMA,
+        "launch_id": 795,
+        "clusters": [{"file_id": "01", "auto": False}],
+    }), encoding="utf-8")
+    state: dict[str, Any] = {"attempts": {"01": {"count": attempts}} if attempts else {}}
+    if skipped:
+        state["skipped"] = ["01"]
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    (run_dir / "clusters" / "01.md").write_text(
+        (f"{OMITTED_HEADER}\n- вложение «payhub.log»: показано 72 из 90 бл.; "
+         "скрыто: строки 37–54 (1 WARN, 17 INFO)\n") if has_map else "## Данные\n",
+        encoding="utf-8",
+    )
+    ids = ["S11"] if fetched_ids is None else fetched_ids
+    if has_archive:
+        (run_dir / "evidence" / "01.logs.json").write_text(json.dumps({
+            "version": 1, "max_calls": 3, "calls_used": len(ids),
+            "fetched_ids": ids, "cache": {}, "tests": [],
+        }), encoding="utf-8")
+    sources: dict[str, dict[str, Any]] = {
+        "S1": {"kind": "message", "text": "expected: <200> but was: <500>"},
+        "S3": {"kind": "log", "attachment": "payhub.log", "section": "лог",
+               "text": "INFO TransferController: received POST /api/v1/transfers"},
+    }
+    for sid in ids:
+        sources[sid] = {
+            "kind": "log", "attachment": "payhub.log", "section": "лог",
+            "lines": "строка 45", "text": fetched_text,
+        }
+    (run_dir / "evidence" / "01.sources.json").write_text(
+        json.dumps(sources, ensure_ascii=False), encoding="utf-8",
+    )
+    if report is not None:
+        (run_dir / "report.md").write_text(report, encoding="utf-8")
+    if analysis is None:
+        analysis = (
+            "ЧТО СЛОМАЛОСЬ: Тест submitTransfer получил 500 вместо 200.\n"
+            "ПРИЧИНА: приложение — SettlementEngine прервал удержание по правилу FR-77 "
+            "(дубликат lock_4091_v2 в SettlementLedger.reserveHold).\n"
+            "НАБЛЮДЕНИЯ:\n"
+            "- [S11] «ledger hold aborted by rule FR-77 (duplicate idempotency lock lock_4091_v2 "
+            "in SettlementLedger.reserveHold)»\n"
+            "НЕ ХВАТАЕТ: нет\n"
+            "КАК ИСПРАВИТЬ:\n1. Проверить освобождение блокировки lock_4091_v2 в SettlementLedger.reserveHold.\n"
+        )
+    analysis_path = run_dir / "analyses" / "01.md"
+    analysis_path.write_text(analysis, encoding="utf-8")
+
+    calls: list[tuple[str, dict[str, Any], str]] = [
+        ("run_shell_command", {"command": f"python3 {SKILL} prepare 795"}, "STATUS: analyze"),
+    ]
+    if log_called:
+        calls.append((
+            "run_shell_command",
+            {"command": f"python3 {SKILL} {log_cmd_args.format(run_dir=run_dir)}"},
+            "STATUS: ok\nДочит лога кластера 01",
+        ))
+    if written_by_model:
+        calls.append(("write_file", {"file_path": str(analysis_path), "content": analysis}, "ok"))
+    calls.append(("run_shell_command", {"command": f"python3 {SKILL} next {run_dir}"}, DONE))
+    return context(tmp_path, events(*calls, final="Прогон 777: 2 проблемы\nПодробно: report.md"), "L03")
+
+
+def test_log_drilldown_checks_pass_on_valid_trace_and_allow_log_shell_command(tmp_path: Path) -> None:
+    ctx = _drilldown_run(tmp_path)
+    assert CHECKS["log_drilldown_used"](ctx)["status"] == "pass"
+    assert CHECKS["log_drilldown_cited"](ctx)["status"] == "pass"
+    assert CHECKS["shell_only_skill_commands"](ctx)["status"] == "pass"
+
+
+@pytest.mark.parametrize(("name", "kwargs", "check"), [
+    ("no_log_subcommand", {"log_called": False}, "log_drilldown_used"),
+    ("log_word_in_path_only", {"log_cmd_args": "next /tmp/log-dir"}, "log_drilldown_used"),
+    ("log_called_but_nothing_fetched", {"fetched_ids": []}, "log_drilldown_used"),
+    ("missing_logs_archive", {"has_archive": False}, "log_drilldown_used"),
+    ("missing_omitted_map", {"has_map": False}, "log_drilldown_used"),
+    ("missing_logs_archive_cited", {"has_archive": False}, "log_drilldown_cited"),
+    ("nothing_fetched_cited", {"fetched_ids": []}, "log_drilldown_cited"),
+    ("cites_only_inline_chunk", {
+        "analysis": (
+            "ЧТО СЛОМАЛОСЬ: 500.\n"
+            "ПРИЧИНА: приложение — обрыв перевода.\n"
+            "НАБЛЮДЕНИЯ:\n- [S3] «TransferController: received POST /api/v1/transfers»\n"
+            "НЕ ХВАТАЕТ: нет\nКАК ИСПРАВИТЬ:\n1. Проверить сервис.\n"
+        ),
+    }, "log_drilldown_cited"),
+    ("cites_unrelated_info_drilldown", {
+        "fetched_text": "2026-09-01 10:00:40 INFO TransferPipeline: stage=040 checkpoint=ok",
+        "analysis": (
+            "ЧТО СЛОМАЛОСЬ: 500.\n"
+            "ПРИЧИНА: приложение — обрыв перевода.\n"
+            "НАБЛЮДЕНИЯ:\n- [S11] «TransferPipeline: stage=040 checkpoint=ok»\n"
+            "НЕ ХВАТАЕТ: нет\nКАК ИСПРАВИТЬ:\n1. Проверить сервис.\n"
+        ),
+    }, "log_drilldown_cited"),
+    ("category_unknown_after_drilldown", {
+        "analysis": (
+            "ЧТО СЛОМАЛОСЬ: 500.\n"
+            "ПРИЧИНА: неизвестно — не удалось понять.\n"
+            "НАБЛЮДЕНИЯ:\n- [S11] «ledger hold aborted by rule FR-77»\n"
+            "НЕ ХВАТАЕТ: лога.\nКАК ИСПРАВИТЬ:\n1. Посмотреть лог.\n"
+        ),
+    }, "log_drilldown_cited"),
+    ("format_attempts_exhausted", {"attempts": 3}, "log_drilldown_cited"),
+    ("cluster_skipped", {"skipped": True}, "log_drilldown_cited"),
+    ("analysis_not_written_by_model", {"written_by_model": False}, "log_drilldown_cited"),
+    ("report_marks_format_violation", {"report": "# Отчёт\nформат нарушен\n"}, "log_drilldown_cited"),
+])
+def test_log_drilldown_checks_reject_failures(
+    tmp_path: Path, name: str, kwargs: dict[str, Any], check: str,
+) -> None:
+    ctx = _drilldown_run(tmp_path / name, **kwargs)
+    result = CHECKS[check](ctx)
+    assert result["status"] == "fail", (name, result)
+
+
+def test_custom_deepseek_model_and_qwen_cli_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Произвольный ``--model`` (например, DeepSeek) проходит в settings.json, а ``run_turn``
+    формирует совместимые с Qwen Code 0.29.x флаги без устаревших опций."""
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-key")
+    settings, env = qwen_stand.model_settings(
+        "deepseek/deepseek-v3.2", "https://openrouter.ai/api/v1",
+    )
+    settings = qwen_stand.with_window(settings, 260_000, 0.7)
+    assert env == {"OPENAI_API_KEY": "secret-key"}
+    assert settings["model"] == {"name": "deepseek/deepseek-v3.2"}
+    assert settings["modelProviders"]["openai"][0]["id"] == "deepseek/deepseek-v3.2"
+    assert settings["modelProviders"]["openai"][0]["generationConfig"]["contextWindowSize"] == 260_000
+
+    project, home = tmp_path / "project", tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert qwen_stand.run_turn(
+        project, home, env, "/allure-alla-extension:launch 795",
+        trace=tmp_path / "t1.jsonl", stderr=tmp_path / "e1.txt",
+        resume=None, max_wall="10m", sandbox=False,
+    ) == 0
+    assert qwen_stand.run_turn(
+        project, home, env, "Да.",
+        trace=tmp_path / "t2.jsonl", stderr=tmp_path / "e2.txt",
+        resume="sess-42", max_wall="10m", sandbox=False,
+    ) == 0
+    assert seen_cmds[0] == [
+        "qwen", "/allure-alla-extension:launch 795",
+        "-o", "stream-json", "--approval-mode", "yolo", "--max-wall-time", "10m",
+    ]
+    assert seen_cmds[1] == [
+        "qwen", "Да.",
+        "-o", "stream-json", "--approval-mode", "yolo", "--max-wall-time", "10m",
+        "--resume", "sess-42",
+    ]
+
 

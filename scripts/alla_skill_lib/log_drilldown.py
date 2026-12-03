@@ -274,12 +274,12 @@ def render_omitted_map(
             omitted = [b for b in blocks if not b.get("shown")]
             shown_count = len(blocks) - len(omitted)
             is_service = str(sec.get("section") or "лог") in ("лог", "журнал")
-            if shown_count > 0:
-                any_shown_log = True
-                if is_service:
-                    any_shown_service_log = True
+            if shown_count > 0 and is_service:
+                any_shown_service_log = True
             if not omitted:
                 continue
+            if shown_count > 0:
+                any_shown_log = True
             if is_service:
                 any_hidden_service_log = True
             att = _clip_map_label(str(sec.get("attachment") or "лог"))
@@ -317,14 +317,14 @@ def render_omitted_map(
 
     max_calls = int(archive.get("max_calls") or MAX_LOG_CALLS_PER_CLUSTER)
     base_cmd = ws.skill_command("log", file_id, "--run", str(run_dir))
-    test_opt = ' --test "<имя теста>"' if multi_tests else ""
+    test_opt = " --test '<имя теста>'" if multi_tests else ""
     cmds = [
-        f'  {base_cmd} --search="<слово>"{test_opt}',
-        f'  {base_cmd} --attachment "<имя вложения>" --lines <от>-<до>{test_opt}',
+        f"  {base_cmd} --search='<слово>'{test_opt}",
+        f"  {base_cmd} --attachment '<имя вложения>' --lines <от>-<до>{test_opt}",
     ]
     if any_shown_log:
         cmds.append(f"  {base_cmd} --around S<номер куска лога>")
-    cmds.append(f"  {base_cmd} --show   # повторить ранее дочитанные куски без траты квоты")
+    show_cmd = f"  {base_cmd} --show"
     multi_hint = (
         " При нескольких примерах с одинаковым именем вложения указывай `--test`."
         if multi_tests else ""
@@ -346,6 +346,8 @@ def render_omitted_map(
         "цитировать в НАБЛЮДЕНИЯ; для секций с «блоки A–B» `--lines A-B` берёт номера блоков; "
         f"можно сочетать `--lines` и `--search`).{multi_hint}{extra_rule}",
         *cmds,
+        "Повторить ранее дочитанные куски без траты квоты:",
+        show_cmd,
         "Если данных выше уже достаточно — команду не вызывай.",
     ]
 
@@ -411,8 +413,28 @@ class _CandidateBlock:
     score: float = 0.0
 
 
+def _normalize_label_query(text: str) -> str:
+    clean = _normalize_ws(text)
+    if clean.endswith("…"):
+        clean = clean[:-1].rstrip()
+    elif clean.endswith("..."):
+        clean = clean[:-3].rstrip()
+    return clean.lower()
+
+
+def _match_label(name: str, query: str) -> bool:
+    raw_q = _normalize_ws(query).lower()
+    if not raw_q:
+        return False
+    n_norm = _normalize_ws(name).lower()
+    if n_norm == raw_q:
+        return True
+    q_norm = _normalize_label_query(query)
+    return bool(q_norm) and q_norm in n_norm
+
+
 def _match_attachment(name: str, query: str) -> bool:
-    return name.lower() == query.lower() or query.lower() in name.lower()
+    return _match_label(name, query)
 
 
 def _iter_candidates(
@@ -422,16 +444,41 @@ def _iter_candidates(
     test_name: str | None = None,
     section: str | None = None,
 ) -> list[_CandidateBlock]:
+    tests = archive.get("tests") or []
+    if test_name:
+        exact_test_q = _normalize_ws(test_name).lower()
+        exact_tests = [
+            t for t in tests
+            if _normalize_ws(str(t.get("test_name") or "")).lower() == exact_test_q
+        ]
+        matched_tests = exact_tests if exact_tests else [
+            t for t in tests if _match_label(str(t.get("test_name") or ""), test_name)
+        ]
+    else:
+        matched_tests = list(tests)
+
+    exact_att_q = _normalize_ws(attachment).lower() if attachment else ""
+    has_exact_att = bool(
+        attachment
+        and any(
+            _normalize_ws(str(sec.get("attachment") or "")).lower() == exact_att_q
+            for t in matched_tests
+            for sec in t.get("sections") or []
+        )
+    )
+
     candidates: list[_CandidateBlock] = []
-    for test_entry in archive.get("tests") or []:
+    for test_entry in matched_tests:
         t_name = str(test_entry.get("test_name") or "")
-        if test_name and test_name.lower() not in t_name.lower():
-            continue
         t_id = test_entry.get("test_result_id")
         for sec in test_entry.get("sections") or []:
             att_name = str(sec.get("attachment") or "")
-            if attachment and not _match_attachment(att_name, attachment):
-                continue
+            if attachment:
+                if has_exact_att:
+                    if _normalize_ws(att_name).lower() != exact_att_q:
+                        continue
+                elif not _match_attachment(att_name, attachment):
+                    continue
             sec_label = str(sec.get("section") or "лог")
             if section and sec_label != section:
                 continue
@@ -495,19 +542,38 @@ def _next_source_number(sources: dict[str, dict[str, Any]]) -> int:
     ) + 1
 
 
-def _pack_and_register(
-    selected: list[_CandidateBlock],
-    sources: dict[str, dict[str, Any]],
-    *,
+def _block_key(item: _CandidateBlock) -> tuple[int | None, str, str, int]:
+    return (item.test_result_id, item.attachment, item.section, int(item.block["index"]))
+
+
+def _capped_block_text(
+    item: _CandidateBlock,
     query_tokens: dict[str, float],
-) -> tuple[list[str], list[str]]:
-    """Упаковать выбранные блоки в лимит ``MAX_LOG_QUERY_CHARS``, склеив подряд идущие одного
-    вложения, и зарегистрировать новые ``[S…]`` в ``sources``."""
+    capped_cache: dict[tuple[int | None, str, str, int], str] | None = None,
+) -> str:
+    key = _block_key(item)
+    if capped_cache is not None and key in capped_cache:
+        return capped_cache[key]
+    text = str(item.block.get("text") or "")
+    if len(text) > MAX_LOG_QUERY_CHARS - 200:
+        text = _fragment(text, query_tokens, MAX_LOG_QUERY_CHARS - 200)
+    if capped_cache is not None:
+        capped_cache[key] = text
+    return text
+
+
+def _group_blocks(
+    items: list[_CandidateBlock],
+    query_tokens: dict[str, float],
+    capped_cache: dict[tuple[int | None, str, str, int], str] | None = None,
+) -> tuple[list[list[_CandidateBlock]], bool]:
+    """Упаковать блоки в группы (со склейкой подряд идущих одной секции) в пределах
+    ``MAX_LOG_QUERY_CHARS``. Возвращает ``(groups, all_fitted)``."""
     # Убираем дубликаты по (test_result_id, attachment, section, index), сохраняя порядок файла.
     unique: list[_CandidateBlock] = []
     seen: set[tuple[int | None, str, str, int]] = set()
-    for item in selected:
-        key = (item.test_result_id, item.attachment, item.section, int(item.block["index"]))
+    for item in items:
+        key = _block_key(item)
         if key not in seen:
             seen.add(key)
             unique.append(item)
@@ -515,10 +581,9 @@ def _pack_and_register(
     # Склеиваем подряд идущие блоки одной секции одного теста до COALESCE_MAX_CHARS.
     groups: list[list[_CandidateBlock]] = []
     budget_left = MAX_LOG_QUERY_CHARS
+    all_fitted = True
     for item in unique:
-        text = str(item.block.get("text") or "")
-        if len(text) > MAX_LOG_QUERY_CHARS - 200:
-            text = _fragment(text, query_tokens, MAX_LOG_QUERY_CHARS - 200)
+        text = _capped_block_text(item, query_tokens, capped_cache)
         if not text:
             continue
         cost = len(text) + 120  # запас на шапку
@@ -531,7 +596,9 @@ def _pack_and_register(
                 and prev.section == item.section
                 and int(item.block["index"]) == int(prev.block["index"]) + 1
             )
-            group_chars = sum(len(str(x.block.get("text") or "")) + 2 for x in last_group)
+            group_chars = sum(
+                len(_capped_block_text(x, query_tokens, capped_cache)) + 2 for x in last_group
+            )
             if same_sec and group_chars + len(text) <= COALESCE_MAX_CHARS and len(text) + 2 <= budget_left:
                 last_group.append(item)
                 budget_left -= len(text) + 2
@@ -540,21 +607,33 @@ def _pack_and_register(
             if not groups and budget_left >= 200:
                 groups.append([item])
                 budget_left = 0
-            break
+            else:
+                all_fitted = False
+                break
+            continue
         groups.append([item])
         budget_left -= cost
+    return groups, all_fitted
+
+
+def _pack_and_register(
+    selected: list[_CandidateBlock],
+    sources: dict[str, dict[str, Any]],
+    *,
+    query_tokens: dict[str, float],
+    capped_cache: dict[tuple[int | None, str, str, int], str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Упаковать выбранные блоки в лимит ``MAX_LOG_QUERY_CHARS``, склеив подряд идущие одного
+    вложения, и зарегистрировать новые ``[S…]`` в ``sources``."""
+    cache = capped_cache if capped_cache is not None else {}
+    groups, _ = _group_blocks(selected, query_tokens, cache)
 
     next_num = _next_source_number(sources)
     rendered_chunks: list[str] = []
     assigned_ids: list[str] = []
     for group in groups:
         first = group[0]
-        bodies: list[str] = []
-        for item in group:
-            raw = str(item.block.get("text") or "")
-            if len(raw) > MAX_LOG_QUERY_CHARS - 200:
-                raw = _fragment(raw, query_tokens, MAX_LOG_QUERY_CHARS - 200)
-            bodies.append(raw)
+        bodies = [_capped_block_text(item, query_tokens, cache) for item in group]
         combined_text = "\n\n".join(bodies)
         starts: list[int] = [
             val for x in group if isinstance((val := x.block.get("line_start")), int)
@@ -668,6 +747,42 @@ def query_cluster_log(
         )
 
 
+def _block_matches_ref_text(block_norm: str, ref_text: str, ref_norm: str) -> bool:
+    """Сопоставить блок архива с текстом показанного куска ``S_k`` (в том числе
+    урезанного через ``_fragment`` с многоточием ``…``)."""
+    if not block_norm or not ref_norm:
+        return False
+    if block_norm in ref_norm or ref_norm in block_norm:
+        return True
+    for piece in ref_text.split("\n\n"):
+        piece_norm = _normalize_ws(piece)
+        if not piece_norm:
+            continue
+        if block_norm in piece_norm or piece_norm in block_norm:
+            return True
+        if "…" in piece_norm:
+            raw_parts = [p.strip() for p in piece_norm.split("…") if p.strip()]
+            parts = [p for p in raw_parts if len(p) >= 12] or raw_parts
+            if parts and all(part in block_norm for part in parts):
+                return True
+    return False
+
+
+def _archive_inventory(archive: dict[str, Any]) -> tuple[list[str], list[str]]:
+    available_atts = sorted({
+        _normalize_ws(str(sec.get("attachment") or ""))
+        for t in archive.get("tests") or []
+        for sec in t.get("sections") or []
+        if str(sec.get("attachment") or "").strip()
+    })
+    available_tests = sorted({
+        _normalize_ws(str(t.get("test_name") or ""))
+        for t in archive.get("tests") or []
+        if str(t.get("test_name") or "").strip()
+    })
+    return available_atts, available_tests
+
+
 def _query_cluster_log_locked(
     paths: ws.RunPaths,
     file_id: str,
@@ -685,22 +800,67 @@ def _query_cluster_log_locked(
     if sources is None:
         return "error", f"Не найден или повреждён реестр источников {paths.sources(file_id)}."
 
+    norm_search = _normalize_ws(search or "")
+    norm_att = _normalize_ws(attachment or "")
+    norm_lines = _normalize_ws(lines or "")
+    norm_around = (around or "").strip().upper()
+    norm_test = _normalize_ws(test_name or "")
+
     if show:
+        if any(val is not None for val in (search, lines, around, attachment, test_name)):
+            return (
+                "ok",
+                "Запрос не выполнен (квота не списана): флаг --show используется отдельно "
+                "от --search, --lines, --around, --attachment и --test.",
+            )
         fetched = [str(x) for x in (archive.get("fetched_ids") or [])]
         return "ok", _render_fetched_sources(file_id, fetched, sources)
 
-    if not any((search, lines, around)):
+    if search is not None and not norm_search:
         return (
             "ok",
-            "Запрос не выполнен (квота не списана): укажи --search=\"<слово>\", "
+            "Запрос не выполнен (квота не списана): пустой запрос --search — "
+            "укажи непустую подстроку для поиска.",
+        )
+    if lines is not None and not norm_lines:
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): пустой запрос --lines — "
+            "укажи диапазон вида 120-180 или номер строки.",
+        )
+    if around is not None and not norm_around:
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): пустой запрос --around — "
+            "укажи id куска лога вида S3.",
+        )
+    if attachment is not None and not norm_att:
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): пустой фильтр --attachment — "
+            "укажи имя вложения из карты пропусков.",
+        )
+    if test_name is not None and not norm_test:
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): пустой фильтр --test — "
+            "укажи имя теста из карты пропусков.",
+        )
+
+    if not any((norm_search, norm_lines, norm_around)):
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): укажи --search='<слово>', "
             "--lines <от>-<до>, --around S<номер куска лога> или --show.",
         )
 
-    norm_search = " ".join((search or "").split())
-    norm_att = " ".join((attachment or "").split())
-    norm_lines = " ".join((lines or "").split())
-    norm_around = (around or "").strip().upper()
-    norm_test = " ".join((test_name or "").split())
+    if norm_around and any((norm_search, norm_lines, norm_att, norm_test)):
+        return (
+            "ok",
+            "Запрос не выполнен (квота не списана): флаг --around нельзя сочетать с "
+            "--search, --lines, --attachment или --test — укажи либо --around S<номер>, "
+            "либо --search / --lines.",
+        )
 
     cache_key = json.dumps(
         [norm_search.lower(), norm_att.lower(), norm_lines, norm_around, norm_test.lower()],
@@ -730,6 +890,7 @@ def _query_cluster_log_locked(
 
     selected: list[_CandidateBlock] = []
     query_tokens = error_tokens(norm_search) if norm_search else {}
+    capped_cache: dict[tuple[int | None, str, str, int], str] = {}
 
     if norm_around:
         if not _SOURCE_ID_RE.fullmatch(norm_around) or norm_around not in sources:
@@ -756,11 +917,11 @@ def _query_cluster_log_locked(
         ref_sec = str(ref.get("section") or "")
         ref_start, ref_end = _parse_line_span(ref.get("lines"))
         ref_tid = ref.get("test_result_id")
-        ref_norm = _normalize_ws(str(ref.get("text") or ""))
+        ref_text = str(ref.get("text") or "")
+        ref_norm = _normalize_ws(ref_text)
         candidates = _iter_candidates(
             archive,
             attachment=ref_att or None,
-            test_name=norm_test or None,
             section=ref_sec or None,
         )
         if ref_tid is not None:
@@ -779,7 +940,7 @@ def _query_cluster_log_locked(
                 and not (b_end < ref_start or b_start > ref_end)
             ):
                 anchor_indices.append(idx)
-            elif ref_norm and _normalize_ws(str(b.get("text") or "")) in ref_norm:
+            elif _block_matches_ref_text(_normalize_ws(str(b.get("text") or "")), ref_text, ref_norm):
                 anchor_indices.append(idx)
         if anchor_indices:
             lo = max(0, min(anchor_indices) - 3)
@@ -791,6 +952,42 @@ def _query_cluster_log_locked(
             attachment=norm_att or None,
             test_name=norm_test or None,
         )
+        if not candidates and (norm_att or norm_test):
+            available_atts, available_tests = _archive_inventory(archive)
+            missed: list[str] = []
+            if norm_att:
+                missed.append(f"вложение «{norm_att}»")
+            if norm_test:
+                missed.append(f"тест «{norm_test}»")
+            details: list[str] = []
+            if available_atts:
+                details.append(f"доступные вложения: {', '.join(available_atts)}")
+            if available_tests and (norm_test or len(available_tests) > 1):
+                details.append(f"доступные тесты: {', '.join(available_tests)}")
+            details_str = f" ({'; '.join(details)})" if details else ""
+            return (
+                "ok",
+                f"Запрос не выполнен (квота не списана): в архиве лога кластера {file_id} "
+                f"не найдены {' и '.join(missed)}{details_str}.",
+            )
+        if norm_att:
+            matched_atts = sorted({_normalize_ws(c.attachment) for c in candidates if c.attachment})
+            if len(matched_atts) > 1:
+                names = ", ".join(matched_atts)
+                return (
+                    "ok",
+                    f"Запрос не выполнен (квота не списана): фильтр --attachment «{norm_att}» "
+                    f"подходит к нескольким вложениям ({names}) — укажи полное имя вложения.",
+                )
+        if norm_test:
+            matched_tests = sorted({_normalize_ws(c.test_name) for c in candidates if c.test_name})
+            if len(matched_tests) > 1:
+                names = ", ".join(matched_tests)
+                return (
+                    "ok",
+                    f"Запрос не выполнен (квота не списана): фильтр --test «{norm_test}» "
+                    f"подходит к нескольким примерам ({names}) — укажи полное имя теста.",
+                )
         if norm_lines:
             line_match = _LINES_ARG_RE.fullmatch(norm_lines)
             if line_match is None:
@@ -803,21 +1000,21 @@ def _query_cluster_log_locked(
             req_end = int(line_match.group("end") or req_start)
             if req_end < req_start:
                 req_start, req_end = req_end, req_start
-            distinct_atts = {c.attachment for c in candidates}
-            if not norm_att and len(distinct_atts) > 1:
-                names = ", ".join(sorted(distinct_atts))
+            distinct_atts = sorted({_normalize_ws(c.attachment) for c in candidates if c.attachment})
+            if len(distinct_atts) > 1:
+                names = ", ".join(distinct_atts)
                 return (
                     "ok",
                     f"Запрос не выполнен (квота не списана): в логе кластера {file_id} "
-                    f"несколько вложений ({names}) — укажи --attachment \"<имя>\".",
+                    f"несколько вложений ({names}) — укажи --attachment '<имя>'.",
                 )
-            distinct_tests = sorted({c.test_name for c in candidates if c.test_name})
-            if not norm_test and len(distinct_tests) > 1:
-                names = ", ".join(_clip_map_label(t) for t in distinct_tests)
+            distinct_tests = sorted({_normalize_ws(c.test_name) for c in candidates if c.test_name})
+            if len(distinct_tests) > 1:
+                names = ", ".join(distinct_tests)
                 return (
                     "ok",
                     f"Запрос не выполнен (квота не списана): это вложение есть у нескольких "
-                    f"примеров ({names}) — укажи --test \"<имя теста>\".",
+                    f"примеров ({names}) — укажи --test '<имя теста>'.",
                 )
             # Проверяем наличие номеров строк посекционно, а не глобально.
             sec_has_lines: dict[tuple[int | None, str, str], bool] = {}
@@ -849,34 +1046,52 @@ def _query_cluster_log_locked(
             needle = norm_search.lower()
             hits: list[tuple[int, int, int, _CandidateBlock]] = []
             for idx, cand in enumerate(candidates):
-                text_lower = str(cand.block.get("text") or "").lower()
+                text_lower = _normalize_ws(str(cand.block.get("text") or "")).lower()
                 if needle in text_lower:
                     omitted_pri = 0 if not cand.block.get("shown") else 1
                     lvl = str(cand.block.get("level") or "OTHER")
                     lvl_pri = {"ERROR": 0, "WARN": 1, "INFO": 2}.get(lvl, 3)
                     hits.append((omitted_pri, lvl_pri, idx, cand))
             hits.sort(key=lambda item: (item[0], item[1], item[2]))
-            chosen_positions = sorted({item[2] for item in hits[:8]})
-            selected = [candidates[pos] for pos in chosen_positions]
+            picked: list[tuple[int, _CandidateBlock]] = []
+            seen_keys: set[tuple[int | None, str, str, int]] = set()
+            for _omitted_pri, _lvl_pri, idx, cand in hits:
+                key = _block_key(cand)
+                if key in seen_keys:
+                    continue
+                if not _capped_block_text(cand, query_tokens, capped_cache):
+                    continue
+                trial = sorted([*picked, (idx, cand)], key=lambda pair: pair[0])
+                _groups, fitted = _group_blocks(
+                    [c for _, c in trial], query_tokens, capped_cache,
+                )
+                if fitted:
+                    seen_keys.add(key)
+                    picked.append((idx, cand))
+                    if len(picked) >= 8:
+                        break
+            picked.sort(key=lambda pair: pair[0])
+            selected = [cand for _, cand in picked]
 
     calls_used += 1
     archive["calls_used"] = calls_used
 
     if not selected:
-        available = sorted({
-            str(sec.get("attachment") or "")
-            for t in archive.get("tests") or []
-            for sec in t.get("sections") or []
-        })
+        available_atts, available_tests = _archive_inventory(archive)
+        details_parts = [f"доступные вложения: {', '.join(available_atts)}"]
+        if len(available_tests) > 1:
+            details_parts.append(f"доступные тесты: {', '.join(available_tests)}")
         msg = (
             f"По запросу ничего не найдено в скрытом логе кластера {file_id} "
-            f"(вызов {calls_used} из {max_calls}; доступные вложения: {', '.join(available)})."
+            f"(вызов {calls_used} из {max_calls}; {'; '.join(details_parts)})."
         )
         cache[cache_key] = msg
         ws.write_json(store_path, archive)
         return "ok", msg
 
-    chunks, assigned_ids = _pack_and_register(selected, sources, query_tokens=query_tokens)
+    chunks, assigned_ids = _pack_and_register(
+        selected, sources, query_tokens=query_tokens, capped_cache=capped_cache,
+    )
     if not chunks:
         msg = (
             f"Подходящие блоки не удалось уместить в лимит ответа "
