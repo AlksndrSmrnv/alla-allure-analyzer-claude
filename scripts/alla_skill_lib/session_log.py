@@ -27,6 +27,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alla_skill_lib.code_mode import (
+    CODE_MODE_RESULT_SUBTYPE,
+    EXEC_TOOL,
+    NestedResult,
+    attach_exec_results,
+    canonical_tool_name,
+    code_mode_sequence,
+    unpack_exec_source,
+    unwrap_shell_output,
+)
 from alla_skill_lib.session_rules import (
     DONE_RE,
     PROBLEMS_HEADING,
@@ -45,7 +55,6 @@ MAX_SESSIONS = 20
 SUBAGENT_PROBLEM = "Проблема скилла:"
 # Команды проверки разбора в окно разбора не входят.
 REVIEW_COMMAND_RE = re.compile(r"alla_skill\.py\S*\s+review\b")
-_SHELL_OUTPUT_RE = re.compile(r"^Output: ?(.*?)(?:\nError: .*)?(?:\nExit Code: .*)?\Z", re.DOTALL | re.MULTILINE)
 _STATUS_RE = re.compile(r"^STATUS: (\w+)\s*$", re.MULTILINE)
 
 logger = logging.getLogger(__name__)
@@ -226,9 +235,20 @@ def project_context(project_dir: Path) -> ContextUse:
     return context
 
 
+@dataclass
+class _PendingExec:
+    """Вызов ``exec`` в Code Mode, пока не пришёл его итоговый ``tool_result``."""
+
+    exec_call: ToolCall
+    nested_calls: list[ToolCall]
+    entry_pos: int
+    nested_results: list[NestedResult] = field(default_factory=list)
+
+
 def _read_journal(path: Path, *, subagent: bool, log: SessionLog, session: str) -> list[_Entry]:
     entries: list[_Entry] = []
     pending: dict[str, ToolCall] = {}
+    pending_exec: dict[str, _PendingExec] = {}
     for record in _records(path):
         timestamp = str(record.get("timestamp", ""))
         kind = record.get("type")
@@ -244,11 +264,23 @@ def _read_journal(path: Path, *, subagent: bool, log: SessionLog, session: str) 
                 call_part = part.get("functionCall")
                 if isinstance(call_part, dict):
                     args = call_part.get("args")
-                    call = ToolCall(0, str(call_part.get("name", "")),
-                                    dict(args) if isinstance(args, dict) else {},
-                                    subagent=subagent, timestamp=timestamp)
-                    pending[str(call_part.get("id", ""))] = call
-                    entries.append(_Entry(timestamp, "call", subagent, call=call))
+                    args_dict = dict(args) if isinstance(args, dict) else {}
+                    name = canonical_tool_name(str(call_part.get("name", "")))
+                    call_id = str(call_part.get("id", ""))
+                    if name == EXEC_TOOL and isinstance(args_dict.get("source"), str):
+                        exec_call = ToolCall(0, name, args_dict, subagent=subagent, timestamp=timestamp)
+                        nested = unpack_exec_source(args_dict["source"], subagent=subagent, timestamp=timestamp)
+                        entry_pos = len(entries)
+                        if nested:
+                            for inner in nested:
+                                entries.append(_Entry(timestamp, "call", subagent, call=inner))
+                        else:
+                            entries.append(_Entry(timestamp, "call", subagent, call=exec_call))
+                        pending_exec[call_id] = _PendingExec(exec_call, nested, entry_pos=entry_pos)
+                    else:
+                        call = ToolCall(0, name, args_dict, subagent=subagent, timestamp=timestamp)
+                        pending[call_id] = call
+                        entries.append(_Entry(timestamp, "call", subagent, call=call))
                 elif isinstance(part.get("text"), str) and not part.get("thought"):
                     entries.append(_Entry(timestamp, "text", subagent, text=part["text"]))
         elif kind == "tool_result":
@@ -256,15 +288,62 @@ def _read_journal(path: Path, *, subagent: bool, log: SessionLog, session: str) 
             entries.append(_Entry(timestamp, "result", subagent))
             status = (record.get("toolCallResult") or {}).get("status")
             display = (record.get("toolCallResult") or {}).get("resultDisplay")
+            is_code_mode_nested = record.get("subtype") == CODE_MODE_RESULT_SUBTYPE
             for part in _parts(record):
                 response = part.get("functionResponse")
                 if not isinstance(response, dict):
                     continue
-                found = pending.pop(str(response.get("id", "")), None)
-                if found is None:
+                resp_id = str(response.get("id", ""))
+                resp_name = canonical_tool_name(str(response.get("name", "")))
+                found = pending.pop(resp_id, None)
+                if found is not None:
+                    found.result = _result_text(found.name, response.get("response"), display)
+                    found.is_error = status == "error"
                     continue
-                found.result = _result_text(found, response.get("response"), display)
-                found.is_error = status == "error"
+                if is_code_mode_nested or ":code:" in resp_id:
+                    parent_id = resp_id.split(":code:", 1)[0] if ":code:" in resp_id else ""
+                    exec_state = pending_exec.get(parent_id)
+                    if exec_state is None and is_code_mode_nested and len(pending_exec) == 1:
+                        exec_state = next(iter(pending_exec.values()))
+                    if exec_state is not None:
+                        r_text = _result_text(resp_name, response.get("response"), display)
+                        exec_state.nested_results.append(
+                            (code_mode_sequence(resp_id), resp_name, r_text, status == "error")
+                        )
+                        continue
+                exec_state = pending_exec.pop(resp_id, None)
+                if exec_state is not None:
+                    exec_out = _result_text(EXEC_TOOL, response.get("response"), display)
+                    exec_err = status == "error"
+                    if exec_state.nested_calls:
+                        extra = attach_exec_results(
+                            exec_state.nested_calls,
+                            exec_out,
+                            exec_error=exec_err,
+                            nested_results=exec_state.nested_results,
+                            subagent=subagent,
+                            timestamp=exec_state.exec_call.timestamp,
+                        )
+                        for inner in extra:
+                            entries.append(_Entry(exec_state.exec_call.timestamp, "call", subagent, call=inner))
+                    elif exec_state.nested_results:
+                        extra = attach_exec_results(
+                            [],
+                            exec_out,
+                            exec_error=exec_err,
+                            nested_results=exec_state.nested_results,
+                            subagent=subagent,
+                            timestamp=exec_state.exec_call.timestamp,
+                        )
+                        if extra:
+                            entries[exec_state.entry_pos] = _Entry(
+                                exec_state.exec_call.timestamp, "call", subagent, call=extra[0]
+                            )
+                            for inner in extra[1:]:
+                                entries.append(_Entry(exec_state.exec_call.timestamp, "call", subagent, call=inner))
+                    else:
+                        exec_state.exec_call.result = exec_out
+                        exec_state.exec_call.is_error = exec_err
         elif kind == "user" and record.get("provenance") == "real_user" and not subagent:
             entries.append(_Entry(timestamp, "user"))
         elif kind == "system" and record.get("subtype") == "chat_compression":
@@ -273,6 +352,27 @@ def _read_journal(path: Path, *, subagent: bool, log: SessionLog, session: str) 
             event = (record.get("systemPayload") or {}).get("uiEvent") or {}
             if event.get("event.name") == "qwen-code.api_error":
                 entries.append(_Entry(timestamp, "api_error", subagent))
+    # Если exec оборвался до своего tool_result, но часть вложенных результатов успела записаться:
+    for exec_state in pending_exec.values():
+        if exec_state.nested_results:
+            extra = attach_exec_results(
+                exec_state.nested_calls,
+                "",
+                exec_error=False,
+                nested_results=exec_state.nested_results,
+                subagent=subagent,
+                timestamp=exec_state.exec_call.timestamp,
+                completed=False,
+            )
+            if not exec_state.nested_calls and extra:
+                entries[exec_state.entry_pos] = _Entry(
+                    exec_state.exec_call.timestamp, "call", subagent, call=extra[0]
+                )
+                for inner in extra[1:]:
+                    entries.append(_Entry(exec_state.exec_call.timestamp, "call", subagent, call=inner))
+            else:
+                for inner in extra:
+                    entries.append(_Entry(exec_state.exec_call.timestamp, "call", subagent, call=inner))
     for entry in entries:
         entry.session = session
     return entries
@@ -481,20 +581,21 @@ def _parts(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [part for part in parts if isinstance(part, dict)] if isinstance(parts, list) else []
 
 
-def _result_text(call: ToolCall, response: Any, display: Any) -> str:
+def _result_text(tool_name: str, response: Any, display: Any) -> str:
     """Текст результата. У shell — чистый вывод команды, без строк ``Command:``/``Exit Code:``
     журнала: так же его видит стенд в stream-json, и ``^STATUS:`` узнаётся."""
-    if call.name == SHELL_TOOL and isinstance(display, dict) and isinstance(display.get("output"), str):
+    if tool_name == SHELL_TOOL and isinstance(display, dict) and isinstance(display.get("output"), str):
         return str(display["output"])
     if isinstance(response, dict):
-        text = response.get("output", response.get("error", ""))
+        output_val = response.get("output")
+        text = output_val if (isinstance(output_val, str) and output_val) else response.get("error", output_val or "")
     else:
         text = response
     text = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
-    if call.name == SHELL_TOOL:
-        match = _SHELL_OUTPUT_RE.search(text)
-        if match:
-            return match.group(1)
+    if tool_name == SHELL_TOOL:
+        unwrapped = unwrap_shell_output(text)
+        if unwrapped is not None:
+            return unwrapped
     return text
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from skill_fake_testops import FakeTestOps, tiny_png
 from skill_fixtures import project_fixture, testops_fixture  # noqa: F401
-from skill_journal import Clock, Journal, qwen_dirs, save_main, save_subagent
+from skill_journal import SKILL, Clock, Journal, qwen_dirs, save_main, save_subagent
 from test_skill_flow import MARKDOWN_ANALYSIS, VALID_ANALYSIS, _finish, _prepare, _run
 
 from alla_skill_lib import review, review_model
@@ -698,3 +698,175 @@ def test_reviewer_receives_drilldown_chunks_and_prompt_rule(
     assert "--- [S9 · лог order-service.log · строки 210–215 · тест OrderTest.createOrder] ---\n" \
            "2026-10-14 ERROR HikariPool-1 connection timeout" in block1
     assert review_model.DRILLDOWN_HEADER not in block3
+
+
+# --- Code Mode (exec, Qwen Code ≥ 0.29) ---------------------------------------------------
+
+
+def test_review_of_clean_code_mode_run(
+    project: Path, testops: FakeTestOps, capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """``review`` находит журнал и проверяет правила, если агент работал в Code Mode (``exec``),
+    включая случай, когда JS не перепечатывал сырую строку ``STATUS:`` в ``text(...)``."""
+    run_dir, done, qdir = _finished_run(project, capsys, monkeypatch, tmp_path)
+    j = Journal("pilot-1", project)
+    j.user("/allure-alla-extension:launch 777")
+    j.exec_skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run_dir}")
+    j.exec_call(
+        f"""
+        const run = {json.dumps(str(run_dir))};
+        await tools.read_file({{ file_path: `${{run}}/clusters/01.md` }});
+        await tools.write_file({{ file_path: `${{run}}/analyses/01.md`, content: "…" }});
+        const v = await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 01 --run {run_dir}")} }});
+        text("verified 01");
+        """,
+        "verified 01",
+    )
+    j.exec_skill(f"next {run_dir}", done)
+    j.text(_report_block(done))
+    save_main(j, qdir)
+
+    code, out = _run(["review", "--run", str(run_dir), "--no-model"], capsys)
+
+    assert code == 0 and out.startswith("STATUS: reviewed"), out
+    block = _report_block(out)
+    assert "Ход разбора: чисто" in block
+    assert "Правила исполнителя: соблюдено 6 из 6" in block
+    assert "журнал сеанса Qwen не найден" not in block
+    facts = json.loads((run_dir / "review" / "facts.json").read_text(encoding="utf-8"))
+    assert facts["journal"]["found"] and facts["journal"]["reached_done"]
+    assert facts["journal"]["no_status"] == []
+    assert facts["journal"]["skill_commands"]["verify:exec"] == 1
+    summary = (run_dir / "review" / "pilot-summary.md").read_text(encoding="utf-8")
+    assert "## Журнал сеанса\n\n- не найден" not in summary
+    assert "verify:exec ×1" in summary
+
+
+def test_review_finds_failures_and_rule_violations_in_code_mode(
+    project: Path, testops: FakeTestOps, capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Сбои команд скилла (STATUS: error с префиксом Script error, traceback, обрыв exec) и
+    нарушения правил внутри ``exec`` попадают в отчёт ``review`` так же, как в прямом режиме."""
+    run_dir, done, qdir = _finished_run(project, capsys, monkeypatch, tmp_path)
+    j = Journal("pilot-1", project)
+    j.exec_skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run_dir}")
+    j.exec_call('await tools.glob({ pattern: "**/OrderTest.java" }); text("found");', "found")
+    j.exec_skill(
+        f"verify 01 --run {run_dir}",
+        f"Script error:\nSTATUS: error\nНе найден файл разбора {run_dir}",
+        wrap_shell=False,
+        error=True,
+    )
+    j.exec_skill(f"next {run_dir}", f"Traceback (most recent call last):\nKeyError: 'x' {run_dir}", error=True)
+    j.exec_skill(f"next {run_dir}", "Script error:\nCommand timed out after 120s", wrap_shell=False, error=True)
+    j.exec_skill(f"next {run_dir}", done)
+    j.text("Пересказ вместо отчёта.")
+    save_main(j, qdir)
+
+    code, out = _run(["review", "--run", str(run_dir), "--no-model"], capsys)
+
+    assert code == 0, out
+    facts = json.loads((run_dir / "review" / "facts.json").read_text(encoding="utf-8"))
+    assert facts["journal"]["found"]
+    assert facts["grades"]["process"] == review.PROCESS_FAILED
+    codes = {code for code, _ in facts["grades"]["process_reasons"]}
+    assert {"status_error", "exception", "no_status", "rule:no_code_search", "rule:report_verbatim"} <= codes
+    assert facts["journal"]["status_errors"][0]["text"].startswith("Не найден файл разбора")
+
+
+def test_review_supports_mixed_direct_and_code_mode_sessions(
+    project: Path, testops: FakeTestOps, capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Если первый сеанс шёл в прямом режиме, а продолжение — в Code Mode, оба хода входят
+    в окно разбора и проверяются вместе."""
+    run_dir, done, qdir = _finished_run(project, capsys, monkeypatch, tmp_path)
+    state = ws.read_json(run_dir / "state.json")
+    state["sessions"] = ["pilot-1", "pilot-2"]
+    ws.write_json(run_dir / "state.json", state)
+
+    clock = Clock()
+    first = Journal("pilot-1", project, clock)
+    first.user("/allure-alla-extension:launch 777")
+    first.skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run_dir}")
+    second = Journal("pilot-2", project, clock)
+    second.user("продолжи")
+    second.exec_skill(f"next {run_dir}", done)
+    second.text(_report_block(done))
+    save_main(first, qdir)
+    save_main(second, qdir)
+
+    code, out = _run(["review", "--run", str(run_dir), "--no-model"], capsys)
+
+    assert code == 0 and "Ход разбора: чисто" in _report_block(out), out
+    facts = json.loads((run_dir / "review" / "facts.json").read_text(encoding="utf-8"))
+    assert facts["journal"]["skill_commands"] == {"next:done": 1, "prepare:analyze": 1}
+
+
+def test_review_catches_partial_nested_and_multi_shell_exec_failures(
+    project: Path, testops: FakeTestOps, capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Ошибка ``exec`` не теряется ни при частичных ``code_mode_tool_result``, ни когда вторая
+    команда скилла в одном ``exec`` оборвалась после успешной первой."""
+    from skill_journal import shell_output_029
+
+    run_dir, done, qdir = _finished_run(project, capsys, monkeypatch, tmp_path)
+    j = Journal("pilot-1", project)
+    j.exec_skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run_dir}")
+    # Частичный code_mode_tool_result: read_file успел записаться, verify упал по таймауту exec.
+    j.exec_call(
+        f"""
+        await tools.read_file({{ file_path: {json.dumps(str(run_dir / "clusters" / "01.md"))} }});
+        await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 01 --run {run_dir}")} }});
+        """,
+        "Script error:\nCommand timed out after 120s",
+        nested_results=[("read_file", "# Кластер 1", False)],
+        error=True,
+    )
+    # Две команды в одном exec без nested_results: первая STATUS: ok, вторая оборвалась.
+    j.exec_call(
+        f"""
+        const r1 = await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 01 --run {run_dir}")} }});
+        text(r1.output);
+        const r2 = await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 02 --run {run_dir}")} }});
+        text(r2.output);
+        """,
+        shell_output_029("STATUS: ok\n01", code_mode=True) + "\nScript error:\nCommand timed out",
+        error=True,
+    )
+    j.exec_skill(f"next {run_dir}", done)
+    j.text(_report_block(done))
+    save_main(j, qdir)
+
+    code, out = _run(["review", "--run", str(run_dir), "--no-model"], capsys)
+
+    assert code == 0, out
+    facts = json.loads((run_dir / "review" / "facts.json").read_text(encoding="utf-8"))
+    assert facts["grades"]["process"] == review.PROCESS_FAILED
+    assert len(facts["journal"]["no_status"]) == 2
+    assert all(item["command"] == "verify" for item in facts["journal"]["no_status"])
+
+
+def test_review_records_exec_error_after_clean_unwrapped_status(
+    project: Path, testops: FakeTestOps, capsys, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Если JS вывел очищенный ``STATUS: ok`` без shell-обёртки, а затем сам упал с ошибкой
+    ``exec``, ошибка попадает в ``tool_errors['exec']`` и не теряется в ``review``."""
+    run_dir, done, qdir = _finished_run(project, capsys, monkeypatch, tmp_path)
+    j = Journal("pilot-1", project)
+    j.exec_skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run_dir}")
+    j.exec_skill(
+        f"verify 01 --run {run_dir}",
+        "STATUS: ok\nScript error:\nTypeError: cannot read properties of undefined",
+        wrap_shell=False,
+        error=True,
+    )
+    j.exec_skill(f"next {run_dir}", done)
+    j.text(_report_block(done))
+    save_main(j, qdir)
+
+    code, out = _run(["review", "--run", str(run_dir), "--no-model"], capsys)
+
+    assert code == 0, out
+    facts = json.loads((run_dir / "review" / "facts.json").read_text(encoding="utf-8"))
+    assert facts["journal"]["tool_errors"] == {"exec": 1}
+    assert facts["grades"]["process"] == review.PROCESS_NOTES

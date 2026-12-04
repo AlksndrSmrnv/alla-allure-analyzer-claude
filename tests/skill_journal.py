@@ -93,6 +93,91 @@ class Journal:
     def skill(self, command: str, output: str, **kwargs: Any) -> None:
         self.call("run_shell_command", {"command": f"{SKILL} {command}"}, output, **kwargs)
 
+    def exec_call(
+        self,
+        source: str,
+        output: str,
+        *,
+        nested_results: list[tuple[str, str, bool] | tuple[int, str, str, bool]] | None = None,
+        error: bool = False,
+        tokens: int = 100,
+        pending: bool = False,
+    ) -> None:
+        """Вызов инструмента Code Mode ``exec`` (Qwen Code ≥ 0.29) и его результат(ы)."""
+        self.calls += 1
+        call_id = f"call_{self.session[:4]}_{self.calls}"
+        self._record(
+            "assistant",
+            model="qwen/qwen3.8-flash",
+            provenance="assistant_output",
+            message={
+                "role": "model",
+                "parts": [{"functionCall": {"id": call_id, "name": "exec", "args": {"source": source}}}],
+            },
+            usageMetadata={
+                "promptTokenCount": tokens,
+                "candidatesTokenCount": 10,
+                "thoughtsTokenCount": 0,
+                "totalTokenCount": tokens + 10,
+                "cachedContentTokenCount": 0,
+            },
+        )
+        if pending:
+            return
+        for idx, item in enumerate(nested_results or [], start=1):
+            if len(item) == 4:
+                seq, tool_name, tool_out, tool_err = item
+            else:
+                seq = idx
+                tool_name, tool_out, tool_err = item
+            nested_id = f"{call_id}:code:{seq}"
+            if tool_name == "run_shell_command":
+                wrapped = shell_output_029(tool_out, error=tool_err, code_mode=True)
+                resp: dict[str, Any] = {"error" if tool_err else "output": wrapped}
+                disp: Any = {
+                    "type": "shell_result",
+                    "version": 1,
+                    "exitCode": 1 if tool_err else 0,
+                    "output": tool_out,
+                }
+            else:
+                resp = {"error" if tool_err else "output": tool_out}
+                disp = ""
+            self._record(
+                "tool_result",
+                subtype="code_mode_tool_result",
+                provenance="tool_result",
+                message={
+                    "role": "user",
+                    "parts": [{"functionResponse": {"id": nested_id, "name": tool_name, "response": resp}}],
+                },
+                toolCallResult={
+                    "callId": nested_id,
+                    "status": "error" if tool_err else "success",
+                    "resultDisplay": disp,
+                },
+            )
+        response = {"error" if error else "output": output}
+        self._record(
+            "tool_result",
+            provenance="tool_result",
+            message={
+                "role": "user",
+                "parts": [{"functionResponse": {"id": call_id, "name": "exec", "response": response}}],
+            },
+            toolCallResult={
+                "callId": call_id,
+                "status": "error" if error else "success",
+                "resultDisplay": output,
+            },
+        )
+
+    def exec_skill(self, command: str, output: str, *, wrap_shell: bool = True, **kwargs: Any) -> None:
+        full_cmd = f"{SKILL} {command}"
+        source = f"const res = await tools.run_shell_command({{ command: {json.dumps(full_cmd)} }});\ntext(res.output);"
+        rendered = shell_output_029(output, error=bool(kwargs.get("error")), code_mode=True) if wrap_shell else output
+        self.exec_call(source, rendered, **kwargs)
+
     def api_error(self) -> None:
         self._record("system", subtype="ui_telemetry", provenance="system",
                      systemPayload={"uiEvent": {"event.name": "qwen-code.api_error",
@@ -109,6 +194,22 @@ class Journal:
         path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in self.records),
                         encoding="utf-8")
         return path
+
+
+def shell_output_029(output: str, *, error: bool = False, code_mode: bool = True, command: str = "") -> str:
+    """Формат ``llmContent`` ShellTool в Qwen Code 0.29+."""
+    lines: list[str] = []
+    if not code_mode:
+        lines.append(f"Command: {command}")
+    lines += [
+        "Directory: (root)",
+        f"Output (stdout and stderr combined): {output or '(empty)'}",
+        f"Execution Error: {'Command failed' if error else '(none)'}",
+        f"Exit Code: {1 if error else 0}",
+        "Signal: (none)",
+        "Process Group PGID: 12345",
+    ]
+    return "\n".join(lines)
 
 
 def qwen_dirs(tmp: Path, project: Path) -> Path:

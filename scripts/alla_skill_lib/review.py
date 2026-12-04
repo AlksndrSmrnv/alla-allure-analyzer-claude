@@ -260,19 +260,28 @@ def _journal_facts(log: SessionLog, project_root: Path, paths: ws.RunPaths) -> d
     for call in commands:
         status = skill_status(call)
         if status == "error":
-            lines = [line for line in call.result.splitlines()[1:] if line.strip()]
+            after = call.result.split("STATUS: error", 1)[-1].splitlines()[1:]
+            lines = [line for line in after if line.strip()]
             status_errors.append({"command": skill_subcommand(call),
                                   "text": lines[0][:300] if lines else ""})
         elif status is None:
             # Без STATUS: исключение скрипта (в выводе traceback) или обрыв — тайм-аут
-            # инструмента, прерывание, пустой вывод. Стектрейса у обрыва нет.
+            # инструмента, прерывание, пустой вывод. В Code Mode ``exec`` без отдельного
+            # ``code_mode_tool_result`` JS мог сам обработать вывод и вернуть не строку STATUS:
+            # если ``exec`` завершился без ошибки и без traceback, это не обрыв.
             tail = [line for line in call.result.splitlines() if line.strip()][-1:] or [""]
             item = {"command": skill_subcommand(call), "text": tail[0][:300]}
-            (exceptions if _TRACEBACK_RE.search(call.result) else no_status).append(item)
+            if _TRACEBACK_RE.search(call.result):
+                exceptions.append(item)
+            elif not call.result_indirect or call.is_error:
+                no_status.append(item)
     # Ответы команд скилла считаются по STATUS выше; здесь — прочие сбои инструментов.
     skill_ids = {id(call) for call in commands}
     tool_errors = Counter(call.name for call in log.calls if call.is_error and id(call) not in skill_ids)
-    statuses = Counter(f"{skill_subcommand(call)}:{skill_status(call) or '—'}" for call in commands)
+    statuses = Counter(
+        f"{skill_subcommand(call)}:{skill_status(call) or ('exec' if call.result_indirect and not call.is_error else '—')}"
+        for call in commands
+    )
     return {
         "found": True,
         "note": log.note,

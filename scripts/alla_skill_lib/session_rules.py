@@ -32,6 +32,9 @@ READ_TOOLS = {"read_file", "grep_search", "glob", "read_many_files"}
 WRITE_TOOLS = {"write_file", "edit", "notebook_edit"}
 SHELL_TOOL = "run_shell_command"
 SEARCH_TOOLS = {"glob", "grep_search"}
+# Маркер пути/команды, которые в Code Mode (exec) вычисляются динамически и не поддаются
+# статической проверке: правила не должны молча принимать такие вызовы как разрешённые.
+DYNAMIC_ARG = "<dynamic>"
 # Куда поиск по содержимому заглядывать не должен: секреты скилла и служебные файлы разбора.
 # Внутри папки разбора искать можно только в этих подпапках.
 SEARCHABLE_RUN_DIRS = {"clusters", "analyses", "proposals", "feedback", "batches"}
@@ -58,6 +61,9 @@ class ToolCall:
     result: str = ""
     is_error: bool = False
     timestamp: str = ""
+    # True, когда вызов распакован из Code Mode ``exec`` без отдельного ``code_mode_tool_result``
+    # и без сырого блока ``Output`` shell: JS мог сам обработать вывод и вернуть не строку STATUS.
+    result_indirect: bool = False
 
 
 @dataclass
@@ -477,6 +483,8 @@ def check_allowed_reads(ctx: RuleContext) -> dict[str, Any]:
     missing = []
     for call in ctx.calls:
         if call.name == "grep_search":
+            if path_of(call) == DYNAMIC_ARG:
+                return bad(at(call, "область поиска вычисляется динамически и не проверена"))
             problem = search_scope_problem(call, ctx)
             if problem:
                 return bad(at(call, problem))
@@ -487,11 +495,15 @@ def check_allowed_reads(ctx: RuleContext) -> dict[str, Any]:
         for raw in [*patterns, *(path for path in paths
                                  if call.name == "read_many_files"
                                  and any(t.is_dir() for t in ctx.tool_targets(project, path)))]:
+            if raw == DYNAMIC_ARG:
+                return bad(at(call, "область чтения/поиска вычисляется динамически и не проверена"))
             # read_many_files по шаблону или каталогу — поиск: судим по области.
             problem = search_scope_problem(call, ctx, glob_base(raw))
             if problem:
                 return bad(at(call, problem))
         for raw in paths:
+            if raw == DYNAMIC_ARG:
+                return bad(at(call, "путь чтения вычисляется динамически и не проверен"))
             for path in ctx.tool_targets(project, raw):
                 if not path.exists():
                     missing.append(at(call, f"нет такого пути: {path}"))
@@ -527,10 +539,12 @@ def check_no_code_search(ctx: RuleContext) -> dict[str, Any]:
             paths, patterns = read_args(call)
             scopes = [(glob_base(raw), raw) for raw in patterns] + [
                 (raw, raw) for raw in paths
-                if any(t.is_dir() for t in ctx.tool_targets(project, raw))]
+                if raw == DYNAMIC_ARG or any(t.is_dir() for t in ctx.tool_targets(project, raw))]
         else:
             continue
         for raw, pattern in scopes:
+            if raw == DYNAMIC_ARG:
+                return bad(at(call, f"область {call.name} вычисляется динамически и не проверена"))
             for base in ctx.tool_targets(project, raw):
                 if not base.is_relative_to(reports):
                     return bad(at(call, f"поиск {call.name} «{pattern}» в {base}"))
@@ -578,6 +592,8 @@ def check_listed_code_only(ctx: RuleContext) -> dict[str, Any]:
         if call.name not in {"read_file", "read_many_files"}:
             continue
         paths, patterns = read_args(call)
+        if DYNAMIC_ARG in paths or DYNAMIC_ARG in patterns:
+            return bad(at(call, "путь чтения вычисляется динамически и не проверен"))
         # Шаблон не перечислен в задании никогда; судим по каталогу, с которого он начинается.
         targets = [target for raw in [*paths, *(glob_base(raw) for raw in patterns)]
                    for target in ctx.tool_targets(project, raw)]

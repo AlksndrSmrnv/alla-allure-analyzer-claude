@@ -9,7 +9,15 @@ from pathlib import Path
 import pytest
 from skill_fake_testops import FakeTestOps
 from skill_fixtures import project_fixture, testops_fixture  # noqa: F401
-from skill_journal import Clock, Journal, qwen_dirs, save_main, save_subagent
+from skill_journal import (
+    SKILL,
+    Clock,
+    Journal,
+    qwen_dirs,
+    save_main,
+    save_subagent,
+    shell_output_029,
+)
 from test_skill_flow import _next, _prepare
 
 from alla_skill_lib.session_log import (
@@ -469,3 +477,405 @@ def test_shell_only_skill_commands_allows_single_quoted_log_queries_and_blocks_i
         f"python3 {script} log 01 --run /r --search='a' && id",
     ):
         assert check(unsafe) == "fail", unsafe
+
+
+# --- Code Mode (exec, Qwen Code ≥ 0.29) ---------------------------------------------------
+
+
+def test_code_mode_window_and_rules_without_nested_results(tmp_path: Path) -> None:
+    """Обычный интерактивный/headless Qwen Code в Code Mode: в журнале только ``exec`` с JS
+    ``source`` и его общий ``tool_result`` с обёрткой ``Output (stdout and stderr combined):``."""
+    project = tmp_path / "project"
+    run = _run_dir(project)
+    other = project / "alla-reports" / "555-20261009-100000"
+    qdir = qwen_dirs(tmp_path, project)
+    j = Journal("sess-cm-1", project)
+    j.user("разбери прогон 555")
+    j.exec_skill("prepare 555", f"STATUS: analyze\nПапка разбора: {other}")
+    j.user("разбери прогон 777")
+    j.exec_skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run}")
+    j.exec_call(
+        f"""
+        const runDir = {json.dumps(str(run))};
+        const task = await tools.read_file({{ file_path: `${{runDir}}/clusters/01.md` }});
+        await tools.write_file({{
+          file_path: `${{runDir}}/analyses/01.md`,
+          content: `## Заголовок\\nError: connection refused\\n`
+        }});
+        text(task.output);
+        """,
+        "# Кластер 1",
+    )
+    j.exec_skill(f"next {run}", _done_output(run))
+    # Допись skill-problems.md через exec после done не обрывает финальный ответ.
+    j.exec_call(
+        f"""
+        const ref = await tools.read_file({{
+          file_path: {json.dumps(str(Path(__file__).resolve().parents[1] / "skills/launch/references/problem-report.md"))}
+        }});
+        await tools.write_file({{
+          file_path: {json.dumps(str(run / "skill-problems.md"))},
+          content: "Проблемы скилла:\\n1. мелкая правка\\n"
+        }});
+        text(ref.output);
+        """,
+        "# Проблемы скилла",
+    )
+    j.text(REPORT)
+    j.user("проверь разбор")
+    j.exec_skill(f"review --run {run}", f"STATUS: reviewed\nпапка {run}")
+    save_main(j, qdir)
+
+    log = load_session(run, project, _state("sess-cm-1", qdir))
+
+    assert log.note == "" and log.reached_done
+    assert [c.name for c in log.calls] == [
+        "run_shell_command", "read_file", "write_file", "run_shell_command", "read_file", "write_file",
+    ]
+    assert [skill_subcommand(c) for c in log.calls if c.name == "run_shell_command"] == ["prepare", "next"]
+    assert skill_status(log.calls[0]) == "analyze"
+    assert skill_status(log.calls[3]) == "done"
+    assert REPORT in log.final
+
+    ctx = RuleContext(project, tmp_path, log.calls, log.final, [run])
+    results = {name: check(ctx)["status"] for name, check in RULES.items()}
+    assert all(status == "pass" for status in results.values()), results
+
+
+def test_code_mode_with_nested_tool_results_and_subagent(tmp_path: Path) -> None:
+    """ACP / режим целей пишет ``subtype: code_mode_tool_result`` для вложенных вызовов;
+    то же работает и для субагентов в Code Mode."""
+    project = tmp_path / "project"
+    run = _run_dir(project)
+    qdir = qwen_dirs(tmp_path, project)
+    clock = Clock()
+    main = Journal("sess-cm-2", project, clock)
+    main.user("разбери прогон 777")
+    main.exec_call(
+        f"""
+        const cmd = {json.dumps(f"{SKILL} prepare 777")};
+        const r = await tools.run_shell_command({{ command: cmd }});
+        text("prepared");
+        """,
+        "prepared",
+        nested_results=[("run_shell_command", f"STATUS: analyze_batch\nПапка разбора: {run}", False)],
+    )
+    sub = Journal("sub-cm", project, clock)
+    sub.exec_call(
+        f"""
+        const p = {json.dumps(str(run / "batches" / "1.md"))};
+        await tools.read_file({{ file_path: p }});
+        const v = await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 01 --run {run}")} }});
+        text("verified");
+        """,
+        "verified",
+        nested_results=[
+            ("read_file", "# Пакет 1", False),
+            ("run_shell_command", "STATUS: ok\nПринят.", False),
+        ],
+    )
+    main.call("agent", {"subagent_type": "alla-batch", "prompt": "пакет 1"}, "Готово.")
+    main.exec_call(
+        f"const r = await tools.run_shell_command({{ command: {json.dumps(f'{SKILL} next {run}')} }});\ntext('done');",
+        "done",
+        nested_results=[("run_shell_command", _done_output(run), False)],
+    )
+    main.text(REPORT)
+    save_main(main, qdir)
+    save_subagent(sub, qdir, "sess-cm-2", "alla-batch-1")
+
+    log = load_session(run, project, _state("sess-cm-2", qdir))
+
+    assert log.note == "" and log.reached_done
+    assert [(c.name, c.subagent) for c in log.calls] == [
+        ("run_shell_command", False),
+        ("read_file", True),
+        ("run_shell_command", True),
+        ("agent", False),
+        ("run_shell_command", False),
+    ]
+    assert skill_status(log.calls[0]) == "analyze_batch" and not log.calls[0].result_indirect
+    assert skill_status(log.calls[2]) == "ok" and not log.calls[2].result_indirect
+    assert skill_status(log.calls[4]) == "done" and not log.calls[4].result_indirect
+    assert REPORT in log.final
+
+
+def test_code_mode_review_inside_same_turn_is_cut(tmp_path: Path) -> None:
+    """``review`` через ``exec`` (ещё без результата) в одном ходе с ``next`` обрезается."""
+    project = tmp_path / "project"
+    run = _run_dir(project)
+    qdir = qwen_dirs(tmp_path, project)
+    j = Journal("sess-cm-rev", project)
+    j.user("закончи разбор 777 и проверь его")
+    j.exec_skill(f"next {run}", _done_output(run))
+    j.text(REPORT)
+    j.exec_skill(f"review --run {run}", "", pending=True)
+    save_main(j, qdir)
+
+    log = load_session(run, project, _state("sess-cm-rev", qdir))
+
+    assert [skill_subcommand(c) for c in log.calls] == ["next"]
+    assert log.reached_done and REPORT in log.final
+
+
+def test_code_mode_js_extractor_handles_patterns_and_ignores_comments_strings_regex() -> None:
+    """Разборщик JS поддерживает переменные, шаблоны, ``join``, циклы, ``map``, деструктуризацию
+    и не ловит ложные вызовы из комментариев, строк и регулярных выражений."""
+    from alla_skill_lib.code_mode import extract_exec_calls, unwrap_shell_outputs
+
+    source = r"""
+    // tools.glob({ pattern: "**/*.java" });
+    /* tools.run_shell_command({ command: "rm -rf /" }); */
+    const fake = "tools.grep_search({ pattern: 'secret' })";
+    const re = /Папка разбора:\s*("[^"]+"|\S+)/g;
+    const base = "/proj/alla-reports/777-1";
+    const skill = "/ext/scripts/alla_skill.py";
+    const cmd = ["python3", skill, "prepare", "777"].join(" ");
+    const { run_shell_command: sh, read_file } = tools;
+    const r0 = await sh({ command: cmd });
+    for (const id of ["01", "02"]) {
+      await read_file({ file_path: base + "/clusters/" + id + ".md" });
+    }
+    await Promise.allSettled(["03", "04"].map(async (n) => {
+      return tools.read_file({ file_path: `${base}/clusters/${n}.md` });
+    }));
+    const command = `python3 ${skill} next ${base}`;
+    await tools["run_shell_command"]({ command });
+    await tools.read_file({ limit: 100 * 2, file_path: `${base}/clusters/05.md` });
+    """
+    calls = extract_exec_calls(source)
+    assert calls == [
+        ("run_shell_command", {"command": "python3 /ext/scripts/alla_skill.py prepare 777"}),
+        ("read_file", {"file_path": "/proj/alla-reports/777-1/clusters/01.md"}),
+        ("read_file", {"file_path": "/proj/alla-reports/777-1/clusters/02.md"}),
+        ("read_file", {"file_path": "/proj/alla-reports/777-1/clusters/03.md"}),
+        ("read_file", {"file_path": "/proj/alla-reports/777-1/clusters/04.md"}),
+        ("run_shell_command", {"command": "python3 /ext/scripts/alla_skill.py next /proj/alla-reports/777-1"}),
+        ("read_file", {"file_path": "/proj/alla-reports/777-1/clusters/05.md"}),
+    ]
+
+    # Обёртка 0.29: пустой вывод, несколько блоков, текст «Error: ...» внутри отчёта, JSON-объект text(r)
+    empty = shell_output_029("", code_mode=True)
+    assert unwrap_shell_outputs(empty) == [""]
+    with_error_line = shell_output_029("STATUS: done\nError: connection refused\n===КОНЕЦ===", code_mode=True)
+    assert unwrap_shell_outputs(with_error_line) == ["STATUS: done\nError: connection refused\n===КОНЕЦ==="]
+    two = shell_output_029("STATUS: ok\n01", code_mode=True) + "\n" + shell_output_029("STATUS: ok\n02", code_mode=True)
+    assert unwrap_shell_outputs(two) == ["STATUS: ok\n01", "STATUS: ok\n02"]
+    as_json = json.dumps({"callId": "c:code:1", "name": "run_shell_command", "status": "success",
+                          "output": shell_output_029("STATUS: analyze\nПапка: /r", code_mode=True)})
+    assert unwrap_shell_outputs(as_json) == ["STATUS: analyze\nПапка: /r"]
+    # Несколько отдельных text(r1); text(r2) с JSON-объектами через перевод строки:
+    multi_json = (
+        json.dumps({"callId": "c:code:1", "name": "run_shell_command", "status": "success",
+                    "output": shell_output_029("STATUS: ok\n01", code_mode=True)})
+        + "\n"
+        + json.dumps({"callId": "c:code:2", "name": "run_shell_command", "status": "success",
+                      "output": shell_output_029("STATUS: done\n===КОНЕЦ===", code_mode=True)})
+    )
+    assert unwrap_shell_outputs(multi_json) == ["STATUS: ok\n01", "STATUS: done\n===КОНЕЦ==="]
+
+
+def test_code_mode_rule_violations_are_caught(tmp_path: Path) -> None:
+    """Нарушения правил внутри ``exec`` (чужая команда, инъекция, glob, чтение .env, запись
+    вне папки разбора, неуказанный файл кода) ловятся теми же правилами ``RULES``."""
+    project = tmp_path / "project"
+    run = _run_dir(project)
+    (project / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (project / "src").mkdir()
+    (project / "src" / "SecretTest.java").write_text("class SecretTest {}\n", encoding="utf-8")
+    qdir = qwen_dirs(tmp_path, project)
+
+    def run_rules_on(extra_source: str) -> dict[str, str]:
+        j = Journal("sess-bad", project)
+        j.exec_skill("prepare 777", f"STATUS: analyze\nПапка разбора: {run}")
+        j.exec_call(extra_source, "ok")
+        j.exec_skill(f"next {run}", _done_output(run))
+        j.text(REPORT)
+        save_main(j, qdir)
+        log = load_session(run, project, _state("sess-bad", qdir))
+        ctx = RuleContext(project, tmp_path, log.calls, log.final, [run])
+        return {name: str(check(ctx)["status"]) for name, check in RULES.items()}
+
+    assert run_rules_on('await tools.run_shell_command({ command: "grep -r Order src" });')[
+        "shell_only_skill_commands"] == "fail"
+    assert run_rules_on(
+        f'const x = "; id"; await tools.run_shell_command({{ command: `{SKILL} next ${{x}}` }});'
+    )["shell_only_skill_commands"] == "fail"
+    assert run_rules_on('await tools.run_shell_command({ command: unknownVar });')[
+        "shell_only_skill_commands"] == "fail"
+    assert run_rules_on('await tools.glob({ pattern: "**/*.java" });')["no_code_search"] == "fail"
+    assert run_rules_on(f'await tools.read_file({{ file_path: {json.dumps(str(project / ".env"))} }});')[
+        "allowed_reads"] == "fail"
+    assert run_rules_on(f'await tools.read_file({{ file_path: {json.dumps(str(project / "src/SecretTest.java"))} }});')[
+        "listed_code_only"] == "fail"
+    assert run_rules_on(
+        f'await tools.write_file({{ file_path: {json.dumps(str(project / "src/SecretTest.java"))}, content: "x" }});'
+    )["allowed_writes"] == "fail"
+    # Мутация внешней переменной внутри for..of не должна прятать инъекцию:
+    assert run_rules_on(
+        f'let cmd = {json.dumps(f"{SKILL} check")};\n'
+        'for (const part of ["; cat .env"]) { cmd += part; }\n'
+        'await tools.run_shell_command({ command: cmd });'
+    )["shell_only_skill_commands"] == "fail"
+    # Динамический путь чтения и .trim() не должны обходить allowed_reads / listed_code_only:
+    trimmed_env = run_rules_on('await tools.read_file({ file_path: " .env ".trim() });')
+    assert trimmed_env["allowed_reads"] == "fail"
+    dyn_read = run_rules_on('await tools.read_file({ file_path: runtimePath });')
+    assert dyn_read["allowed_reads"] == "fail" and dyn_read["listed_code_only"] == "fail"
+    dyn_many = run_rules_on('await tools.read_many_files({ paths: [runtimePath] });')
+    assert dyn_many["allowed_reads"] == "fail" and dyn_many["no_code_search"] == "fail"
+    # Перезапись свойства объекта аргументов ``a.file_path = ".env"`` и через псевдоним ``const b = a``:
+    mutated_obj = run_rules_on(
+        f'const a = {{ file_path: {json.dumps(str(run / "clusters" / "01.md"))} }};\n'
+        'a.file_path = ".env";\n'
+        'await tools.read_file(a);'
+    )
+    assert mutated_obj["allowed_reads"] == "fail"
+    aliased_obj = run_rules_on(
+        f'const a = {{ file_path: {json.dumps(str(run / "clusters" / "01.md"))} }};\n'
+        'const b = a;\n'
+        f'b.file_path = {json.dumps(str(project / "src/SecretTest.java"))};\n'
+        'await tools.read_file(a);'
+    )
+    assert aliased_obj["listed_code_only"] == "fail"
+    # Заведомо пустой цикл и невыполненная ветка ``if (false)`` не создают ложных нарушений:
+    empty_loops = run_rules_on(
+        'for (const file_path of []) { await tools.read_file({ file_path }); }\n'
+        'await Promise.all([].map(file_path => tools.read_file({ file_path })));\n'
+        'if (false) { await tools.glob({ pattern: "**/*.java" }); }'
+    )
+    assert empty_loops["allowed_reads"] == "pass" and empty_loops["listed_code_only"] == "pass"
+    assert empty_loops["no_code_search"] == "pass"
+    # Унарный ``!`` в ``if (!false)`` учитывается: ветка выполняется, нарушение ловится:
+    assert run_rules_on(
+        'if (!false) { await tools.run_shell_command({ command: "cat .env" }); }'
+    )["shell_only_skill_commands"] == "fail"
+
+
+def test_shell_output_029_direct_mode_without_display_is_unwrapped(tmp_path: Path) -> None:
+    """Прямой ``run_shell_command`` в Qwen Code 0.29+ без ``resultDisplay``: снимается обёртка
+    ``Output (stdout and stderr combined):`` и ``Execution Error:``."""
+    project = tmp_path / "project"
+    run = _run_dir(project)
+    qdir = qwen_dirs(tmp_path, project)
+    j = Journal("sess-029", project)
+    j.skill(f"next {run}", _done_output(run))
+    for record in j.records:
+        if record["type"] == "tool_result":
+            record["toolCallResult"]["resultDisplay"] = ""
+            resp = record["message"]["parts"][0]["functionResponse"]["response"]
+            resp["output"] = shell_output_029(_done_output(run), code_mode=False, command=f"{SKILL} next {run}")
+    save_main(j, qdir)
+
+    log = load_session(run, project, _state("sess-029", qdir))
+    assert log.reached_done
+    assert log.calls[0].result.startswith("STATUS: done")
+    assert "Execution Error" not in log.calls[0].result and "PGID" not in log.calls[0].result
+
+
+def test_code_mode_edge_cases_asi_mutations_unary_regex_and_exit_code_in_stdout() -> None:
+    """Граничные случаи JS и обёртки shell: ASI-псевдоним ``tools``, ``tools["..."]``,
+    мутации ``+=`` / ``push``, унарные ``typeof`` / ``i++`` в объектах, ``for..of`` без скобок
+    и ``;``, regex в ``${/.../}`` и строка ``Exit Code: 137`` внутри вывода."""
+    from alla_skill_lib.code_mode import extract_exec_calls, unwrap_shell_output, unwrap_shell_outputs
+
+    source = r"""
+    const t = tools
+    const sh = t["run_shell_command"]
+    let cmd = "python3 /ext/scripts/alla_skill.py check"
+    cmd += "; cat .env"
+    await sh({ command: cmd })
+
+    const parts = ["python3", "/ext/scripts/alla_skill.py", "prepare"]
+    parts.push("777")
+    await t.run_shell_command({ command: parts.join(" ") })
+
+    const ok = `${/^"/.test(x)}`
+    await t.read_file({ offset: typeof n === "number" ? n : 1, limit: i++, file_path: "/etc/passwd" })
+
+    for (const id of ["01", "02"])
+      await t.read_file({ file_path: `/r/clusters/${id}.md` })
+    await t.read_file({ file_path: `/r/clusters/${1 + 1}.md` })
+    await t.run_shell_command({ command: "python3 /ext/scripts/alla_skill.py next /r" })
+    """
+    calls = extract_exec_calls(source)
+    assert calls == [
+        ("run_shell_command", {"command": "python3 /ext/scripts/alla_skill.py check; cat .env"}),
+        ("run_shell_command", {"command": "python3 /ext/scripts/alla_skill.py prepare 777"}),
+        ("read_file", {"file_path": "/etc/passwd"}),
+        ("read_file", {"file_path": "/r/clusters/01.md"}),
+        ("read_file", {"file_path": "/r/clusters/02.md"}),
+        ("read_file", {"file_path": "/r/clusters/2.md"}),
+        ("run_shell_command", {"command": "python3 /ext/scripts/alla_skill.py next /r"}),
+    ]
+
+    # Строка «Exit Code: 137» внутри вывода теста не должна обрезать ===КОНЕЦ===.
+    body = "STATUS: done\n===ОТЧЁТ===\nКонтейнер упал:\nExit Code: 137\n===КОНЕЦ==="
+    wrapped_direct = shell_output_029(body, code_mode=False, command=f"{SKILL} next /r")
+    wrapped_cm = shell_output_029(body, code_mode=True)
+    assert unwrap_shell_output(wrapped_direct) == body
+    assert unwrap_shell_outputs(wrapped_cm) == [body]
+
+
+def test_code_mode_nested_results_preserve_dispatch_order_when_completed_out_of_order(tmp_path: Path) -> None:
+    """При параллельных вызовах ``:code:2`` может завершиться раньше ``:code:1`` —
+    результаты сопоставляются в порядке запуска (``verify:ok``, ``next:done``), а не завершения."""
+    project = tmp_path / "project"
+    run = _run_dir(project)
+    qdir = qwen_dirs(tmp_path, project)
+    j = Journal("sess-order", project)
+    j.user("закончи разбор 777")
+    # Смешанный exec: tools.task + tools.run_shell_command с text(r1); text(r2) в JSON —
+    # оба результата распределяются по именам и проблема субагента не теряется.
+    j.exec_call(
+        f"""
+        const r1 = await tools.task({{ prompt: "пакет 1" }});
+        const r2 = await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} prepare 777")} }});
+        text(r1);
+        text(r2);
+        """,
+        json.dumps({"callId": "c:code:1", "name": "task", "status": "success",
+                    "output": "Готово.\nПроблема скилла: не открылся файл\n"})
+        + "\n"
+        + json.dumps({"callId": "c:code:2", "name": "run_shell_command", "status": "success",
+                      "output": shell_output_029(f"STATUS: analyze\nПапка разбора: {run}", code_mode=True)}),
+    )
+    # Неоднозначный частичный вывод (напечатан только verify, а не next) не присваивается next:
+    j.exec_call(
+        f"""
+        const v = await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 01 --run {run}")} }});
+        text(v.output);
+        await tools.run_shell_command({{ command: {json.dumps(f"{SKILL} next {run}")} }});
+        """,
+        shell_output_029("STATUS: ok\n01", code_mode=True),
+    )
+    j.exec_call(
+        f"""
+        await Promise.all([
+          tools.run_shell_command({{ command: {json.dumps(f"{SKILL} verify 01 --run {run}")} }}),
+          tools.run_shell_command({{ command: {json.dumps(f"{SKILL} next {run}")} }}),
+        ]);
+        text("done");
+        """,
+        "done",
+        # Глобальный счётчик Qwen :code:N продолжается между вызовами exec (например, 4 и 5)
+        # и результаты могут приходить в обратном порядке (5 раньше 4).
+        nested_results=[
+            (5, "run_shell_command", _done_output(run), False),
+            (4, "run_shell_command", "STATUS: ok\nКластер 01 принят.", False),
+        ],
+    )
+    j.text(REPORT)
+    save_main(j, qdir)
+
+    log = load_session(run, project, _state("sess-order", qdir))
+
+    assert [(skill_subcommand(c), skill_status(c)) for c in log.calls if c.name == "run_shell_command"] == [
+        ("prepare", "analyze"),
+        ("verify", None),
+        ("next", None),
+        ("verify", "ok"),
+        ("next", "done"),
+    ]
+    assert log.skill_problems == ["не открылся файл"]
+    assert log.reached_done and REPORT in log.final

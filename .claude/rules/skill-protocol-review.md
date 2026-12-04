@@ -3,6 +3,7 @@ paths:
   - "scripts/alla_skill_lib/review.py"
   - "scripts/alla_skill_lib/review_model.py"
   - "scripts/alla_skill_lib/session_log.py"
+  - "scripts/alla_skill_lib/code_mode.py"
   - "tests/test_skill_review.py"
   - "tests/test_skill_session_log.py"
   - "tests/qwen_stand.py"
@@ -53,8 +54,19 @@ paths:
   STATUS). Время — сумма длительностей ходов до последней записи, включая время результата
   инструмента. Финальный ответ — текст после последнего `done` до следующего вызова; чтение и запись
   `skill-problems.md` и чтение справочников `references/*.md` его не обрывают (`done` велит
-  дописать файл по `problem-report.md` до вывода отчёта). У shell в журнале вывод обёрнут `Command:`/`Output:` —
-  берётся `resultDisplay.output`, иначе вырезается из `Output:`.
+  дописать файл по `problem-report.md` до вывода отчёта). У shell в журнале вывод обёрнут `Command:`/`Output:`
+  (Qwen 0.25–0.28) или `Directory:`/`Output (stdout and stderr combined):`/`Execution Error:` (Qwen 0.29+) —
+  берётся `resultDisplay.output`, иначе вырезается из `Output…` (`code_mode.unwrap_shell_output`).
+- Режим Code Mode (`tools.codeModeOnly`, Qwen Code ≥ 0.29): вызовы инструмента `exec` (`args.source` —
+  JS с `tools.<имя>(args)`) распаковываются в обычные `ToolCall` (`code_mode.py`: переменные, шаблонные
+  строки, конкатенация, `join`, циклы `for..of`, `map`/`forEach`, деструктуризация `tools`) как при
+  чтении журнала (`session_log.py`), так и в `qwen_stand.parse_traces`. Если в журнале есть вложенные
+  `tool_result` с `subtype: "code_mode_tool_result"` (`<parent>:code:<N>`), им сопоставляются точные
+  вывод и статус; иначе результат берётся из вывода `exec` (со снятием обёртки shell или JSON-объекта
+  `text(r)`). Вызовы `exec` без сырого shell-блока и без `code_mode_tool_result` помечаются
+  `ToolCall.result_indirect=True`: при успешном `exec` без `Traceback` отсутствие строки `STATUS:`
+  не считается обрывом `no_status` (в сводке — `<cmd>:exec`), а ошибки `exec`, `STATUS: error` и
+  `Traceback` фиксируются как обычно.
 - Проблемы скилла для `review` — пункты `skill-problems.md` целиком, с полями «Где:»,
   «Произошло:»…; новый пункт — только следующий номер на отступе внешней нумерации, «1. …»
   из цитаты вывода — продолжение пункта (`read_skill_problems`,

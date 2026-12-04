@@ -56,7 +56,7 @@ from qwen_credentials_support import (  # noqa: E402
     stage_extension,
 )
 
-from alla_skill_lib import session_log  # noqa: E402
+from alla_skill_lib import code_mode, session_log  # noqa: E402
 from alla_skill_lib.child_env import SERVICE_PREFIXES, INJECTION_KEYS, inherited_env  # noqa: E402
 from alla_skill_lib import session_rules as rules  # noqa: E402
 from alla_skill_lib.related import parse_related  # noqa: E402
@@ -1249,6 +1249,7 @@ def result_text(content: Any) -> str:
 def parse_traces(paths: list[Path]) -> Trace:
     trace = Trace()
     by_id: dict[str, ToolCall] = {}
+    exec_by_id: dict[str, list[ToolCall]] = {}
     for path in paths:
         first_call = len(trace.calls)
         turn_final = ""
@@ -1270,13 +1271,35 @@ def parse_traces(paths: list[Path]) -> Trace:
                 if not isinstance(part, dict):
                     continue
                 if part.get("type") == "tool_use":
-                    call = ToolCall(len(trace.calls), str(part.get("name")),
-                                    dict(part.get("input") or {}),
-                                    subagent=event.get("parent_tool_use_id") is not None)
+                    name = code_mode.canonical_tool_name(str(part.get("name")))
+                    tool_input = dict(part.get("input") or {})
+                    subagent = event.get("parent_tool_use_id") is not None
+                    call_id = str(part.get("id"))
+                    if name == code_mode.EXEC_TOOL and isinstance(tool_input.get("source"), str):
+                        nested = code_mode.unpack_exec_source(tool_input["source"], subagent=subagent)
+                        if nested:
+                            for inner in nested:
+                                inner.index = len(trace.calls)
+                                trace.calls.append(inner)
+                            exec_by_id[call_id] = nested
+                            continue
+                    call = ToolCall(len(trace.calls), name, tool_input, subagent=subagent)
                     trace.calls.append(call)
-                    by_id[str(part.get("id"))] = call
+                    by_id[call_id] = call
                 elif part.get("type") == "tool_result":
-                    found = by_id.get(str(part.get("tool_use_id")))
+                    tool_use_id = str(part.get("tool_use_id"))
+                    nested_calls = exec_by_id.get(tool_use_id)
+                    if nested_calls is not None:
+                        extra = code_mode.attach_exec_results(
+                            nested_calls,
+                            result_text(part.get("content")),
+                            exec_error=bool(part.get("is_error")),
+                        )
+                        for item in extra:
+                            item.index = len(trace.calls)
+                            trace.calls.append(item)
+                        continue
+                    found = by_id.get(tool_use_id)
                     if found is not None:
                         found.result = result_text(part.get("content"))
                         found.is_error = bool(part.get("is_error"))

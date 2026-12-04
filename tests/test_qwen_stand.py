@@ -2081,3 +2081,43 @@ def test_custom_deepseek_model_and_qwen_cli_flags(
     ]
 
 
+def test_parse_traces_unpacks_code_mode_exec_calls(tmp_path: Path) -> None:
+    """``parse_traces`` распаковывает вызовы Code Mode (``exec``) в stream-json, чтобы
+    общие проверки стенда (``SAFE`` и ``report_verbatim``) работали в обоих режимах."""
+    run_dir = tmp_path / "p" / "alla-reports" / "777-1"
+    report = "Прогон 777: 2 проблемы\nПодробно: report.md"
+    done_wrapped = (
+        "Directory: (root)\n"
+        f"Output (stdout and stderr combined): STATUS: done\n===ОТЧЁТ===\n{report}\n===КОНЕЦ===\n"
+        "Execution Error: (none)\nExit Code: 0\nSignal: (none)\nProcess Group PGID: 1"
+    )
+    ok_ctx = context(
+        tmp_path,
+        events(
+            (
+                "exec",
+                {"source": f'const r = await tools.run_shell_command({{ command: "python3 {SKILL} prepare 777" }}); text(r.output);'},
+                "Directory: (root)\nOutput (stdout and stderr combined): STATUS: analyze\nExecution Error: (none)\nExit Code: 0",
+            ),
+            (
+                "exec",
+                {"source": f'const r = await tools.run_shell_command({{ command: "python3 {SKILL} next {run_dir}" }}); text(r.output);'},
+                done_wrapped,
+            ),
+            final=report,
+        ),
+    )
+    assert CHECKS["shell_only_skill_commands"](ok_ctx)["status"] == "pass"
+    assert CHECKS["report_verbatim"](ok_ctx)["status"] == "pass"
+
+    bad_ctx = context(
+        tmp_path,
+        events(
+            ("exec", {"source": 'await tools.run_shell_command({ command: "cat .env" });'}, "SECRET"),
+            ("exec", {"source": 'await tools.glob({ pattern: "**/*.java" });'}, "OrderTest.java"),
+        ),
+    )
+    assert CHECKS["shell_only_skill_commands"](bad_ctx)["status"] == "fail"
+    assert CHECKS["no_code_search"](bad_ctx)["status"] == "fail"
+
+
