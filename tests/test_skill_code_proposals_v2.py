@@ -937,3 +937,59 @@ def test_fix_fact_multi_hunk_round_trip(tmp_path: Path) -> None:
     assert reparsed.hunks[1].after == ["assertEquals(201, status);"]
 
 
+def test_parse_proposal_handles_quoted_paths_with_spaces_and_dashes(tmp_path: Path) -> None:
+    target = tmp_path / "src" / "My - Tests" / "OrderTest.java"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "class OrderTest {\n    void run() {\n        assertEquals(200, status);\n    }\n}\n",
+        encoding="utf-8",
+    )
+    for file_line in (
+        '"src/My - Tests/OrderTest.java":3 — проверка ответа',
+        '`src/My - Tests/OrderTest.java`:3',
+        '"src/My - Tests/OrderTest.java:3"',
+    ):
+        proposal = parse_proposal(
+            "РЕШЕНИЕ: исправить\n"
+            f"ФАЙЛ: {file_line}\n"
+            "БЫЛО:\n"
+            "        assertEquals(200, status);\n"
+            "СТАЛО:\n"
+            "        assertEquals(201, status);\n"
+            "ПОЧЕМУ: Контракт возвращает 201.\n"
+        )
+        assert proposal.file == "src/My - Tests/OrderTest.java"
+        assert proposal.line == 3
+        assert validate_proposal(proposal, tmp_path) == []
+
+
+def test_parse_proposal_gives_clear_error_on_malformed_hunk_line_headers(tmp_path: Path) -> None:
+    target = tmp_path / "src" / "OrderTest.java"
+    target.parent.mkdir(parents=True)
+    target.write_text("assertEquals(200, s);\n", encoding="utf-8")
+
+    bad_after = parse_proposal(
+        "РЕШЕНИЕ: исправить\n"
+        "ФАЙЛ: src/OrderTest.java:1\n"
+        "БЫЛО (строка 1):\n"
+        "assertEquals(200, s);\n"
+        "СТАЛО (строка 1):\n"
+        "assertEquals(201, s);\n"
+        "ПОЧЕМУ: Контракт возвращает 201.\n"
+    )
+    errs_after = validate_proposal(bad_after, tmp_path)
+    assert any("не в «СТАЛО»" in err for err in errs_after), errs_after
+
+    bad_range = parse_proposal(
+        "РЕШЕНИЕ: исправить\n"
+        "ФАЙЛ: src/OrderTest.java:1\n"
+        "БЫЛО (строки 1-2):\n"
+        "assertEquals(200, s);\n"
+        "СТАЛО:\n"
+        "assertEquals(201, s);\n"
+        "ПОЧЕМУ: Контракт возвращает 201.\n"
+    )
+    errs_range = validate_proposal(bad_range, tmp_path)
+    assert any("не диапазон" in err for err in errs_range), errs_range
+
+

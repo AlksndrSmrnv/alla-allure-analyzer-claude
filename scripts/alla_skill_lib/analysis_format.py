@@ -768,7 +768,11 @@ def _proven_without_service_log(
     if category in (None, "неизвестно"):
         return False
     if category == "тест":
-        return not code_errors and bool(code_locations(analysis, project_root))
+        if not code_errors and code_locations(analysis, project_root):
+            return True
+        # Если модель уже указала файл в КОД, но ошиблась в пути или номере строки, не добавляем
+        # ложную ошибку про нехватку лога — пусть сначала поправит ссылку КОД.
+        return bool(code_errors) and any(_has_file_ref_syntax(line) for line in analysis.code)
     verified = _verified_observations(analysis, sources)
     if category == "окружение":
         return any(_ENV_EVIDENCE_RE.search(obs.quote) for obs, _record in verified)

@@ -691,3 +691,50 @@ def test_auto_resolution_rejects_empty_log_member_when_cluster_relies_on_service
     t2_with_log = t2.model_copy(update={"log_snippet": pool_log})
     both_tests = {1: t1, 2: t2_with_log}
     assert auto_resolution(matches, [record], cluster, both_tests, sources, digest) is not None
+
+
+def test_log_not_found_does_not_fire_on_test_code_typo_and_task_has_no_contradiction(
+    tmp_path: Path,
+) -> None:
+    from alla_skill_lib.cluster_task import build_task_text
+
+    test_file = tmp_path / "src" / "OrderTest.java"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("class OrderTest {\n  void run() {}\n}\n", encoding="utf-8")
+    sources = {"S1": {"kind": "message", "text": "AssertionError: expected 200 but was 201"}}
+
+    # Опечатка в номере строки или имени файла в КОД: не должна порождать ложный LOG_NOT_FOUND_ERROR.
+    typo_line = parse_analysis(
+        "ЧТО СЛОМАЛОСЬ: Тест ждёт 200 вместо 201.\n"
+        "ПРИЧИНА: тест — устаревшее ожидание в тесте.\n"
+        "НАБЛЮДЕНИЯ:\n- [S1] «AssertionError: expected 200 but was 201»\n"
+        "НЕ ХВАТАЕТ: нет\n"
+        "КАК ИСПРАВИТЬ:\n1. Обновить ожидание в тесте.\n"
+        "КОД: src/OrderTest.java:999 — проверка ответа\n"
+    )
+    errs = validate_analysis(typo_line, tmp_path, observed=True, sources=sources, log_not_found=True)
+    assert any("вне файла" in err for err in errs)
+    assert LOG_NOT_FOUND_ERROR not in errs
+
+    # А заглушка «КОД: нет» (не путь к файлу) по-прежнему требует лог.
+    placeholder = parse_analysis(
+        "ЧТО СЛОМАЛОСЬ: Тест ждёт 200 вместо 201.\n"
+        "ПРИЧИНА: тест — устаревшее ожидание в тесте.\n"
+        "НАБЛЮДЕНИЯ:\n- [S1] «AssertionError: expected 200 but was 201»\n"
+        "НЕ ХВАТАЕТ: нет\n"
+        "КАК ИСПРАВИТЬ:\n1. Обновить ожидание в тесте.\n"
+        "КОД: нет\n"
+    )
+    errs_placeholder = validate_analysis(
+        placeholder, tmp_path, observed=True, sources=sources, log_not_found=True
+    )
+    assert LOG_NOT_FOUND_ERROR in errs_placeholder
+
+    # В задании с log_not_found=True нет противоречия в строке ПРИЧИНА vs НЕ ХВАТАЕТ.
+    task = " ".join(
+        build_task_text(
+            has_symptom=True, has_log=False, low_evidence=False, has_kb=False, log_not_found=True
+        ).split()
+    )
+    assert "при 502/503/504 — и балансировщика): «нет» тут не подходит" not in task
+    assert "кроме случаев, когда причина уже доказана" in task

@@ -57,6 +57,10 @@ _HEADER_RE = re.compile(
     r"[*_`]*\s*:\s*(?P<rest>.*)$",
     re.IGNORECASE,
 )
+_MALFORMED_HUNK_HEADER_RE = re.compile(
+    r"^(?P<kind>было|стало)\s*\((?P<arg>[^)]+)\)[*_`]*\s*:(?P<rest>.*)$",
+    re.IGNORECASE,
+)
 # Что допустимо перед названием заголовка: пробелы, «#», «>», разметка и маркеры списка.
 # Один набор на распознавание заголовка и на разбор строки заголовка — иначе они расходятся.
 _PREFIX_CHARS = "\\s#>*_`+•-"
@@ -74,6 +78,14 @@ _CODE_HEADER_RE = re.compile(
 # «*p = 1;» — код, а не разметка, поэтому звёздочки без пробела за ними остаются.
 _AFTER_HEADER_RE = re.compile(r"^\s*(?:[*_]+(?=\s|$))?[ \t]?")
 _OPEN_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_QUOTED_FILE_LINE_RE = re.compile(
+    r"""^(?P<q>["'`])(?P<path>.+?\.[A-Za-z0-9]{1,8})(?P=q)(?::(?P<line>\d+))?"""
+    r"""(?:\s+[—–-]\s.*|\s*\(.*\))?\s*$"""
+)
+_QUOTED_COMBINED_FILE_LINE_RE = re.compile(
+    r"""^(?P<q>["'`])(?P<path>.+?\.[A-Za-z0-9]{1,8}):(?P<line>\d+)(?P=q)"""
+    r"""(?:\s+[—–-]\s.*|\s*\(.*\))?\s*$"""
+)
 _FILE_LINE_RE = re.compile(
     r"^(?P<path>.+?\.[A-Za-z0-9]{1,8})(?::(?P<line>\d+))?(?:\s+[—–-]\s.*|\s*\(.*\))?\s*$"
 )
@@ -354,6 +366,26 @@ def parse_proposal(text: str) -> Proposal:
                 append_line(header.group("rest").strip())
             continue
 
+        malformed = _MALFORMED_HUNK_HEADER_RE.match(cleaned)
+        if malformed:
+            kind = malformed.group("kind").lower()
+            current = kind
+            if kind == "стало":
+                set_structure_error(
+                    "номер строки указывается только в «БЫЛО (строка N):», не в «СТАЛО» — "
+                    "напиши просто «СТАЛО:»"
+                )
+                if hunks_raw and not hunks_raw[-1][3]:
+                    ln, b_lines, a_lines, _ = hunks_raw[-1]
+                    hunks_raw[-1] = (ln, b_lines, a_lines, True)
+            else:
+                set_structure_error(
+                    "в «БЫЛО (строка N):» указывай один начальный номер строки, не диапазон "
+                    "(например «БЫЛО (строка 42):»)"
+                )
+                hunks_raw.append((None, [], [], False))
+            continue
+
         if current is not None:
             append_line(raw.rstrip())
 
@@ -426,9 +458,14 @@ def _strip_inline_ticks(text: str) -> str:
 
 
 def _parse_file(text: str) -> tuple[str | None, int | None]:
-    """Путь и строка из «ФАЙЛ:»; пробелы в пути допустимы: ``My Tests/A.java:6``."""
-    text = text.replace("`", "").strip().strip("\"'").strip()
-    match = _FILE_LINE_RE.match(text) or _FILE_TOKEN_RE.search(text)
+    """Путь и строка из «ФАЙЛ:»; допустимы пробелы, дефисы и кавычки как в «КОД:»."""
+    stripped = text.strip()
+    quoted = _QUOTED_FILE_LINE_RE.match(stripped) or _QUOTED_COMBINED_FILE_LINE_RE.match(stripped)
+    if quoted:
+        line = quoted.group("line")
+        return quoted.group("path").strip().replace("\\", "/"), int(line) if line else None
+    cleaned = stripped.replace("`", "").strip().strip("\"'").strip()
+    match = _FILE_LINE_RE.match(cleaned) or _FILE_TOKEN_RE.search(cleaned)
     if not match:
         return None, None
     line = match.group("line")
