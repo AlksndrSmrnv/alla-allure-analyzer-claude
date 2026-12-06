@@ -26,6 +26,7 @@ from typing import Any
 
 from alla_core.models.clustering import FailureCluster
 from alla_core.models.testops import FailedTestSummary
+
 from alla_skill_lib import workspace as ws
 from alla_skill_lib.analysis_format import MIN_QUOTE_CHARS, ClusterAnalysis
 from alla_skill_lib.kb import (
@@ -46,7 +47,12 @@ from alla_skill_lib.kb import (
     record_matches,
     record_rejected,
 )
-from alla_skill_lib.signature import as_representatives, cluster_log_errors, log_error_lines
+from alla_skill_lib.signature import (
+    NO_LOG_ERRORS,
+    as_representatives,
+    cluster_log_errors,
+    log_error_lines,
+)
 from alla_skill_lib.sources import IMAGE_KIND, Registry, check_entry_analysis, example_blocks
 
 
@@ -343,9 +349,10 @@ def auto_resolution(
     if record is None or not _record_steps(record) or log_digest not in record.confirmed_logs:
         return None
     shown = cluster_log_errors(cluster, tests_by_id)
+    require_log = log_digest != NO_LOG_ERRORS
     members: set[tuple[str, str, bool]] = set()
     for alone in as_representatives(cluster, tests_by_id):
-        member = _member_signature(record, alone, tests_by_id, shown)
+        member = _member_signature(record, alone, tests_by_id, shown, require_log=require_log)
         if member is None:
             return None
         members.add(member)
@@ -361,11 +368,15 @@ def _member_signature(
     alone: FailureCluster,
     tests_by_id: dict[int, FailedTestSummary],
     shown: frozenset[str],
+    *,
+    require_log: bool = False,
 ) -> tuple[str, str, bool] | None:
     """Сигнатура и ключ теста группы и есть ли признак записи в его данных, если запись узнаёт
     его точно, как если бы он был представителем кластера (``alone`` —
-    :func:`as_representatives`), и строки-ошибки его лога — те же, что у лога кластера
-    (``shown``), если свой лог у него есть; иначе ``None``."""
+    :func:`as_representatives`), и строки-ошибки его собственного лога совпадают со строками
+    лога кластера (``shown``). Когда авторазбор опирается на лог (``require_log=True``),
+    участник без собственного лога (пустой или не найденный) не проходит молча — группу
+    проверяет модель."""
     test = (tests_by_id.get(alone.representative_test_id)
             if alone.representative_test_id is not None else None)
     if test is None:
@@ -379,10 +390,12 @@ def _member_signature(
         return None
     # Сигнатура ошибки, которая сама называет причину, лог не берёт: разные ошибки сервиса в
     # логах тестов (пул БД у одного, NPE у другого) она не различает — это видно только по
-    # логам, и однородность группы проверяет модель. Фон или причина — по паре не отличить.
-    # Тест без своего лога ничего не опровергает.
+    # логам, и однородность группы проверяет модель. Если авторазбор опирается на лог,
+    # участник без собственного лога не получает запись молча — его проверяет модель.
     own = log_error_lines(test)
-    return (signature, key or "", hits) if not own or own == shown else None
+    if require_log and not own:
+        return None
+    return (signature, key or "", hits) if own == shown else None
 
 
 def _quote(record: KBRecord, sources: Registry) -> tuple[str, str] | None:

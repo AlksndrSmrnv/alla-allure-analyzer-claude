@@ -90,6 +90,11 @@ _SECTIONS = {
     "название": "title",
     "признак": "fingerprint",
 }
+_FEEDBACK_SECTIONS = frozenset({"title", "fingerprint"})
+_ANALYSIS_ONLY_SECTIONS = frozenset({
+    "what", "observations", "missing", "consistency", "code", "kb", "note",
+})
+_EARLY_PROSE_SECTIONS = frozenset({"what", "cause", "observations", "missing", "consistency"})
 SECTION_TITLES = {
     "what": "ЧТО СЛОМАЛОСЬ",
     "cause": "ПРИЧИНА",
@@ -110,6 +115,10 @@ _CONSISTENCY_KINDS = (
     ("разные проблемы", "different"),
     ("недостаточно данных", "insufficient"),
 )
+# Перечисление вариантов в начале строки «СОГЛАСОВАННОСТЬ»: «одна причина | разные проблемы»,
+# «одна причина / недостаточно данных», «одна причина или разные проблемы».
+_CONSISTENCY_ENUM_RE = re.compile(r"^(?:[/\\|]|или\b)", re.IGNORECASE)
+_CONSISTENCY_EXPLAIN_RE = re.compile(r"^(?:[—–:.;(]|-(?=\s|$))")
 _NOTHING_MISSING = {"нет", "-", "—", "ничего", "всего хватает"}
 _HEADER_NAMES = "|".join(sorted(_SECTIONS, key=len, reverse=True))
 # Оформление и нумерация перед именем раздела («### », «- **», «1. **»), затем
@@ -197,19 +206,32 @@ class ClusterAnalysis:
     def consistency_kind(self) -> str | None:
         """``same`` | ``different`` | ``insufficient`` из «СОГЛАСОВАННОСТЬ»; иначе ``None``.
 
-        Выбор должен быть однозначным: упоминание двух вариантов (перечисление,
-        скопированный шаблон) или незаполненный заполнитель шаблона
+        Проверяется ведущий вариант в начале строки до «—» (или до конца строки), а не
+        подстроки внутри пояснения после «—». Перечисление вариантов в начале строки
+        (``|``, ``/``, ``или``, второй вариант до «—») или незаполненный заполнитель шаблона
         (``<чем отличаются примеры>``) — ``None``. Значения из данных вроде ``<200>`` или
         ``<Подтверждено>`` допустимы.
         """
         text = _one_line(self.consistency).lower()
-        mentioned = {kind for prefix, kind in _CONSISTENCY_KINDS if prefix in text}
-        if len(mentioned) != 1 or any(placeholder in text for placeholder in TEMPLATE_PLACEHOLDERS):
+        if not text or any(placeholder in text for placeholder in TEMPLATE_PLACEHOLDERS):
             return None
         head = text.lstrip("«\"'*_ ")
         for prefix, kind in _CONSISTENCY_KINDS:
-            if head.startswith(prefix):
+            if not head.startswith(prefix):
+                continue
+            after = head[len(prefix):].lstrip("»\"'*_ ")
+            if not after:
                 return kind
+            if _CONSISTENCY_ENUM_RE.match(after):
+                return None
+            if _CONSISTENCY_EXPLAIN_RE.match(after):
+                return kind
+            # Без разделителя пояснения («одна причина, разные проблемы» или «одна причина разные проблемы»)
+            # упоминание другого варианта считаем перечислением.
+            other_prefixes = [other for other, _k in _CONSISTENCY_KINDS if other != prefix]
+            if any(other in after for other in other_prefixes):
+                return None
+            return kind
         return None
 
     @property
@@ -304,7 +326,11 @@ def parse_analysis(text: str) -> ClusterAnalysis:
     analysis.what = _join(buckets["what"])
     analysis.cause = _join(buckets["cause"])
     analysis.fix = _join(buckets["fix"])
-    analysis.code = [line.strip(" -*") for line in buckets["code"] if line.strip(" -*")]
+    analysis.code = [
+        cleaned
+        for line in buckets["code"]
+        if (cleaned := line.strip(" -*\ufffd"))
+    ]
     analysis.category = detect_category(analysis.cause)
     analysis.kb_ref = _kb_ref(_join(buckets["kb"]))
     analysis.title = _one_line(_join(buckets["title"]))
@@ -391,10 +417,64 @@ def _match_header(
     key = _SECTIONS[match.group("name").lower()]
     if key in seen and key != "code":
         return None
+    # Разделы обратной связи («НАЗВАНИЕ», «ПРИЗНАК») не переключают разделы разбора кластера
+    # и не распознаются как невыделенная проза внутри другого раздела.
+    if key in _FEEDBACK_SECTIONS:
+        if seen & _ANALYSIS_ONLY_SECTIONS:
+            return None
+        if current is not None and not _is_styled_header(raw_line, match):
+            return None
     if current == "fix" and _is_plain_list_item(raw_line, match):
         return None
     rest = match.group("colon") if match.group("colon") is not None else match.group("dash")
-    return key, _BOLD_RE.sub("", rest or "").strip()
+    cleaned = _BOLD_RE.sub("", rest or "").strip()
+    # «Примечание: …» в прозе до «КАК ИСПРАВИТЬ» (или без выделения) не перехватывает раздел.
+    if key == "note":
+        if current is not None and "fix" not in seen:
+            return None
+        if current is not None and not _is_styled_header(raw_line, match) and not cleaned.lower().startswith(
+            "это запись отчёта"
+        ):
+            return None
+    # «Код: 500» и подобная проза внутри ЧТО СЛОМАЛОСЬ/ПРИЧИНА/… не переключают раздел на КОД.
+    if (
+        key == "code"
+        and current in _EARLY_PROSE_SECTIONS
+        and (not _is_styled_header(raw_line, match) or not cleaned or not _has_file_ref_syntax(cleaned))
+    ):
+        return None
+    # Внутри КАК ИСПРАВИТЬ невыделенная проза «Код: 500 означает …» без пути к файлу тоже
+    # остаётся текстом шагов (а выделенный «КОД: нет» или «Код: path/File.java:42» — раздел КОД).
+    if (
+        key == "code"
+        and current == "fix"
+        and not _is_styled_header(raw_line, match)
+        and (not cleaned or not _has_file_ref_syntax(cleaned))
+    ):
+        return None
+    return key, cleaned
+
+
+def _is_styled_header(raw_line: str, match: re.Match[str]) -> bool:
+    """Имя раздела написано ЗАГЛАВНЫМИ или выделено markdown-оформлением (``, **, #, __)."""
+    prefix = raw_line[: match.start("name")]
+    written = raw_line[match.start("name"): match.end("name")]
+    if written.isupper():
+        return True
+    stripped_prefix = _LIST_MARKER_RE.sub("", prefix, count=1)
+    return bool(re.search(r"[*_#]", stripped_prefix)) or bool(
+        re.match(r"[*_]", raw_line[match.end("name"):])
+    )
+
+
+def _has_file_ref_syntax(text: str) -> bool:
+    """В строке есть синтаксис пути к файлу (расширение или слеш), а не просто число вроде «500»."""
+    for quoted in _QUOTED_LOCATION_RE.finditer(text):
+        location = _LOCATION_RE.fullmatch(quoted.group("content"))
+        if location is not None and _looks_like_file_ref(location.group("path")):
+            return True
+    legacy = _PATH_RE.search(text)
+    return legacy is not None and _looks_like_file_ref(legacy.group("path"))
 
 
 def _is_plain_list_item(raw_line: str, match: re.Match[str]) -> bool:
@@ -402,11 +482,7 @@ def _is_plain_list_item(raw_line: str, match: re.Match[str]) -> bool:
     prefix = raw_line[: match.start("name")]
     if not _LIST_MARKER_RE.search(prefix):
         return False
-    written = raw_line[match.start("name"): match.end("name")]
-    emphasised = bool(re.search(r"[*_#]", _LIST_MARKER_RE.sub("", prefix, count=1))) or bool(
-        re.match(r"[*_]", raw_line[match.end("name"):])
-    )
-    return not (written.isupper() or emphasised)
+    return not _is_styled_header(raw_line, match)
 
 
 def parse_summary(analysis: ClusterAnalysis, observed: bool = False, examples: int = 1) -> str:
@@ -500,14 +576,19 @@ def validate_analysis(
         )
     if not analysis.fix:
         errors.append("нет раздела «КАК ИСПРАВИТЬ:» с шагами исправления")
+    code_errors = code_ref_errors(analysis, project_root)
     if observed:
         errors.extend(observation_errors(analysis, sources))
         if examples > 1:
             errors.extend(consistency_errors(analysis))
-        if log_not_found and "лог" not in analysis.missing_text.lower():
+        if (
+            log_not_found
+            and "лог" not in analysis.missing_text.lower()
+            and not _proven_without_service_log(analysis, project_root, sources, code_errors)
+        ):
             errors.append(LOG_NOT_FOUND_ERROR)
         errors.extend(category_errors(analysis, sources, exact_kb or {}))
-    errors.extend(code_ref_errors(analysis, project_root))
+    errors.extend(code_errors)
     if analysis.kb_ref and analysis.kb_ref not in offered_kb:
         offered = ", ".join(sorted(offered_kb)) or "в задании записей не было"
         errors.append(
@@ -531,6 +612,52 @@ CATEGORY_UNCONFIRMED_ERROR = (
 LOG_NOT_FOUND_ERROR = (
     "лог операции этого теста не найден (пометка в «Данных») — в «НЕ ХВАТАЕТ:» назови его: "
     "лог сервиса за время теста с записями его операции"
+)
+_ENV_EVIDENCE_RE = re.compile(
+    r"(?:\b(?:"
+    r"ConnectionRefused(?:Error)?|Connection\s+refused|ECONNREFUSED"
+    r"|ConnectException|ConnectTimeout(?:Error)?|Connection\s+reset|ConnectionReset(?:Error)?|ECONNRESET"
+    r"|UnknownHostException|Name\s+or\s+service\s+not\s+known|Could\s+not\s+resolve\s+host"
+    r"|ENOTFOUND|EAI_AGAIN|NXDOMAIN|DNS"
+    r"|NoRouteToHost(?:Exception)?|No\s+route\s+to\s+host|Network\s+is\s+unreachable|ENETUNREACH"
+    r"|SSLHandshakeException|CertPathBuilderException|CERTIFICATE_VERIFY_FAILED"
+    r"|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout"
+    r")\b|(?<![.\d-])(?:502|503|504)(?![.\d-])"
+    r"(?!\s*(?:ms|s|sec|bytes?|kb|mb|rows?|items?|шт|мс|сек)\b))",
+    re.IGNORECASE,
+)
+_HTTP_META_STRIP_RE = re.compile(
+    r"(?:"
+    r"^\s*корреляция\s*:[^\n]*"
+    r"|\bкорреляция\s*:[^\n]*"
+    r"|https?://[^\s\"'<>]+"
+    r"|(?:^|(?<=[\s\"'«(\[]))/[^\s\"'»)\]>]+"
+    r"|\b(?:X-[A-Za-z0-9-]+|Content-Type|Content-Length|Accept|Host|User-Agent|Date|Server"
+    r"|Via|Cache-Control|Connection|Authorization|operUID|rqUID|traceId|trace_id|spanId"
+    r"|requestId|request_id|correlationId|correlation_id)\b\s*[:=]\s*[^\s,;\"'<>]+"
+    r"(?:;\s*charset=[^\s,;\"'<>]+)?"
+    r"|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+_GENERIC_HTTP_NOISE_RE = re.compile(
+    r"\b(?:"
+    r"http(?:/\d(?:\.\d)?)?|статус|status(?:[_-]?code)?|code|код(?:\s+ответа)?"
+    r"|error|message|response|body|request|url|uri|method|метод|запрос|ответ|тело"
+    r"|on|for|with|from|to"
+    r"|internal\s+server\s+error|bad\s+request|unauthorized|forbidden|not\s+found"
+    r"|method\s+not\s+allowed|request\s+timeout|conflict|gone|unprocessable\s+(?:entity|content)"
+    r"|too\s+many\s+requests|bad\s+gateway|service\s+unavailable|gateway\s+timeout"
+    r"|server\s+error|client\s+error|unknown\s+error"
+    r"|[1-5]\d\d"
+    r")\b",
+    re.IGNORECASE,
+)
+_EMBEDDED_HTTP_BODY_RE = re.compile(
+    r'(?:[{,]\s*"(?:error|errorCode|error_code|errorMessage|error_message|errCode|err_code'
+    r'|message|detail|details|reason|faultstring|description)"\s*:'
+    r'|<faultstring>|<errorMessage>|\b(?:response\s+body|тело\s+ответа)\s*:)',
+    re.IGNORECASE,
 )
 MIN_QUOTE_CHARS = 8  # значимых символов (буквы и цифры) в цитате наблюдения
 _ELLIPSIS_RE = re.compile(r"…|\.{3,}")
@@ -603,6 +730,65 @@ def quotes_checked_source(analysis: ClusterAnalysis, sources: dict[str, dict[str
     return False
 
 
+def _has_http_error_details(quote: str) -> bool:
+    """В цитате ответа HTTP есть осмысленные детали ошибки, а не только голый код/запрос/метаданные."""
+    stripped = _HTTP_META_STRIP_RE.sub(" ", quote)
+    remainder = _GENERIC_HTTP_NOISE_RE.sub(" ", stripped)
+    return sum(char.isalnum() for char in remainder) >= 4
+
+
+def _verified_observations(
+    analysis: ClusterAnalysis,
+    sources: dict[str, dict[str, Any]] | None,
+) -> list[tuple[Observation, dict[str, Any]]]:
+    """Сверенные не-изображения из НАБЛЮДЕНИЙ: цитата достаточной длины и найдена в своём куске."""
+    if sources is None:
+        return []
+    result: list[tuple[Observation, dict[str, Any]]] = []
+    for obs in analysis.observations:
+        record = sources.get(obs.source_id)
+        if record is None or record.get("kind") == "image":
+            continue
+        significant = sum(char.isalnum() for part in quote_parts(obs.quote) for char in part)
+        if significant < MIN_QUOTE_CHARS:
+            continue
+        if quote_found(obs.quote, str(record.get("text") or "")):
+            result.append((obs, record))
+    return result
+
+
+def _proven_without_service_log(
+    analysis: ClusterAnalysis,
+    project_root: Path,
+    sources: dict[str, dict[str, Any]] | None,
+    code_errors: list[str],
+) -> bool:
+    """Причина уже доказана данными без лога сервиса — требовать «лог» в НЕ ХВАТАЕТ не нужно."""
+    category = analysis.category
+    if category in (None, "неизвестно"):
+        return False
+    if category == "тест":
+        return not code_errors and bool(code_locations(analysis, project_root))
+    verified = _verified_observations(analysis, sources)
+    if category == "окружение":
+        return any(_ENV_EVIDENCE_RE.search(obs.quote) for obs, _record in verified)
+    if category in SERVICE_FAULT_CATEGORIES:
+        for obs, record in verified:
+            if (
+                record.get("kind") == "log"
+                and record.get("section") == "HTTP"
+                and _has_http_error_details(obs.quote)
+            ):
+                return True
+            if (
+                record.get("kind") in ("message", "trace")
+                and _EMBEDDED_HTTP_BODY_RE.search(obs.quote)
+                and _has_http_error_details(obs.quote)
+            ):
+                return True
+    return False
+
+
 def category_errors(
     analysis: ClusterAnalysis,
     sources: dict[str, dict[str, Any]] | None,
@@ -633,11 +819,17 @@ def consistency_errors(analysis: ClusterAnalysis) -> list[str]:
         return [f"в данных несколько примеров — добавь «СОГЛАСОВАННОСТЬ:» {options}"]
     if analysis.consistency_kind is None:
         text = _one_line(analysis.consistency).lower()
-        found = [f"«{prefix}»" for prefix, _kind in _CONSISTENCY_KINDS if prefix in text]
-        hint = (f" (в строке есть {' и '.join(found)}: слова других вариантов не пиши и в "
-                "пояснении после «—»)" if len(found) > 1 else "")
-        return [f"в «СОГЛАСОВАННОСТЬ:» выбери ровно один вариант, без перечисления и шаблонных "
-                f"заполнителей в <…>{hint}: {options}"]
+        leading = re.split(r"\s*[—–]\s*", text, maxsplit=1)[0]
+        found = [f"«{prefix}»" for prefix, _kind in _CONSISTENCY_KINDS if prefix in leading]
+        hint = (
+            f" (в начале строки перечислены {' и '.join(found)})"
+            if len(found) > 1
+            else ""
+        )
+        return [(
+            f"в «СОГЛАСОВАННОСТЬ:» выбери ровно один вариант, без перечисления и шаблонных "
+            f"заполнителей в <…>{hint}: {options}"
+        )]
     if analysis.consistency_kind == "different" and len(analysis.consistency_detail) < 10:
         return ["в «СОГЛАСОВАННОСТЬ: разные проблемы — …» после «—» назови, чем отличаются примеры"]
     return []
@@ -782,18 +974,20 @@ def code_locations(analysis: ClusterAnalysis, project_root: Path) -> list[tuple[
 
 
 def code_ref_errors(analysis: ClusterAnalysis, project_root: Path) -> list[str]:
-    """Проблемы ссылок из раздела КОД: нет файла в проекте или строка вне файла."""
+    """Проблемы ссылок из раздела КОД: нет файла в проекте, нет пути к файлу или строка вне файла."""
     errors: list[str] = []
     root = project_root.resolve()
     for line in analysis.code:
         location = _code_location(line, root)
-        if location is None:
+        if location is None or not _looks_like_file_ref(location[0]):
+            errors.append(
+                f"в «КОД:» строка «{_clip(line, 80)}» не содержит пути к файлу проекта — "
+                "укажи <путь от корня проекта>:<строка> или удали строку КОД"
+            )
             continue
         raw, number = location
         raw = raw.replace("\\", "/")
         suffix = PurePath(raw).suffix.lower()
-        if not _looks_like_file_ref(raw):
-            continue  # похоже на вызов метода (orderApi.create), а не на файл
         candidate = Path(raw)
         path = candidate if candidate.is_absolute() else root / candidate
         try:

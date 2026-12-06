@@ -227,7 +227,10 @@ def test_validate_code_paths(tmp_path: Path) -> None:
     assert validate_analysis(ok, tmp_path) == []
 
     method_only = parse_analysis(base + "КОД: вызов orderApi.create в шаге\n")
-    assert validate_analysis(method_only, tmp_path) == []
+    assert any("не содержит пути к файлу проекта" in error for error in validate_analysis(method_only, tmp_path))
+
+    placeholder = parse_analysis(base + "КОД: нет\n")
+    assert any("не содержит пути к файлу проекта" in error for error in validate_analysis(placeholder, tmp_path))
 
     missing = parse_analysis(base + "КОД: tests/test_gone.py:3 — нет файла\n")
     assert any("tests/test_gone.py" in error for error in validate_analysis(missing, tmp_path))

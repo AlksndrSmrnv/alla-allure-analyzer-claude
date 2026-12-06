@@ -195,8 +195,11 @@ def test_example_trace_keeps_the_message_within_its_share(trace: str) -> None:
 
 
 def test_words_of_another_option_are_named_in_the_error() -> None:
-    errors = _errors("СОГЛАСОВАННОСТЬ: разные проблемы — у createOrder одна причина (пул БД), "
-                     "у createPromoOrder другая\n")
+    # В пояснении после «—» слова других вариантов допустимы (это свободный текст).
+    assert _errors("СОГЛАСОВАННОСТЬ: разные проблемы — у createOrder одна причина (пул БД), "
+                   "у createPromoOrder другая\n") == []
+    # Перечисление вариантов в начале строки до «—» по-прежнему отклоняется.
+    errors = _errors("СОГЛАСОВАННОСТЬ: одна причина | разные проблемы — у createOrder пул БД\n")
     assert any("«одна причина» и «разные проблемы»" in error for error in errors), errors
 
 

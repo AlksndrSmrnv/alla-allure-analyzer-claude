@@ -29,11 +29,11 @@ from typing import Any
 from alla_core.models.clustering import FailureCluster
 from alla_core.models.testops import FailedTestSummary
 from alla_core.utils.text_normalization import canonicalize_kb_error_example, normalize_text
+
 from alla_skill_lib import workspace as ws
 from alla_skill_lib.code_hints import SKIP_DIRS
-from alla_skill_lib.signature import SIGNATURE_VERSION
+from alla_skill_lib.signature import SIGNATURE_VERSION, cluster_sources, is_symptom_exception
 from alla_skill_lib.signature import cluster_signature as cluster_signature
-from alla_skill_lib.signature import cluster_sources
 
 KB_DIRNAME = "alla-kb"
 MAX_MATCHES = 3
@@ -46,6 +46,42 @@ KB_TO_CATEGORY = {value: key for key, value in CATEGORY_TO_KB.items()}
 
 _ID_RE = re.compile(r"^[a-z0-9_]{1,100}$")
 _NUMBER_RE = re.compile(r"\b\d+\b|<NUM>")
+# Значимые HTTP-статусы и структурированные коды ошибок сохраняются при нормализации
+# признаков, чтобы «expected <200> but was <500>» не совпадало с «<201>» / «<404>»,
+# а «errorCode=6» — с «errorCode=12».
+_HTTP_STATUS_CODES = r"(?:20[0124]|30[12478]|40[01234589]|41[0235]|42[2349]|50[012347])"
+_HTTP_STATUS_UNIT_GUARD = (
+    r"(?!\s*(?:ms|s|sec|secs|seconds|min|mins|minutes|h|hours|bytes?|kb|mb|gb"
+    r"|items?|rows?|records?|elements?|entries|attempts?|retries|times|шт|мс|сек)\b)"
+)
+_HTTP_STATUS_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\bhttp(?:/\d(?:\.\d)?)?(?:\s+(?:status(?:\s+code)?|статус))?"
+    r"|\b(?:http[_-]?status|status(?:[_-]?code)?|response[_-]?code|статус|код\s+ответа)"
+    r"|\b(?:expected|actual|but\s+was|was|got|received|returned|responded(?:\s+with)?"
+    r"|ожидал(?:ось|ся)?|получен[оа]?)"
+    r"(?:\s+(?:is|to\s+be|status(?:\s+code)?))?"
+    r"|->|[!=]="
+    r")[\s:=<>\"'«(\[]*"
+    rf"(?<![.\d-])(?P<val>{_HTTP_STATUS_CODES})(?![.\d-]){_HTTP_STATUS_UNIT_GUARD}",
+    re.IGNORECASE,
+)
+_HTTP_STATUS_SUFFIX_RE = re.compile(
+    rf"(?<![.\d-])(?P<val>{_HTTP_STATUS_CODES})(?![.\d-])"
+    r"(?=\s*(?:[!=]=|"
+    r"(?:OK|Created|Accepted|No Content|Moved Permanently|Found|Not Modified|"
+    r"Bad Request|Unauthorized|Forbidden|Not Found|Method Not Allowed|Request Timeout|"
+    r"Conflict|Gone|Precondition Failed|Payload Too Large|Unsupported Media Type|"
+    r"Unprocessable (?:Entity|Content)|Too Many Requests|"
+    r"Internal Server Error|Not Implemented|Bad Gateway|Service Unavailable|Gateway Timeout)\b))",
+    re.IGNORECASE,
+)
+_STRUCTURED_CODE_RE = re.compile(
+    r"\b(?:error[_-]?code|err[_-]?code|result[_-]?code|return[_-]?code|response[_-]?code"
+    r"|status[_-]?code|http[_-]?status|fault[_-]?code|exit[_-]?code|errno|rc|code)"
+    r"\b[\"']?\s*(?:=|:)\s*[\"']?(?P<val>-?\d{1,6})\b",
+    re.IGNORECASE,
+)
 _TRUNCATION_MARKERS = ("...[обрезано]", "[…]", "…")
 # Секрет как ключ со значением: password=…, "access_token": "…" (кавычка между
 # ключом и разделителем), Authorization: …, «Bearer <значение>», JWT, пароль в
@@ -76,7 +112,41 @@ _FRAME_RE = re.compile(r"^\s*(?:at\s|File\s\"|\.\.\.\s*\d+\s+more)")
 _GENERIC_MESSAGE_RE = re.compile(
     r"expected|but was|assertionerror|assertion failed|ожидал|не равно", re.IGNORECASE
 )
-_LOG_ERROR_RE = re.compile(r"\b(?:ERROR|FATAL|SEVERE)\b|[\w.$]+(?:Exception|Error)\b")
+_SYMPTOM_MESSAGE_RE = re.compile(
+    r"\b(?:"
+    r"HttpServerErrorException|HttpClientErrorException|HttpStatusCodeException"
+    r"|UnknownHttpStatusCodeException|RestClientResponseException|RestClientException"
+    r"|WebClientResponseException|HTTPStatusError|HTTPError|FeignException"
+    r"|SocketTimeoutException|HttpTimeoutException|ConnectTimeout(?:Error)?"
+    r"|ReadTimeout(?:Error)?|TimeoutException|TimeoutError"
+    r"|SocketException|ServerDisconnectedError|RemoteProtocolError"
+    r"|RemoteDisconnected|ConnectionResetError|ClientResponseError|AxiosError"
+    r")\b",
+)
+_CAUSED_BY_LOG_RE = re.compile(r"^\s*Caused by:\s*\S")
+_STRONG_LOG_ERROR_RE = re.compile(
+    r"\b(?:ERROR|FATAL|SEVERE|PANIC|CRITICAL)\b"
+    r"|[\w.$]+(?:Exception|Error)\b"
+    r'|"(?:level|loglevel|log\.level|levelname|lvl|severity)"\s*:\s*"(?:error|fatal|critical|panic|severe|err)"'
+    r"|(?i:\bfail:)",
+)
+_BENIGN_CODE_SENTINELS = r"(?:0+|none|null|nil|ok|success|na|n/a|false)"
+_ERROR_CODE_LOG_RE = re.compile(
+    rf'"(?:errorCode|error_code|errCode|err_code|faultCode)"\s*:\s*'
+    rf'(?:"(?!\s*(?:{_BENIGN_CODE_SENTINELS})?\s*")[^"]+"|-?0*[1-9]\d*\b)'
+    rf"|\b(?:errorCode|error_code|errCode|err_code|faultCode)\s*=\s*"
+    rf'(?:"(?!\s*(?:{_BENIGN_CODE_SENTINELS})?\s*")[^"]+"'
+    rf"|-?0*[1-9]\d*\b"
+    rf"|(?!{_BENIGN_CODE_SENTINELS}(?:$|[\s,;)\]}}]))[A-Za-z][\w.-]+)",
+    re.IGNORECASE,
+)
+_LOG_ERROR_RE = re.compile(
+    f"{_STRONG_LOG_ERROR_RE.pattern}|{_ERROR_CODE_LOG_RE.pattern}",
+)
+_LOG_META_LINE_RE = re.compile(r"^(?:--- \[|\[строк[аи] \d+|\[… )")
+_LEADING_TS_PREFIX_RE = re.compile(
+    r"^\s*\d{4}[-/.]\d{2}[-/.]\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?\s+"
+)
 _CONFLICT_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
 _TRANSLIT = dict(zip(
     "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
@@ -134,10 +204,66 @@ def cluster_evidence(
     return cluster_sources(cluster, tests_by_id)
 
 
+def _marker_tag(index: int) -> str:
+    """Буквенный маркер без цифр и пробелов — не затрагивается нормализацией чисел и дат."""
+    chars: list[str] = []
+    n = index + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("a") + rem))
+    return f"\ue000fp{''.join(reversed(chars))}\ue001"
+
+
+def _protect_codes(text: str, *, include_http: bool) -> tuple[str, dict[str, str]]:
+    """Защитить значимые числовые коды (HTTP-статусы и структурированные коды ошибок)
+    от замены на ``<NUM>`` / ``<#>``."""
+    patterns = (
+        (_STRUCTURED_CODE_RE, _HTTP_STATUS_PREFIX_RE, _HTTP_STATUS_SUFFIX_RE)
+        if include_http
+        else (_STRUCTURED_CODE_RE,)
+    )
+    spans: list[tuple[int, int]] = []
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            spans.append(match.span("val"))
+    if not spans:
+        return text, {}
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            continue
+        merged.append((start, end))
+    replacements: dict[str, str] = {}
+    parts: list[str] = []
+    cursor = 0
+    for idx, (start, end) in enumerate(merged):
+        parts.append(text[cursor:start])
+        token = _marker_tag(idx)
+        replacements[token] = text[start:end]
+        parts.append(token)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts), replacements
+
+
+def _restore_codes(text: str, replacements: dict[str, str]) -> str:
+    for token, value in replacements.items():
+        text = text.replace(token, value)
+    return text
+
+
 def normalize_fp(text: str) -> str:
-    """Нормализация для признаков: без ID/времени/чисел, пробелы схлопнуты."""
-    text = normalize_text(text.replace("\r\n", "\n").replace("\r", "\n"))
-    return " ".join(_NUMBER_RE.sub("<#>", _EMAIL_RE.sub("<EMAIL>", text)).split())
+    """Нормализация для признаков: без ID/времени/волатильных чисел, пробелы схлопнуты.
+
+    Значимые HTTP-статусы (в HTTP/status/expected-actual контексте) и структурированные коды
+    ошибок (``errorCode=6``, ``"errorCode": 12``, ``code=4013``) сохраняются.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    protected, replacements = _protect_codes(normalized, include_http=True)
+    protected = normalize_text(protected)
+    protected = _NUMBER_RE.sub("<#>", _EMAIL_RE.sub("<EMAIL>", protected))
+    return " ".join(_restore_codes(protected, replacements).split())
 
 
 def store_fingerprint(fingerprint: str) -> str:
@@ -146,9 +272,13 @@ def store_fingerprint(fingerprint: str) -> str:
     ``alla-kb/`` коммитится, а в тексте ошибки бывают UUID, e-mail и другие
     данные конкретного прогона. Сравнение нормализует обе стороны, поэтому
     сохранённая нормализованная строка совпадает так же, как исходная.
+    Структурированные коды ошибок (например ``code=4013``) сохраняются.
     """
-    text = canonicalize_kb_error_example("\n".join(fingerprint_lines(fingerprint)))
-    return _EMAIL_RE.sub("<EMAIL>", text)
+    raw = "\n".join(fingerprint_lines(fingerprint))
+    protected, replacements = _protect_codes(raw, include_http=False)
+    text = canonicalize_kb_error_example(protected)
+    text = _EMAIL_RE.sub("<EMAIL>", text)
+    return _restore_codes(text, replacements)
 
 
 def fingerprint_lines(fingerprint: str) -> list[str]:
@@ -183,23 +313,59 @@ def secret_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if _SECRET_RE.search(line)]
 
 
+def _pick_log_error_line(log: str) -> str:
+    """Выбрать строку ошибки из лога: предпочитает самый глубокий ``Caused by:``, затем явные
+    строки ошибок (ERROR/FATAL/PANIC/JSON level error/fail:/Exception), затем INFO ``errorCode``."""
+    caused_by = ""
+    strong = ""
+    error_code = ""
+    for line in log.splitlines():
+        stripped = line.strip()
+        if not stripped or _LOG_META_LINE_RE.match(stripped):
+            continue
+        if _CAUSED_BY_LOG_RE.match(line):
+            caused_by = _cut(stripped)
+            continue
+        if not strong:
+            match = _STRONG_LOG_ERROR_RE.search(line)
+            if match:
+                strong = _cut(stripped if stripped.startswith("{") else line[match.start():].strip())
+                continue
+        if not error_code:
+            match = _ERROR_CODE_LOG_RE.search(line)
+            if match:
+                if stripped.startswith("{"):
+                    error_code = _cut(stripped)
+                else:
+                    tail = line[match.start():].strip()
+                    if len(tail) >= 24:
+                        error_code = _cut(tail)
+                    else:
+                        without_ts = _LEADING_TS_PREFIX_RE.sub("", stripped)
+                        error_code = _cut(without_ts or stripped)
+    return caused_by or strong or error_code
+
+
 def default_fingerprint(message: str, trace: str, log: str) -> str:
-    """Признак по умолчанию: первая строка ошибки, для общих assertion — плюс строка лога."""
+    """Признак по умолчанию: первая строка ошибки, для общих assertion и клиентских
+    симптомов-исключений — плюс строка лога."""
     first = _first_line(message) or next(
         (line.strip() for line in trace.splitlines() if line.strip() and not _FRAME_RE.match(line)),
         "",
     )
     first = _cut(first)
     lines = [first] if first else []
-    generic = not first or len(first) < 40 or bool(_GENERIC_MESSAGE_RE.search(first))
+    generic = (
+        not first
+        or len(first) < 40
+        or bool(_GENERIC_MESSAGE_RE.search(first))
+        or bool(_SYMPTOM_MESSAGE_RE.search(first))
+        or is_symptom_exception(trace)
+    )
     if generic and log:
-        for line in log.splitlines():
-            if line.startswith("--- ["):
-                continue
-            match = _LOG_ERROR_RE.search(line)
-            if match:
-                lines.append(_cut(line[match.start():].strip()))
-                break
+        log_line = _pick_log_error_line(log)
+        if log_line:
+            lines.append(log_line)
     return "\n".join(line for line in lines if line)
 
 

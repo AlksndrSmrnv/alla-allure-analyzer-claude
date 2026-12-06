@@ -127,12 +127,20 @@ def test_same_exception_with_other_errors_in_the_log_is_left_to_the_model() -> N
     npe_only, npe_tests = _cluster(client, client, logs=(npe, npe))
     assert cluster_signature(npe_only, npe_tests) == cluster_signature(same, same_tests)
     assert _decide(npe_only, npe_tests, [record], _sources(client)) is None
-    # Тест без своего лога ничего не опровергает: лог кластера — у другого теста.
+    # Когда авторазбор опирается на сервисный лог (log_digest != "none"), участник без
+    # собственного лога не получает запись молча — однородность группы проверяет модель.
     partial, partial_tests = _cluster(client, client, logs=("", pool))
     assert log_errors_digest(cluster_log_errors(partial, partial_tests)) == pool_log
     assert _decide(partial, partial_tests, [_record(cluster_signature(partial, partial_tests),
                                                     error_example="submit failed",
                                                     confirmed_logs=[pool_log])],
+                   _sources(client)) is None
+    # Если у самого кластера ошибок в логе нет (NO_LOG_ERRORS), пустые логи участников совпадают.
+    no_logs, no_log_tests = _cluster(client, client, logs=("", ""))
+    assert log_errors_digest(cluster_log_errors(no_logs, no_log_tests)) == NO_LOG_ERRORS
+    assert _decide(no_logs, no_log_tests, [_record(cluster_signature(no_logs, no_log_tests),
+                                                   error_example="submit failed",
+                                                   confirmed_logs=[NO_LOG_ERRORS])],
                    _sources(client))
 
 

@@ -141,8 +141,10 @@ _MISSING_NOTE = (
     "При категории «неизвестно» — обязательно по существу."
 )
 _LOG_NOT_FOUND_MISSING = (
-    " Лог операции не найден — назови его в «НЕ ХВАТАЕТ» («нет» тут не подходит): лог "
-    "сервиса за время теста с id из «Операция теста», если он есть."
+    " Лог операции не найден — назови его в «НЕ ХВАТАЕТ» («нет» тут не подходит, "
+    "кроме случаев, когда причина уже доказана кодом теста, сетевой ошибкой/502–504 "
+    "или деталями тела HTTP-ответа): лог сервиса за время теста с id из «Операция "
+    "теста», если он есть."
 )
 CONSISTENCY_LINE = (
     "СОГЛАСОВАННОСТЬ: одна причина | разные проблемы — <чем отличаются примеры> | "
@@ -151,8 +153,8 @@ CONSISTENCY_LINE = (
 _CONSISTENCY_NOTE = (
     "СОГЛАСОВАННОСТЬ — в данных несколько примеров, сравни их: «одна причина» — ошибки "
     "всех примеров сводятся к одной; «разные проблемы — …» — разные ошибки (отсутствие "
-    "лога у части примеров само по себе не отличие), после «—» назови отличие без слов "
-    "других вариантов; «недостаточно данных» — сравнить нечем. При «разные проблемы» "
+    "лога у части примеров само по себе не отличие), после «—» назови отличие; "
+    "«недостаточно данных» — сравнить нечем. При «разные проблемы» "
     "в ПРИЧИНЕ одной строкой назови причину каждого примера (не выдавай одну из них за "
     "причину всей группы); категория — общая или по первому примеру; в КАК ИСПРАВИТЬ — "
     "шаг на каждую причину. Наблюдения — из любого примера, с id его куска; при «такое "
@@ -193,6 +195,8 @@ _FRAME_RE = re.compile(
     r")"
 )
 _CAUSED_BY_RE = re.compile(r"^\s*Caused by:")
+_SUPPRESSED_RE = re.compile(r"^\s*Suppressed:")
+_MORE_RE = re.compile(r"^\s*\.\.\.\s*\d+\s+(?:more|common frames omitted)\b")
 _JAVA_FRAMEWORK_PREFIXES = (
     "java.", "javax.", "jdk.", "sun.", "com.sun.", "kotlin.", "kotlinx.", "scala.",
     "groovy.", "org.codehaus.groovy.", "org.junit.", "junit.", "org.testng.",
@@ -309,23 +313,49 @@ def has_evidence(cluster: FailureCluster, log_snippet: str | None) -> bool:
 
 
 def project_frames(trace: str | None, limit: int = MAX_FRAME_LINES) -> list[str]:
-    """Кадры стека из кода проекта (без JDK, фреймворков и библиотек) и ``Caused by``."""
-    if not trace:
+    """Кадры стека из кода проекта (без JDK, фреймворков и библиотек) и ``Caused by``.
+
+    Не обрезает цепочку ``Caused by`` сверху вниз по ``limit``: при превышении лимита
+    всегда сохраняет все строки ``Caused by`` (как минимум самую глубокую первопричину)
+    и первые кадры самого глубокого ``Caused by``, затем верхние кадры проекта в порядке
+    трейса.
+    """
+    if not trace or limit <= 0:
         return []
-    result: list[str] = []
+    entries: list[tuple[str, bool]] = []
     for raw in trace.splitlines():
         line = raw.rstrip()
         if _CAUSED_BY_RE.match(line):
-            result.append(line.strip()[:300])
+            text = line.strip()[:300]
+            is_cause = True
         elif _FRAME_RE.match(line) and not _is_framework_frame(line):
-            result.append(line.strip())
-        if len(result) >= limit:
+            text = line.strip()
+            is_cause = False
+        else:
+            continue
+        if not entries or entries[-1][0] != text:
+            entries.append((text, is_cause))
+    if len(entries) <= limit:
+        return [text for text, _is_cause in entries]
+
+    cause_indices = [idx for idx, (_text, is_cause) in enumerate(entries) if is_cause]
+    if len(cause_indices) >= limit:
+        return [entries[idx][0] for idx in cause_indices[-limit:]]
+
+    selected: set[int] = set(cause_indices)
+    # Резервируем кадры проекта самого глубокого Caused by, чтобы не потерять место первопричины.
+    if cause_indices:
+        last_cause = cause_indices[-1]
+        inner_frames = [idx for idx in range(last_cause + 1, len(entries))
+                        if idx not in selected]
+        inner_quota = min(len(inner_frames), max(1, (limit - len(selected)) // 4))
+        for idx in inner_frames[:inner_quota]:
+            selected.add(idx)
+    for idx in range(len(entries)):
+        if len(selected) >= limit:
             break
-    deduped: list[str] = []
-    for line in result:
-        if not deduped or deduped[-1] != line:
-            deduped.append(line)
-    return deduped
+        selected.add(idx)
+    return [entries[idx][0] for idx in sorted(selected)]
 
 
 _PY_CHAIN_RE = re.compile(
@@ -384,6 +414,184 @@ def _python_traceback_summary(lines: list[str]) -> tuple[list[str], list[str], l
     return lines[:1], chain, final_tail
 
 
+@dataclass
+class _JvmCausedBySection:
+    """Звено ``Caused by:`` в JVM-трейсе: заголовок, продолжение сообщения и кадры проекта."""
+
+    header: str
+    details: list[str] = field(default_factory=list)
+    frames: list[str] = field(default_factory=list)
+    suppressed: bool = False
+
+
+def _parse_jvm_sections(
+    lines: list[str],
+    first_frame: int,
+) -> tuple[list[str], list[_JvmCausedBySection]]:
+    """Разобрать хвост JVM-трейса (после ``first_frame``) на внешние кадры и звенья ``Caused by``."""
+    outer_frames: list[str] = []
+    sections: list[_JvmCausedBySection] = []
+    current: _JvmCausedBySection | None = None
+    in_message = False
+    suppressed_indent: int | None = None
+
+    def _append_frame(target: list[str], frame_line: str) -> None:
+        formatted = f"\t{frame_line.strip()}"
+        if not target or target[-1] != formatted:
+            target.append(formatted)
+
+    for raw in lines[first_frame:]:
+        indent = len(raw) - len(raw.lstrip())
+        if suppressed_indent is not None and _CAUSED_BY_RE.match(raw) and indent < suppressed_indent:
+            suppressed_indent = None
+        if _SUPPRESSED_RE.match(raw):
+            if suppressed_indent is None or indent < suppressed_indent:
+                suppressed_indent = indent
+            in_message = False
+            continue
+        if _CAUSED_BY_RE.match(raw):
+            current = _JvmCausedBySection(
+                header=raw.strip(),
+                suppressed=suppressed_indent is not None,
+            )
+            sections.append(current)
+            in_message = True
+            continue
+        if _FRAME_RE.match(raw):
+            in_message = False
+            if not _is_framework_frame(raw):
+                _append_frame(current.frames if current is not None else outer_frames, raw)
+            continue
+        if _MORE_RE.match(raw):
+            in_message = False
+            continue
+        if in_message and current is not None:
+            current.details.append(raw)
+    return outer_frames, sections
+
+
+def _clip_lines_to_budget(lines: list[str], budget: int) -> list[str]:
+    """Уместить список строк в ``budget`` символов (минимум первая строка с обрезкой)."""
+    if budget <= 0 or not lines:
+        return []
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        sep = 1 if kept else 0
+        if used + sep + len(line) <= budget:
+            kept.append(line)
+            used += sep + len(line)
+            continue
+        remaining = budget - used - sep
+        if not kept and remaining > 0:
+            kept.append(line[:remaining])
+        break
+    return kept
+
+
+def _compact_jvm_caused_by(
+    head: list[str],
+    outer_frames: list[str],
+    sections: list[_JvmCausedBySection],
+    budget: int | None,
+) -> str:
+    """Собрать сжатый JVM-трейс, гарантируя сохранение самого глубокого ``Caused by`` и его
+    многострочных деталей в пределах ``budget``."""
+    main_indices = [idx for idx, sec in enumerate(sections) if not sec.suppressed]
+    root_idx = main_indices[-1] if main_indices else len(sections) - 1
+
+    if budget is None:
+        out = list(head)
+        out.extend(outer_frames)
+        for sec in sections:
+            out.append(sec.header)
+            out.extend(sec.details)
+            out.extend(sec.frames)
+        return "\n".join(out)
+
+    root = sections[root_idx]
+    root_block = [root.header, *root.details]
+    head_text = "\n".join(head)
+    root_text = "\n".join(root_block)
+    if head_text and len(head_text) + 1 + len(root_text) <= budget:
+        kept_head = list(head)
+        kept_root = list(root_block)
+    elif not head_text:
+        kept_head = []
+        kept_root = _clip_lines_to_budget(root_block, budget)
+    else:
+        # Гарантируем сохранение первопричины, даже если внешнее сообщение очень длинное.
+        min_head = min(len(head[0]), max(1, budget // 3))
+        root_budget = max(1, budget - min_head - 1)
+        kept_root = _clip_lines_to_budget(root_block, root_budget)
+        root_len = len("\n".join(kept_root))
+        head_budget = max(0, budget - root_len - (1 if kept_root else 0))
+        kept_head = _clip_lines_to_budget(head, head_budget)
+
+    used = len("\n".join([*kept_head, *kept_root]))
+    kept_outer: list[str] = []
+    kept_mid_headers: dict[int, bool] = {}
+    kept_mid_details: dict[int, list[str]] = {idx: [] for idx in range(len(sections))}
+    kept_sec_frames: dict[int, list[str]] = {idx: [] for idx in range(len(sections))}
+
+    def _try_add(line: str) -> bool:
+        nonlocal used
+        sep = 1 if used > 0 else 0
+        if used + sep + len(line) > budget:
+            return False
+        used += sep + len(line)
+        return True
+
+    # 1. Промежуточные заголовки Caused by (без подавленных веток в первую очередь).
+    for idx in main_indices:
+        if idx == root_idx:
+            continue
+        if _try_add(sections[idx].header):
+            kept_mid_headers[idx] = True
+
+    # 2. Первый внешний кадр (обычно тест) и первый кадр первопричины.
+    outer_pos = 0
+    if outer_frames and _try_add(outer_frames[0]):
+        kept_outer.append(outer_frames[0])
+        outer_pos = 1
+    root_frame_pos = 0
+    if root.frames and _try_add(root.frames[0]):
+        kept_sec_frames[root_idx].append(root.frames[0])
+        root_frame_pos = 1
+
+    # 3. Оставшиеся кадры первопричины, затем детали промежуточных Caused by, затем остальные кадры.
+    for frame in root.frames[root_frame_pos:]:
+        if _try_add(frame):
+            kept_sec_frames[root_idx].append(frame)
+    for idx in main_indices:
+        if idx == root_idx or not kept_mid_headers.get(idx):
+            continue
+        for detail in sections[idx].details:
+            if _try_add(detail):
+                kept_mid_details[idx].append(detail)
+    for frame in outer_frames[outer_pos:]:
+        if _try_add(frame):
+            kept_outer.append(frame)
+    for idx in main_indices:
+        if idx == root_idx or not kept_mid_headers.get(idx):
+            continue
+        for frame in sections[idx].frames:
+            if _try_add(frame):
+                kept_sec_frames[idx].append(frame)
+
+    out = list(kept_head)
+    out.extend(kept_outer)
+    for idx, sec in enumerate(sections):
+        if idx == root_idx:
+            out.extend(kept_root)
+            out.extend(kept_sec_frames[idx])
+        elif kept_mid_headers.get(idx):
+            out.append(sec.header)
+            out.extend(kept_mid_details[idx])
+            out.extend(kept_sec_frames[idx])
+    return "\n".join(out)
+
+
 def short_trace(trace: str | None, budget: int | None = None) -> str | None:
     """Трейс без кадров JDK, фреймворков и библиотек: исключение, ``Caused by``, кадры проекта.
 
@@ -392,6 +600,8 @@ def short_trace(trace: str | None, budget: int | None = None) -> str | None:
     сохраняется целиком — все строки до первого кадра (expected/actual у AssertJ бывают на
     следующих строках, а другого сообщения у теста может не быть). У Python-трейса сообщение
     в конце, после кадров (при цепочке исключений сохраняются сообщения всех звеньев).
+    У JVM-цепочки ``Caused by`` сохраняется самое глубокое звено вместе с его многострочными
+    деталями сообщения в пределах ``budget``.
     ``budget`` — доля лимита примера: кадров берётся столько, сколько влезает рядом с
     сообщением, иначе обрезка с начала до доли отрезала бы сообщение Python.
     """
@@ -405,6 +615,10 @@ def short_trace(trace: str | None, budget: int | None = None) -> str | None:
         first_frame = next((index for index, line in enumerate(lines)
                             if _FRAME_RE.match(line) or _CAUSED_BY_RE.match(line)), len(lines))
         if first_frame == 0:
+            if _CAUSED_BY_RE.match(lines[0]):
+                outer_frames, sections = _parse_jvm_sections(lines, 0)
+                if sections:
+                    return _compact_jvm_caused_by([], outer_frames, sections, budget)
             # pytest --tb=short: кадры начинаются с первой строки, ошибка («E   …») — в конце.
             last = max((index for index, line in enumerate(lines) if _FRAME_RE.match(line)),
                        default=0)
@@ -417,6 +631,10 @@ def short_trace(trace: str | None, budget: int | None = None) -> str | None:
                 head, tail = lines[:1], []
         else:
             head, tail = lines[:first_frame], []
+            if any(_CAUSED_BY_RE.match(line) for line in lines[first_frame:]):
+                outer_frames, sections = _parse_jvm_sections(lines, first_frame)
+                if sections:
+                    return _compact_jvm_caused_by(head, outer_frames, sections, budget)
     shown = {line.strip() for line in [*head, *chain_lines, *tail]}
     frames = [line if _CAUSED_BY_RE.match(line) else f"\t{line}"
               for line in project_frames(trace) if line.strip() not in shown]
@@ -680,6 +898,17 @@ def build_cluster_task_with_sources(
                               tests_by_id=tests_by_id, images=shown_images,
                               has_hidden_log=has_hidden_log)
     log_test = _single_log_test(cluster, tests_by_id, log_snippet)
+    # Не смешиваем сообщение/операцию/log_note представителя с логом другого участника:
+    # показываем тест с логом отдельным примером со своими данными и операцией.
+    if log_test is not None and representative is not None and log_test is not representative:
+        return _examples_task(
+            cluster, [("typical", representative), ("log", log_test)], settings,
+            kb_matches=kb_matches, recurrence=recurrence, frames=frames, hints=hints,
+            head=(position, total, launch_id, answer_path, next_command),
+            tests_by_id=tests_by_id, images=shown_images,
+            has_hidden_log=has_hidden_log,
+            rep_fallback=(cluster.example_message, full_trace),
+        )
     if log_snippet:
         other_test = (log_test.name if log_test is not None and representative is not None
                       and log_test is not representative else "")
@@ -700,6 +929,9 @@ def build_cluster_task_with_sources(
         and len(raw_trace) > settings.llm_prompt_trace_max_chars
         else None
     )
+    owner = representative or log_test
+    # Если показан сервисный лог, пометка «лог операции не найден» противоречила бы данным.
+    note = None if has_service_log(log_snippet) else (log_note_for(owner) if owner else None)
     prompt = build_cluster_analysis_prompt(
         cluster,
         log_snippet=log_snippet,
@@ -713,8 +945,8 @@ def build_cluster_task_with_sources(
         log_test=log_test.name if log_test else None,
         message_test_id=representative.test_result_id if representative else None,
         log_test_id=log_test.test_result_id if log_test else None,
-        operation=representative.correlation_hint if representative else None,
-        log_note=log_note_for(representative) if representative else None,
+        operation=owner.correlation_hint if owner else None,
+        log_note=note,
         short_trace=compact_trace,
     )
     # Если длинный трейс заменён сжатым short_trace и все кадры проекта уже вошли в S2,
@@ -730,8 +962,7 @@ def build_cluster_task_with_sources(
         if all(frame.strip() in trace_lines for frame in frames):
             shown_frames = []
     evidence_chars = prompt.message_chars + prompt.trace_chars + prompt.log_chars
-    log_not_found = not _quotes_service_log(prompt) and representative is not None \
-        and log_note_for(representative) is not None
+    log_not_found = not _quotes_service_log(prompt) and note is not None
     task = build_task_text(
         has_symptom=_has_symptom(prompt),
         has_log=_quotes_service_log(prompt),
@@ -764,6 +995,7 @@ def _examples_task(
     tests_by_id: dict[int, FailedTestSummary],
     images: list[TaskImage],
     has_hidden_log: bool = False,
+    rep_fallback: tuple[str | None, str | None] = (None, None),
 ) -> ClusterTask:
     """Задание по нескольким примерам: у каждого свой блок данных и своя доля лимитов."""
     raw_logs = [
@@ -777,19 +1009,25 @@ def _examples_task(
         min(settings.llm_prompt_log_max_chars, DEFAULT_LOW_PRIORITY_LOG_MAX_CHARS),
     )
     low_line_shares = redistributed_shares([bool(log) for log in raw_logs])
-    trace_shares = redistributed_shares(
-        distinct_trace_flags([test.status_trace for _role, test in examples])
-    )
+    rep_msg, rep_trace = rep_fallback
+    effective_traces = [
+        test.status_trace or (rep_trace if test.test_result_id == cluster.representative_test_id else None)
+        for _role, test in examples
+    ]
+    trace_shares = redistributed_shares(distinct_trace_flags(effective_traces))
     prompt_examples: list[PromptExample] = []
     for index, (role, test) in enumerate(examples):
         log = raw_logs[index]
+        msg = test.status_message or (
+            rep_msg if test.test_result_id == cluster.representative_test_id else None
+        )
+        trace = effective_traces[index]
         if log:
             budget = max(1, log_budgets[index])
             low_budget = max(1, low_log_budgets[index])
             low_lines = max(12, int(DEFAULT_LOW_PRIORITY_LOG_MAX_LINES * low_line_shares[index]))
             error = (test.log_selection_error if test.log_selection_error is not None
-                     else selection_error_text(test.status_message, test.status_trace,
-                                               test.correlation_hint))
+                     else selection_error_text(msg, trace, test.correlation_hint))
             log = fit_log(
                 log, error, budget,
                 truncated=test.log_selection_truncated,
@@ -803,9 +1041,9 @@ def _examples_task(
         )
         prompt_examples.append(PromptExample(
             role=EXAMPLE_ROLES.get(role, role), test_result_id=test.test_result_id,
-            test_name=test.name, step=test.failed_step_path, message=test.status_message,
-            trace=test.status_trace, log=log,
-            short_trace=short_trace(test.status_trace, trace_budget) if trace_budget else None,
+            test_name=test.name, step=test.failed_step_path, message=msg,
+            trace=trace, log=log,
+            short_trace=short_trace(trace, trace_budget) if trace_budget else None,
             operation=test.correlation_hint, log_note=log_note_for(test),
         ))
     prompt = build_cluster_examples_prompt(
@@ -1040,8 +1278,10 @@ def build_task_text(
         *([CONSISTENCY_LINE] if examples > 1 else []),
         "КАК ИСПРАВИТЬ:",
         "1. <шаг>",
-        "КОД: <путь от корня проекта>:<строка> — <что там происходит>   (после шагов, "
-        "только если ты открывал код проекта и он подтвердил вывод; иначе не пиши)",
+        (
+            "КОД: <путь от корня проекта>:<строка> — <что там происходит>   (после шагов, "
+            "только если ты открывал код проекта и он подтвердил вывод; иначе не пиши)"
+        ),
     ]
     if has_kb:
         lines.append(KB_LINE_NOTE)

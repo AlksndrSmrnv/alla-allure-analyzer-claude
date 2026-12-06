@@ -44,11 +44,14 @@ def test_legacy_prose_method_and_basename_references_still_work(tmp_path: Path) 
     target.write_text("line\n" * 42, encoding="utf-8")
     assert _errors(tmp_path, "см. src/test/OrderTest.java:42") == []
     assert _errors(tmp_path, "OrderTest.java метод create") == []
-    assert _errors(tmp_path, "метод orderApi.create() падает") == []
+    errors = _errors(tmp_path, "метод orderApi.create() падает")
+    assert errors and "не содержит пути к файлу проекта" in errors[0]
 
 
 def test_quoted_fixture_in_method_call_is_not_treated_as_code_reference(tmp_path: Path) -> None:
-    assert _errors(tmp_path, 'orderApi.create("orders.json") — загрузка фикстуры') == []
+    errors = _errors(tmp_path, 'orderApi.create("orders.json") — загрузка фикстуры')
+    assert errors and "не содержит пути к файлу проекта" in errors[0]
+    assert "orders.json" not in errors[0] or "не найден в проекте" not in errors[0]
 
 
 def test_quoted_missing_path_is_reported_without_losing_its_prefix(tmp_path: Path) -> None:

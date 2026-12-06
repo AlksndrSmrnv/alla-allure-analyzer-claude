@@ -104,8 +104,11 @@ def default_launch(launch_id: int = 777) -> LaunchFixture:
         results=results,
         executions={101: [step], 102: [step]},
         details={108: {"id": 108, "name": "silent", "status": "failed"}},
-        attachments={101: [{"id": 9001, "name": "app.log", "type": "text/plain"}]},
-        contents={9001: APP_LOG.encode("utf-8")},
+        attachments={
+            101: [{"id": 9001, "name": "app.log", "type": "text/plain"}],
+            102: [{"id": 9002, "name": "app.log", "type": "text/plain"}],
+        },
+        contents={9001: APP_LOG.encode("utf-8"), 9002: APP_LOG.encode("utf-8")},
     )
 
 

@@ -26,7 +26,16 @@ paths:
   (Gradle/Maven) — `<модуль>/alla-kb/` (`kb_dir_for`, см. `skill-memory-modules.md`, «Модули»).
 - Узнавание: точно по сигнатуре `v<версия>:<hash>` (`confirmed_signatures` /
   `rejected_signatures`) или по короткому признаку `error_example` — все его строки есть в
-  данных кластера, без учёта чисел/ID/времени/e-mail; хранится нормализованным.
+  данных кластера, без учёта волатильных чисел/ID/времени/e-mail/портов; хранится
+  нормализованным (`store_fingerprint`). `normalize_fp` (и `store_fingerprint` для
+  структурированных кодов) сохраняют значимые HTTP-статусы (`200`/`400`/`401`/`403`/`404`/
+  `422`/`500`/`502`/`503`/`504` в HTTP/status/expected-actual контексте) и структурированные
+  коды ошибок (`errorCode=6`, `"errorCode": 12`, `code=4013`), чтобы разные коды ошибок и
+  статусы не склеивались. `default_fingerprint` добавляет строку ошибки из лога и при длинной
+  (≥40 символов) первой строке, если это клиентское исключение-симптом (`HttpServerErrorException`,
+  `HTTPStatusError`, `SocketTimeoutException`, `RestClientException` и т. д.); отбор строки
+  лога распознаёт JSON `"level":"error"`, `PANIC`/`CRITICAL`, `fail:`, INFO `errorCode` и
+  предпочитает самый глубокий `Caused by:` внешним обёрткам.
 - Правило «запись подходит кластеру» одно — `record_matches` (отвергнута — `record_rejected`
   → нет; подтверждённая сигнатура → `exact`; тест кластера в `confirmed_tests` и признак
   совпал → `exact`; все строки признака в данных → `fingerprint`): им пользуются
