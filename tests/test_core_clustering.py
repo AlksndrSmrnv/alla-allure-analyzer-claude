@@ -2000,6 +2000,12 @@ def test_log_gate_processes_all_standalone_http_sections() -> None:
     blocks_2 = _log_error_blocks(t2, head_lines=20, tail_lines=20)
     statuses_2 = frozenset().union(*(b.http_statuses for b in blocks_2))
     assert statuses_2 == frozenset({"http=502", "http=404"})
+    # Общий вторичный HTTP 502 не должен склеивать конфликтующие HTTP 403 и HTTP 404.
+    from alla_core.services.clustering_service import _LogErrorGate
+
+    gate = _LogErrorGate([blocks_1, blocks_2], threshold=0.30, ngram_range=(1, 2))
+    assert gate.verdict(0, 1) == _LogErrorGate.SPLIT
+    assert _groups([t1, t2]) == [[1], [2]]
 
 
 def test_log_gate_preserves_repeated_timestamps_and_keeps_recurring_shared_error() -> None:
@@ -2041,3 +2047,78 @@ def test_log_gate_preserves_repeated_timestamps_and_keeps_recurring_shared_error
     gate_once = _LogErrorGate(blocks_once, threshold=0.30, ngram_range=(1, 2))
     assert gate_once.verdict(0, 1) == _LogErrorGate.SPLIT
 
+
+def test_repeat_marker_on_filtered_telemetry_does_not_taint_same_millisecond_shared_error() -> None:
+    """[P1] Повтор OpenTelemetry.Exporter в ту же миллисекунду не помечает чужой разовый фон как повтор."""
+    otel_1 = (
+        "[ERROR] [10/14/2026 11:01:06.104] [otel] "
+        "OpenTelemetry.Exporter failed to export spans to collector\n"
+    )
+    otel_2 = (
+        "[ERROR] [10/14/2026 11:01:09.200] [otel] "
+        "OpenTelemetry.Exporter failed to export spans to collector\n"
+    )
+    stale_bg = (
+        "[ERROR] [10/14/2026 11:01:06.104] [akka://svc/user/custom-sync] "
+        "Custom cache refresh failed for partition P-1\n"
+    )
+    rem_a = (
+        "[ERROR] [10/14/2026 11:02:20.100] [akka://svc/user/order] "
+        "Order creation failed: warehouse stock table locked\n"
+    )
+    rem_b = (
+        "[ERROR] [10/14/2026 11:03:43.200] [akka://svc/user/order] "
+        "Order creation rejected: customer sanctions watchlist match\n"
+    )
+    assert _groups(_orders(
+        otel_1 + "\n" + otel_2 + "\n" + stale_bg + "\n" + rem_a,
+        otel_1 + "\n" + otel_2 + "\n" + stale_bg + "\n" + rem_b,
+    )) == [[1], [2]]
+
+
+def test_http_remainder_status_conflict_matches_between_dense_and_sparse_row_verdicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[P1] Разреженный путь row_verdicts разделяет {502, 403} и {502, 404} так же, как dense-путь."""
+    import numpy as np
+
+    from alla_core.services.clustering_service import _LogErrorGate
+
+    http_502 = (
+        "--- [HTTP: auth.json] ---\n"
+        "HTTP статус: 502\n"
+        '{"error": "upstream gateway unavailable"}\n'
+    )
+    http_403 = (
+        "--- [HTTP: order1.json] ---\n"
+        "HTTP статус: 403\n"
+        '{"error": "access denied for tenant"}\n'
+    )
+    http_404 = (
+        "--- [HTTP: order2.json] ---\n"
+        "HTTP статус: 404\n"
+        '{"error": "order entity not found"}\n'
+    )
+    pair = [
+        make_failed_test_summary(
+            test_result_id=1, status_message=ASSERT_500, failed_step_path="POST /orders",
+            log_snippet=http_502 + "\n" + http_403,
+        ),
+        make_failed_test_summary(
+            test_result_id=2, status_message=ASSERT_500, failed_step_path="POST /orders",
+            log_snippet=http_502 + "\n" + http_404,
+        ),
+    ]
+    blocks = [_log_error_blocks(f, head_lines=20, tail_lines=20) for f in pair]
+
+    dense_gate = _LogErrorGate(blocks, threshold=0.30, ngram_range=(1, 2))
+    assert dense_gate._verdict_table is not None
+    assert dense_gate.verdict(0, 1) == _LogErrorGate.SPLIT
+    assert list(dense_gate.row_verdicts(0, np.array([1]))) == [_LogErrorGate.SPLIT]
+
+    monkeypatch.setattr(_LogErrorGate, "_DENSE_UNIQUE_LIMIT", 0)
+    sparse_gate = _LogErrorGate(blocks, threshold=0.30, ngram_range=(1, 2))
+    assert sparse_gate._verdict_table is None
+    assert sparse_gate.verdict(0, 1) == _LogErrorGate.SPLIT
+    assert list(sparse_gate.row_verdicts(0, np.array([1]))) == [_LogErrorGate.SPLIT]
+    assert _groups(pair) == [[1], [2]]

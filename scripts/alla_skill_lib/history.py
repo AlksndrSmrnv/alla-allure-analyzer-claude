@@ -234,12 +234,39 @@ def _latest_runs_by_launch(
     return latest
 
 
+def _record_matches_module(
+    rec: dict[str, Any],
+    *,
+    current_modules: set[str] | None,
+    project_module: str | None,
+    allow_project_module_fallback: bool,
+) -> bool:
+    """Подходит ли не-зелёная строка базового прогона текущему модулю.
+
+    Единый предикат для выбора базового прогона и отбора его строк ``scoped_baseline``.
+    Запасной путь по ``project_module`` срабатывает только для зелёного текущего прогона
+    и только для прошлых строк с неразрешённым ``module == ""`` (не перехватывает чужой модуль).
+    """
+    if current_modules is None:
+        return True
+    rec_mod = str(rec.get("module") or "")
+    if rec_mod in current_modules:
+        return True
+    return bool(
+        allow_project_module_fallback
+        and not rec_mod
+        and project_module
+        and str(rec.get("project_module") or "") == project_module
+    )
+
+
 def _launch_matches_scope(
     records: list[dict[str, Any]],
     *,
     project_id: int | None,
     project_module: str | None,
     current_modules: set[str] | None,
+    allow_project_module_fallback: bool = False,
 ) -> bool:
     """Подходит ли прошлый прогон в качестве базы сравнения по проекту и модулю."""
     rec_project = next((r.get("project_id") for r in records if r.get("project_id") is not None), None)
@@ -260,13 +287,15 @@ def _launch_matches_scope(
             return True
         return "" in current_modules
     non_green = [r for r in records if not r.get("green")]
-    if current_modules is None:
-        return bool(non_green)
-    if any(str(r.get("module") or "") in current_modules for r in non_green):
-        return True
-    if project_module and any(str(r.get("project_module") or "") == project_module for r in non_green):
-        return True
-    return False
+    return any(
+        _record_matches_module(
+            r,
+            current_modules=current_modules,
+            project_module=project_module,
+            allow_project_module_fallback=allow_project_module_fallback,
+        )
+        for r in non_green
+    )
 
 
 def baseline_project_mismatch(
@@ -357,6 +386,8 @@ def launch_delta(
     else:
         current_modules = None
 
+    allow_project_module_fallback = not clusters and bool(project_module)
+
     baseline_id: int | None = None
     baseline_records: list[dict[str, Any]] | None = None
 
@@ -382,6 +413,7 @@ def launch_delta(
                 project_id=project_id,
                 project_module=project_module,
                 current_modules=current_modules,
+                allow_project_module_fallback=allow_project_module_fallback,
             ):
                 continue
             if best_key is None or key > best_key:
@@ -401,13 +433,15 @@ def launch_delta(
     non_green = [r for r in baseline_records if not r.get("green")]
     if baseline_green:
         scoped_baseline: list[dict[str, Any]] = []
-    elif current_modules is None:
-        scoped_baseline = non_green
     else:
         scoped_baseline = [
             r for r in non_green
-            if str(r.get("module") or "") in current_modules
-            or (not clusters and project_module and str(r.get("project_module") or "") == project_module)
+            if _record_matches_module(
+                r,
+                current_modules=current_modules,
+                project_module=project_module,
+                allow_project_module_fallback=allow_project_module_fallback,
+            )
         ]
 
     cluster_deltas: dict[str, dict[str, Any]] = {}

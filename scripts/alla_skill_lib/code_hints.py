@@ -123,7 +123,7 @@ class ProjectIndex:
                     for part in resolved.relative_to(self._root_resolved).parts
                 )
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             safe = False
         self._safe_cache[rel] = safe
         return safe

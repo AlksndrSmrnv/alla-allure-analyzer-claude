@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -626,15 +627,20 @@ _ENV_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPECTED_STATUS_STRIP_RE = re.compile(
-    r"(?:\b(?:expected|ожидал(?:ся|ось|ась|ись)?)\s*[:=]?\s*[<(\[\"'«]?\s*(?:502|503|504)\b"
+    r"(?:\b(?:expected|ожидал(?:ся|ось|ась|ись)?)"
+    r"(?:\s+(?:http|status|code|код|статус|ответа|response)){0,3}"
+    r"\s*[:=]?\s*(?:[<(\[\"'«]?\s*(?:502|503|504)\b"
+    r"|\{[^}\n]{0,80}?\b(?:http[_-]?status|status(?:[_-]?code)?|code)\b"
+    r"""["']?\s*[:=]\s*["']?(?:502|503|504)\b)"""
     r"|\.\w+:\s*(?:502|503|504)\b)",
     re.IGNORECASE,
 )
 _ENV_OBSERVED_STATUS_RE = re.compile(
     r"(?:"
-    r"(?:HTTP(?:/\d(?:\.\d)?)?|status(?:[_-]?code)?|статус|код(?:\s+ответа)?|code"
-    r"|was|got|returned|received|actual|получен[оа]?|вернул[оа]?|приш(?:ёл|ло|ла)|->|=>)"
-    r"\s*[:=]?\s*[<(\[\"'«]?\s*(?:502|503|504)"
+    r"(?:\b(?:HTTP(?:/\d(?:\.\d)?)?|http[_-]?status|status(?:[_-]?code)?|статус"
+    r"|код(?:\s+ответа)?|code|was|got|returned|received|actual"
+    r"|получен[оа]?|вернул[оа]?|приш(?:ёл|ло|ла))\b|->|=>)"
+    r"""["']?\s*[:=]?\s*[<(\["'«]?\s*(?:502|503|504)"""
     r"|(?<![.\d:-])(?:502|503|504)\s+(?:Bad|Service|Gateway)"
     r")(?![.\d-])(?!\s*(?:ms|s|sec|bytes?|kb|mb|rows?|items?|шт|мс|сек)\b)",
     re.IGNORECASE,
@@ -664,12 +670,6 @@ _GENERIC_HTTP_NOISE_RE = re.compile(
     r"|server\s+error|client\s+error|unknown\s+error"
     r"|[1-5]\d\d"
     r")\b",
-    re.IGNORECASE,
-)
-_EMBEDDED_HTTP_BODY_RE = re.compile(
-    r'(?:[{,]\s*"(?:error|errorCode|error_code|errorMessage|error_message|errCode|err_code'
-    r'|message|detail|details|reason|faultstring|description)"\s*:'
-    r'|<faultstring>|<errorMessage>|\b(?:response\s+body|тело\s+ответа)\s*:)',
     re.IGNORECASE,
 )
 MIN_QUOTE_CHARS = 8  # значимых символов (буквы и цифры) в цитате наблюдения
@@ -744,7 +744,47 @@ def quotes_checked_source(analysis: ClusterAnalysis, sources: dict[str, dict[str
 
 
 _BENIGN_BODY_VAL_RE = re.compile(
-    r"</(?:faultstring|errorMessage)>|\b(?:null|none|nil|false|true|ok|success)\b",
+    r"\b(?:null|none|nil|false|true|ok|success|n/a|na)\b",
+    re.IGNORECASE,
+)
+_BUSINESS_ERROR_CODE_KEYS = frozenset({
+    "errorcode",
+    "error_code",
+    "errcode",
+    "err_code",
+    "faultcode",
+    "bizerrorcode",
+})
+_HTTP_STATUS_KEYS = frozenset({
+    "status",
+    "statuscode",
+    "status_code",
+    "httpstatus",
+    "http_status",
+})
+_EMBEDDED_JSON_KEY_RE = re.compile(
+    r'[{,]\s*"(?:error|errorCode|error_code|errorMessage|error_message|errCode|err_code'
+    r'|faultCode|bizErrorCode|message|detail|details|reason|faultstring|description)"\s*:',
+    re.IGNORECASE,
+)
+_EMBEDDED_JSON_FIELD_RE = re.compile(
+    r'[{,]\s*"(error|errorCode|error_code|errorMessage|error_message|errCode|err_code'
+    r'|faultCode|bizErrorCode|message|detail|details|reason|faultstring|description)"\s*:\s*'
+    r'(?:"((?:[^"\\]|\\.)*)(?:"|$)|(-?\d+))',
+    re.IGNORECASE,
+)
+_EMBEDDED_XML_FIELD_RE = re.compile(
+    r"<(?:faultstring|errorMessage)\b[^>]*>\s*"
+    r"(?:<!\[CDATA\[(.*?)(?:\]\]>|$)|([^<]*))"
+    r"\s*(?:</(?:faultstring|errorMessage)>|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_RESPONSE_BODY_MARKER_RE = re.compile(
+    r"\b(?:response\s+body|тело\s+ответа)\s*:\s*",
+    re.IGNORECASE,
+)
+_TRAILING_ASSERTION_RE = re.compile(
+    r"(?:[;\n]\s*(?:expected|actual|but\s+was|ожидал)|\n)",
     re.IGNORECASE,
 )
 
@@ -757,13 +797,121 @@ def _has_env_evidence(quote: str) -> bool:
     return bool(_ENV_OBSERVED_STATUS_RE.search(cleaned))
 
 
+def _bounded_json_slice(text: str) -> str:
+    """Вырезать первый сбалансированный JSON-объект/массив в начале ``text`` (или до конца)."""
+    opener = text[0]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return text[: idx + 1]
+    return text
+
+
+def _json_obj_has_details(obj: Any, parent_key: str = "") -> bool:
+    """Рекурсивно проверить значения декодированного JSON-тела ответа."""
+    key_low = parent_key.casefold()
+    if key_low in _HTTP_STATUS_KEYS:
+        return False
+    if isinstance(obj, dict):
+        return any(_json_obj_has_details(val, str(k)) for k, val in obj.items())
+    if isinstance(obj, list):
+        return any(_json_obj_has_details(item, parent_key) for item in obj)
+    if isinstance(obj, str):
+        return _has_http_error_details(_BENIGN_BODY_VAL_RE.sub(" ", obj))
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return key_low in _BUSINESS_ERROR_CODE_KEYS and obj != 0
+    return False
+
+
+def _try_parse_json_details(raw: str) -> bool | None:
+    """Разобрать JSON в начале ``raw`` структурно; ``None``, если фрагмент невалиден или обрезан."""
+    bounded = _bounded_json_slice(raw)
+    try:
+        parsed = json.loads(bounded)
+    except ValueError:
+        return None
+    return _json_obj_has_details(parsed)
+
+
+def _json_values_have_details(snippet: str) -> bool:
+    """Проверить значения (включая обрезанные строки и числовые бизнес-коды) в JSON-фрагменте."""
+    for match in _EMBEDDED_JSON_FIELD_RE.finditer(snippet):
+        key_low = match.group(1).casefold()
+        str_val = match.group(2)
+        if str_val is not None:
+            cleaned = _BENIGN_BODY_VAL_RE.sub(" ", str_val)
+            if _has_http_error_details(cleaned):
+                return True
+            continue
+        num_val = match.group(3)
+        if num_val is not None and key_low in _BUSINESS_ERROR_CODE_KEYS and int(num_val) != 0:
+            return True
+    return False
+
+
+def _xml_values_have_details(snippet: str) -> bool:
+    """Проверить значения ``<faultstring>`` / ``<errorMessage>`` (включая CDATA)."""
+    for xml_match in _EMBEDDED_XML_FIELD_RE.finditer(snippet):
+        raw_val = xml_match.group(1) if xml_match.group(1) is not None else xml_match.group(2)
+        cleaned = _BENIGN_BODY_VAL_RE.sub(" ", raw_val or "")
+        if _has_http_error_details(cleaned):
+            return True
+    return False
+
+
 def _has_embedded_http_error_details(quote: str) -> bool:
     """Извлечь тело ответа / значение поля ошибки из сообщения или трейса и проверить его содержание."""
-    match = _EMBEDDED_HTTP_BODY_RE.search(quote)
-    if not match:
-        return False
-    tail = _BENIGN_BODY_VAL_RE.sub(" ", quote[match.end():])
-    return _has_http_error_details(tail)
+    body_match = _RESPONSE_BODY_MARKER_RE.search(quote)
+    if body_match:
+        raw_body = quote[body_match.end():].lstrip()
+        if not raw_body:
+            return False
+        if raw_body[0] in "{[":
+            parsed = _try_parse_json_details(raw_body)
+            if parsed is not None:
+                return parsed
+            if _json_values_have_details(raw_body):
+                return True
+            # Обрезанный произвольный JSON без известных ключей: берём только значения после «:».
+            str_vals = re.findall(r':\s*"((?:[^"\\]|\\.)*)(?:"|$)', raw_body)
+            return any(_has_http_error_details(_BENIGN_BODY_VAL_RE.sub(" ", v)) for v in str_vals)
+        if _EMBEDDED_XML_FIELD_RE.search(raw_body):
+            return _xml_values_have_details(raw_body)
+        cut = _TRAILING_ASSERTION_RE.search(raw_body)
+        plain = raw_body[: cut.start()] if cut else raw_body
+        return _has_http_error_details(_BENIGN_BODY_VAL_RE.sub(" ", plain))
+    if _json_values_have_details(quote):
+        return True
+    if _xml_values_have_details(quote):
+        return True
+    pos = quote.find("{")
+    while pos != -1:
+        bounded = _bounded_json_slice(quote[pos:])
+        parsed = _try_parse_json_details(bounded)
+        if parsed is not None:
+            if parsed and _EMBEDDED_JSON_KEY_RE.search(bounded):
+                return True
+            pos = quote.find("{", pos + max(1, len(bounded)))
+        else:
+            pos = quote.find("{", pos + 1)
+    return False
 
 
 def _has_http_error_details(quote: str) -> bool:

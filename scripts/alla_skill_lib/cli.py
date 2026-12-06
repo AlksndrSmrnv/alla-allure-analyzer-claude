@@ -1694,7 +1694,7 @@ def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
                 # пока причина не подтверждена. Уже применённая остаётся — её можно откатить.
                 not_proposed[file_id] = REJECTED_NOT_PROPOSED
                 continue
-            if file_id not in fix_auto and fix_facts.rejected_proposal(paths, entry) and \
+            if file_id not in fix_auto and fix_facts.rejected_proposal(paths, entry, project_root) and \
                     not _applied_now(paths, file_id, project_root):
                 # Инженер отверг эту правку как проверенную (reject N fix:<id>) — та же правка
                 # не предлагается снова, в том числе в разборе, где её проверили (ревью Codex).
@@ -2871,7 +2871,7 @@ def _apply(
     rejected = _rejected_record(paths, run, entry)
     # Отказ раньше любого применения, и повторного (--repeat при состоянии unknown) тоже:
     # причина правки не подтверждена. Уже стоящую правку apply и так не пишет заново.
-    if fix_facts.rejected_proposal(paths, entry) and not _applied_now(paths, file_id, project_root):
+    if fix_facts.rejected_proposal(paths, entry, project_root) and not _applied_now(paths, file_id, project_root):
         return "error", (
             f"Правку для проблемы №{int(file_id)} пользователь отверг как проверенную "
             "(reject N fix:<id>) — её не применяй; если он назовёт настоящую причину — сохрани "

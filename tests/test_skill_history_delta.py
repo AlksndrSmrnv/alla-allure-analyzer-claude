@@ -963,3 +963,45 @@ def test_merged_card_deduplicates_shared_baseline_row_for_growth(tmp_path: Path)
     assert "выросла: 3 → 8" in merged_full
 
 
+def test_failing_run_baseline_is_not_superseded_by_other_module_sharing_project_module() -> None:
+    """[P2] Новый падающий прогон payments не перебивает старую базу orders с тем же project_module."""
+    rows = [
+        {
+            **_hist_row(100, "01", date="2026-10-01", signature="v13:ord", module="orders", members=3),
+            "project_module": "orders",
+        },
+        {
+            **_hist_row(101, "01", date="2026-10-02", signature="v13:pay", module="payments", members=2),
+            "project_module": "orders",
+        },
+    ]
+    clusters = [_cluster_entry("01", signature="v13:ord", module="orders", member_count=3)]
+    delta = history.launch_delta(
+        rows, launch_id=102, clusters=clusters, project_id=5, project_module="orders"
+    )
+    assert delta is not None
+    assert delta["baseline_launch_id"] == 100
+    assert delta["clusters"]["01"]["status"] == "recurring"
+
+
+def test_merged_card_shows_growth_when_split_clusters_individually_shrank(tmp_path: Path) -> None:
+    """[P2] База 5 тестов распалась на 2 связанных кластера по 3 теста (3<=5 у каждого), но суммарно 5 → 6."""
+    from alla_skill_lib.related import Related, RelatedGroup
+
+    rows = [_hist_row(100, "01", signature="v13:shared", members=5, label="Order NPE")]
+    clusters = [
+        _cluster_entry("01", signature="v13:shared", member_count=3),
+        _cluster_entry("02", signature="v13:shared", member_count=3),
+    ]
+    delta = history.launch_delta(rows, launch_id=101, clusters=clusters, project_id=5)
+    assert delta is not None
+    assert delta["clusters"]["01"]["grown"] is False
+    assert delta["clusters"]["02"]["grown"] is False
+
+    run = make_report_run([3, 3])
+    related = Related([RelatedGroup(["01", "02"], "общая причина", 6)])
+    console, full = _render(tmp_path, run, [APP, APP], related=related, delta=delta)
+    merged_brief = next(line for line in console.splitlines() if line.startswith("**Проблема 1 и 2**"))
+    assert "выросла: 5 → 6" in merged_brief
+    merged_full = next(line for line in full.splitlines() if line.startswith("**Проблема 1 и 2**"))
+    assert "выросла: 5 → 6" in merged_full

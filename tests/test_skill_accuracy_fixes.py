@@ -744,6 +744,9 @@ def test_env_exception_requires_observed_502_504_not_expected_or_line_number(tmp
     """[P2] expected: <503> but was: <200> и OrderTest.java:503 не доказывают недоступность стенда."""
     for bogus_quote in (
         "AssertionError: expected: <503> but was: <200>",
+        "Expected status code <503> but was <200>.",
+        'Expected: {"statusCode":503} but was {"statusCode":200}',
+        'Response: {"errorCode":503}',
         "at ru.company.OrderTest.run(OrderTest.java:503)",
     ):
         sources = {"S1": {"kind": "message", "text": bogus_quote}}
@@ -760,6 +763,8 @@ def test_env_exception_requires_observed_502_504_not_expected_or_line_number(tmp
 
     for valid_quote in (
         "AssertionError: expected: <200> but was: <503>",
+        'Expected: {"statusCode":200} but was {"statusCode":503}',
+        'Response: {"statusCode":503}',
         "HTTP/1.1 502 on POST /api/orders",
         "POST /api/orders -> 504",
     ):
@@ -780,8 +785,13 @@ def test_embedded_http_body_check_inspects_body_not_assertion_prose(tmp_path: Pa
     """[P2] Пустое тело ответа в «expected HTTP 200 but was 500; response body: {}» не снимает log_not_found."""
     for empty_body_quote in (
         "expected HTTP 200 but was 500; response body: {}",
+        "response body: {}; expected object",
+        '{"error":null,"errorMessage":null}',
         'AssertionError: expected 200 but was 500; {"error": ""}',
         'AssertionError: expected 200 but was 500; {"message": null}',
+        'AssertionError: expected 200 but was 500; {"errorCode": 0}',
+        'response body: {"statusCode": 500, "error": "Internal Server Error"}',
+        "response body: <faultstring></faultstring>",
     ):
         sources = {"S1": {"kind": "message", "text": empty_body_quote}}
         analysis = parse_analysis(
@@ -794,6 +804,26 @@ def test_embedded_http_body_check_inspects_body_not_assertion_prose(tmp_path: Pa
         assert LOG_NOT_FOUND_ERROR in validate_analysis(
             analysis, tmp_path, observed=True, sources=sources, log_not_found=True
         ), empty_body_quote
+
+    for rich_body_quote in (
+        'expected HTTP 200 but was 500; response body: {"fault":"Order rejected"}',
+        'response body: {"error":"","violations":["stock unavailable"]}',
+        'AssertionError: expected 200 but was 500; {"error":"","violations":["stock unavailable"]}',
+        'AssertionError: 500 {"errorMessage":"stock unavailable',
+        'AssertionError: 500 {"errorCode":10042}',
+        "SOAP fault: <faultstring><![CDATA[stock unavailable]]></faultstring>",
+    ):
+        sources = {"S1": {"kind": "message", "text": rich_body_quote}}
+        analysis = parse_analysis(
+            "ЧТО СЛОМАЛОСЬ: Запрос вернул ошибку сервиса.\n"
+            "ПРИЧИНА: приложение — внутренняя ошибка сервиса.\n"
+            f"НАБЛЮДЕНИЯ:\n- [S1] «{rich_body_quote}»\n"
+            "НЕ ХВАТАЕТ: нет\n"
+            "КАК ИСПРАВИТЬ:\n1. Починить сервис.\n"
+        )
+        assert validate_analysis(
+            analysis, tmp_path, observed=True, sources=sources, log_not_found=True
+        ) == [], rich_body_quote
 
 
 def test_fingerprint_hits_enforces_numeric_boundary_for_error_codes() -> None:

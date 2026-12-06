@@ -892,6 +892,21 @@ def location_state(proposal: Proposal, project_root: Path) -> str:
     return "ambiguous" if state in ("overlap", "partial") else state
 
 
+def locate_hunk_lines(proposal: Proposal, project_root: Path) -> tuple[int, ...] | None:
+    """Фактические 1-based строки всех блоков ``proposal`` в текущем файле (как у ``apply``)."""
+    target = _resolve(proposal, project_root, [])
+    if target is None or not proposal.hunks or any(not h.before or not h.after for h in proposal.hunks):
+        return None
+    try:
+        lines = _normalize(_read_source(target)).split("\n")
+    except (SourceEncodingError, OSError):
+        return None
+    located = _locate_all(lines, proposal)
+    if len(located.positions) != len(proposal.hunks):
+        return None
+    return tuple(pos + 1 for pos in located.positions)
+
+
 def _resolve(proposal: Proposal, project_root: Path, errors: list[str]) -> Path | None:
     return _resolve_file(proposal.file, project_root, errors)
 

@@ -48,6 +48,7 @@ from alla_skill_lib.proposals import (
     ProposalFiles,
     ProposalHunk,
     applied_state,
+    locate_hunk_lines,
     location_state,
     parse_proposal,
     proposal_hash,
@@ -251,6 +252,40 @@ class FixStore:
                 return True
         return False
 
+    def is_rejected_fact(self, fact: FixFact) -> bool:
+        """Факт отвергнут по текущему ``id`` либо по старой записи того же многоблочного факта."""
+        expected_hunks = (
+            [(h.line, list(h.before), list(h.after)) for h in fact.hunks]
+            if len(fact.hunks) > 1
+            else None
+        )
+        for path in sorted(self.folder.glob("*.json")) if self.folder.is_dir() else []:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or not data.get(REJECTED):
+                continue
+            if data.get("id") == fact.id:
+                return True
+            if expected_hunks is None:
+                continue
+            if (data.get("signature") != fact.signature
+                    or data.get("log_digest") != fact.log_digest
+                    or data.get("file") != fact.file):
+                continue
+            saved_hunks = data.get("hunks")
+            if isinstance(saved_hunks, list) and len(saved_hunks) == len(expected_hunks):
+                if all(
+                    isinstance(sh, dict)
+                    and sh.get("line") == line
+                    and sh.get("before") == before
+                    and sh.get("after") == after
+                    for sh, (line, before, after) in zip(saved_hunks, expected_hunks)
+                ):
+                    return True
+        return False
+
 
 # ---------------------------------------------------------------------------
 # Запись по итогу перезапуска
@@ -347,7 +382,7 @@ def record_checked(
                        run.get("launch_id"), today, datetime.now().isoformat(timespec="seconds"),
                        hunks=hunks)
         store = FixStore(Path(entry["kb_dir"]))
-        if store.rejected(fact.id):
+        if store.is_rejected_fact(fact):
             continue  # инженер отверг эту правку: проверка заново её не возвращает
         # Чтение, объединение, запись и откат — под блокировкой проекта ``kb_write_lock``,
         # которую держит вызывающий (``learn``): итоги двух разборов иначе затирали бы тесты
@@ -538,7 +573,11 @@ def current_fact(entry: dict[str, Any]) -> FixFact | None:
 # ---------------------------------------------------------------------------
 
 
-def rejected_proposal(paths: ws.RunPaths, entry: dict[str, Any]) -> bool:
+def rejected_proposal(
+    paths: ws.RunPaths,
+    entry: dict[str, Any],
+    project_root: Path | None = None,
+) -> bool:
     """Предложение проблемы — правка, которую инженер отверг как проверенную (``reject N
     fix:<id>``), в этом разборе или в любом другом: её больше не предлагают и не применяют
     (ревью Codex — в разборе, где факт записан, ``fix_auto`` нет)."""
@@ -550,8 +589,21 @@ def rejected_proposal(paths: ws.RunPaths, entry: dict[str, Any]) -> bool:
         return False
     if not proposal.is_fix or not proposal.file or proposal.line is None:
         return False
-    # Без номера строки: в факте — строка, где apply правку поставил, а в предложении — та, что
-    # назвала модель (в пределах окна они расходятся — ревью Codex).
+    root = project_root
+    if root is None and paths.run_json.is_file():
+        try:
+            run_data = json.loads(paths.run_json.read_text(encoding="utf-8"))
+            if isinstance(run_data, dict) and run_data.get("project_root"):
+                root = Path(str(run_data["project_root"]))
+        except (OSError, ValueError):
+            root = None
+    resolved_lines = (
+        locate_hunk_lines(proposal, root)
+        if root is not None and len(proposal.hunks) > 1
+        else None
+    )
+    # Для одноблочных правок — без номера строки (в пределах окна apply и модель могут
+    # расходиться); для многоблочных сравниваем фактические разрешённые позиции блоков.
     file = rerun.project_path(proposal.file)
     store = FixStore(Path(str(entry["kb_dir"])))
     for path in sorted(store.folder.glob("*.json")) if store.folder.is_dir() else []:
@@ -563,18 +615,24 @@ def rejected_proposal(paths: ws.RunPaths, entry: dict[str, Any]) -> bool:
                 and data.get("signature") == entry["signature"]
                 and data.get("log_digest") == entry["log_digest"]
                 and data.get("file") == file
-                and _matches_rejected_hunks(data, proposal)):
+                and _matches_rejected_hunks(data, proposal, resolved_lines, root)):
             return True
     return False
 
 
-def _matches_rejected_hunks(data: dict[str, Any], proposal: Proposal) -> bool:
+def _matches_rejected_hunks(
+    data: dict[str, Any],
+    proposal: Proposal,
+    resolved_lines: tuple[int, ...] | None = None,
+    project_root: Path | None = None,
+) -> bool:
     """Сверка отвергнутой правки: для многоблочных правок проверяем структуру и позиции блоков."""
     saved_hunks = data.get("hunks")
     if len(proposal.hunks) > 1:
         if not isinstance(saved_hunks, list) or len(saved_hunks) != len(proposal.hunks):
             return False
-        for idx, (saved_h, prop_h) in enumerate(zip(saved_hunks, proposal.hunks)):
+        saved_proposal_hunks: list[ProposalHunk] = []
+        for saved_h, prop_h in zip(saved_hunks, proposal.hunks):
             if not isinstance(saved_h, dict):
                 return False
             if saved_h.get("after") != list(prop_h.after):
@@ -582,11 +640,46 @@ def _matches_rejected_hunks(data: dict[str, Any], proposal: Proposal) -> bool:
             if saved_h.get("before") != list(prop_h.before):
                 return False
             saved_line = saved_h.get("line")
-            prop_line = prop_h.line if prop_h.line is not None else (proposal.line if idx == 0 else None)
-            if (isinstance(saved_line, int) and not isinstance(saved_line, bool)
-                    and prop_line is not None
-                    and abs(saved_line - prop_line) > LINE_WINDOW):
-                return False
+            hunk_line = (
+                saved_line
+                if isinstance(saved_line, int) and not isinstance(saved_line, bool)
+                else None
+            )
+            saved_proposal_hunks.append(
+                ProposalHunk(list(prop_h.before), list(prop_h.after), hunk_line)
+            )
+        saved_resolved: tuple[int, ...] | None = None
+        if project_root is not None and resolved_lines is not None:
+            saved_fact = FixFact.from_json(data, rejected=True)
+            if saved_fact is not None and len(saved_fact.hunks) == len(proposal.hunks):
+                saved_resolved = locate_hunk_lines(saved_fact.proposal(), project_root)
+            elif proposal.file:
+                raw_line = data.get("line")
+                saved_top_line = (
+                    raw_line
+                    if isinstance(raw_line, int) and not isinstance(raw_line, bool)
+                    else proposal.line
+                )
+                saved_prop = Proposal(
+                    "fix",
+                    proposal.file,
+                    saved_top_line,
+                    list(proposal.before),
+                    list(proposal.after),
+                    why="",
+                    hunks=tuple(saved_proposal_hunks),
+                )
+                saved_resolved = locate_hunk_lines(saved_prop, project_root)
+        if resolved_lines is not None and saved_resolved is not None:
+            return resolved_lines == saved_resolved
+        for idx, (saved_h, prop_h) in enumerate(zip(saved_hunks, proposal.hunks)):
+            saved_line = saved_h.get("line")
+            if isinstance(saved_line, int) and not isinstance(saved_line, bool):
+                if resolved_lines is not None:
+                    if resolved_lines[idx] != saved_line:
+                        return False
+                elif prop_h.line is not None and abs(saved_line - prop_h.line) > LINE_WINDOW:
+                    return False
         return True
     if isinstance(saved_hunks, list) and len(saved_hunks) > 1:
         return False

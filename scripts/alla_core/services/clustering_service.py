@@ -463,19 +463,22 @@ def _filter_file_error_sections(log_snippet: str) -> str:
 _REPEAT_MARK_RE = re.compile(r"^\[строк[аи]\s[^\]]*·\s*повторялось\b[^\]]*\]\s*$")
 
 
-def _repeated_block_timestamps(raw_snippet: str) -> frozenset[str]:
-    """Субсекундные метки блоков, отмеченных ``ErrorBlocksHandler`` как повторяющиеся."""
-    tss: set[str] = set()
+def _repeated_block_first_lines(raw_snippet: str) -> frozenset[str]:
+    """Первые строки блоков, отмеченных ``ErrorBlocksHandler`` как повторяющиеся.
+
+    Связываем признак повтора с конкретной строкой события, а не с голой меткой времени,
+    чтобы отфильтрованный фоновый блок в ту же миллисекунду не помечал чужое событие.
+    """
+    first_lines: set[str] = set()
     lines = raw_snippet.splitlines()
     for idx, line in enumerate(lines):
         if _REPEAT_MARK_RE.match(line):
             for nxt in lines[idx + 1:]:
-                if nxt.strip():
-                    ts = _extract_block_ts(nxt)
-                    if ts is not None:
-                        tss.add(ts)
+                stripped = nxt.strip()
+                if stripped:
+                    first_lines.add(stripped)
                     break
-    return frozenset(tss)
+    return frozenset(first_lines)
 
 
 @dataclass(frozen=True)
@@ -485,7 +488,7 @@ class _PreparedLog:
     filtered: str
     file_error_bodies: tuple[str, ...]
     http_error_bodies: tuple[str, ...] = ()
-    repeated_tss: frozenset[str] = frozenset()
+    repeated_first_lines: frozenset[str] = frozenset()
 
 
 def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
@@ -498,7 +501,7 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
     """
     if not failure.log_snippet:
         return _PreparedLog("", ())
-    repeated_tss = _repeated_block_timestamps(failure.log_snippet)
+    repeated_first_lines = _repeated_block_first_lines(failure.log_snippet)
     snippet = strip_source_marks(failure.log_snippet)
     if failure.log_selection_truncated:
         snippet = strip_log_selection_metadata(snippet)
@@ -515,7 +518,7 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
         return _PreparedLog(
             strict_body,
             (gate_body,) if gate_body else (),
-            repeated_tss=repeated_tss,
+            repeated_first_lines=repeated_first_lines,
         )
 
     kept_parts: list[str] = []
@@ -579,7 +582,7 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
         "\n\n".join(kept_parts),
         tuple(file_error_bodies),
         tuple(http_error_bodies),
-        repeated_tss=repeated_tss,
+        repeated_first_lines=repeated_first_lines,
     )
 
 
@@ -840,7 +843,7 @@ def _is_frame(lines: list[str], index: int) -> bool:
                 or (index + 1 < len(lines) and _GO_FRAME_FILE_RE.match(lines[index + 1])))
 
 
-def _make_error_block(raw: str, *, is_http: bool) -> _ErrorBlock | None:
+def _make_error_block(raw: str, *, is_http: bool, repeated: bool = False) -> _ErrorBlock | None:
     raw_lines = raw.splitlines()
     lines = [line for index, line in enumerate(raw_lines)
              if line.strip() and not _is_frame(raw_lines, index)]
@@ -865,7 +868,18 @@ def _make_error_block(raw: str, *, is_http: bool) -> _ErrorBlock | None:
     keys = frozenset(classes[-1:]) | num_codes | codes
     raw_ts = None if is_http else _extract_block_ts(raw)
     raw_tss = frozenset((raw_ts,)) if raw_ts is not None else frozenset()
-    return _ErrorBlock(text, keys, len(lines), codes, http_statuses, is_http=is_http, raw_tss=raw_tss)
+    return _ErrorBlock(
+        text, keys, len(lines), codes, http_statuses,
+        is_http=is_http, raw_tss=raw_tss, repeated=repeated,
+    )
+
+
+def _first_nonempty_line(raw: str) -> str:
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
 
 
 def _log_error_blocks(
@@ -889,7 +903,8 @@ def _log_error_blocks(
         # Блоки событий разделены пустыми строками (render_event_blocks); обычные записи
         # операции (INFO/WARN/DEBUG) уже отсеяны в _prepare_log.
         for raw in re.split(r"\n[ \t]*\n", err_body):
-            block = _make_error_block(raw, is_http=False)
+            is_rep = _first_nonempty_line(raw) in prepared.repeated_first_lines
+            block = _make_error_block(raw, is_http=False, repeated=is_rep)
             if block is None:
                 continue
             if _is_background_noise_block(raw, test_tokens):
@@ -908,7 +923,7 @@ def _log_error_blocks(
         if block in merged_tss:
             merged_rep[block] = True
         else:
-            merged_rep[block] = bool(block.raw_tss & prepared.repeated_tss)
+            merged_rep[block] = block.repeated
         merged_tss.setdefault(block, set()).update(block.raw_tss)
     deduped = [
         replace(block, raw_tss=frozenset(tss), repeated=merged_rep[block])
@@ -1118,15 +1133,34 @@ class _LogErrorGate:
             or (self._unique_has_http[u] and self._unique_has_http[v])
         )
 
+    def _shared_block_verdict(
+        self,
+        u: int,
+        v: int,
+        first: frozenset[int],
+        second: frozenset[int],
+    ) -> int:
+        """Вердикт при наличии общих блоков: подмножество -> SIMILAR, конфликт HTTP-остатков -> SPLIT, иначе SHARED."""
+        # Блоки одного лога целиком в другом — разделять нечем и без общих.
+        if first <= second or second <= first:
+            return self.SIMILAR
+        # В чисто HTTP-слое проверяем различающиеся ответы на конфликт статусов (напр. 403 vs 404
+        # при общем вторичном 502).
+        if not (self._unique_has_service[u] and self._unique_has_service[v]):
+            rem_u = first - second
+            rem_v = second - first
+            http_rem_u = frozenset().union(*(self._block_http_statuses[b] for b in rem_u))
+            http_rem_v = frozenset().union(*(self._block_http_statuses[b] for b in rem_v))
+            if http_rem_u and http_rem_v and not (http_rem_u & http_rem_v):
+                return self.SPLIT
+        return self.SHARED
+
     def _compute_unique_verdict(self, u: int, v: int, similarity: float | None) -> int:
         if not self._comparable_layers(u, v):
             return self.NOT_APPLICABLE
         first, second = self._unique_sets[u], self._unique_sets[v]
         if first & second:
-            # Блоки одного лога целиком в другом — разделять нечем и без общих.
-            if first <= second or second <= first:
-                return self.SIMILAR
-            return self.SHARED
+            return self._shared_block_verdict(u, v, first, second)
         http_u, http_v = self._unique_http_statuses[u], self._unique_http_statuses[v]
         if http_u and http_v and not (http_u & http_v):
             return self.SPLIT  # разные HTTP-статусы в HTTP-секциях (напр. 401 vs 403)
@@ -1312,7 +1346,7 @@ class _LogErrorGate:
                 self._cache_verdict(u, v, self.NOT_APPLICABLE)
                 uniq_verdicts[pos] = self.NOT_APPLICABLE
             elif first & second:
-                res = self.SIMILAR if (first <= second or second <= first) else self.SHARED
+                res = self._shared_block_verdict(u, v, first, second)
                 self._cache_verdict(u, v, res)
                 uniq_verdicts[pos] = res
             elif first_http and self._unique_http_statuses[v] and not (first_http & self._unique_http_statuses[v]):

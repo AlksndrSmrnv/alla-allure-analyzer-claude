@@ -1733,9 +1733,6 @@ def _growth_tag(delta: Mapping[str, Any] | None) -> str | None:
 
 
 def _unit_growth_tags(unit: list[_Problem]) -> list[str]:
-    grown = [p for p in unit if p.delta_status == "recurring" and p.delta and p.delta.get("grown")]
-    if not grown:
-        return []
     if len(unit) == 1:
         tag = _growth_tag(unit[0].delta)
         return [tag] if tag else []
@@ -1751,6 +1748,9 @@ def _unit_growth_tags(unit: list[_Problem]) -> list[str]:
             prev = sum(int(p.delta["prev_members"]) for p in unit if p.delta)
         cur = sum(p.size for p in unit)
         return [f"выросла: {prev} → {cur}"] if cur > prev else []
+    grown = [p for p in unit if p.delta_status == "recurring" and p.delta and p.delta.get("grown")]
+    if not grown:
+        return []
     if len(grown) == 1:
         tag = _growth_tag(grown[0].delta)
         return [tag] if tag else []

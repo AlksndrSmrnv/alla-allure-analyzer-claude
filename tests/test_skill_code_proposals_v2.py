@@ -1107,4 +1107,163 @@ def test_apply_preview_computes_weakening_warnings_per_hunk_even_when_offsetting
     assert "Проверь:" in preview.text
 
 
+def test_rejected_multi_hunk_matches_by_resolved_location_and_blocks_legacy_rejected_id(
+    tmp_path: Path,
+) -> None:
+    """[P1] Отвергнутый multi-hunk сверяется по фактическим позициям блоков, а старый flat ID не воскресает."""
+    from alla_skill_lib import workspace as ws
+    from alla_skill_lib.fix_facts import FixFact, FixStore, fact_id, rejected_proposal
+    from alla_skill_lib.proposals import ProposalHunk
 
+    body_lines = (
+        ["package ru.company;", "", "class T {"]
+        + [f"    // pad {i}" for i in range(6)]
+        + ["    void m1() {", "        assertEquals(200, status);", "    }"]
+        + [f"    // mid {i}" for i in range(6)]
+        + ["    void m2() {", "        assertEquals(200, status);", "    }"]
+        + [f"    // tail {i}" for i in range(55)]
+        + ["    void m3() {", "        assertEquals(200, status);", "    }", "}"]
+    )
+    target = _write(tmp_path, "src/T.java", "\n".join(body_lines) + "\n")
+    # Строки: package=1, m1 assert=11, m2 assert=20 (9 строк от m1!), m3 assert=78
+    m1_line = body_lines.index("        assertEquals(200, status);") + 1
+    m2_line = body_lines.index("        assertEquals(200, status);", m1_line) + 1
+    m3_line = body_lines.index("        assertEquals(200, status);", m2_line) + 1
+    assert m2_line - m1_line < 20
+    assert m3_line > 70
+
+    hunks_m3 = (
+        ProposalHunk(["package ru.company;"], ["package ru.company;", "import java.time.Duration;"], 1),
+        ProposalHunk(["        assertEquals(200, status);"], ["        assertEquals(201, status);"], m3_line),
+    )
+    hunks_m1 = (
+        ProposalHunk(["package ru.company;"], ["package ru.company;", "import java.time.Duration;"], 1),
+        ProposalHunk(["        assertEquals(200, status);"], ["        assertEquals(201, status);"], m1_line),
+    )
+    flat_before = ["package ru.company;", "        assertEquals(200, status);"]
+    flat_after = ["package ru.company;", "import java.time.Duration;", "        assertEquals(201, status);"]
+
+    kb_dir = tmp_path / "alla-kb"
+    store = FixStore(kb_dir)
+    # Сохраним и отвергнем факт для m3 под СТАРЫМ (legacy flat) id, как до обновления fact_id.
+    legacy_id = fact_id("v13:sig", "log:1", "src/T.java", 1, flat_after)
+    fact_legacy_m3 = FixFact(
+        id=legacy_id, signature="v13:sig", log_digest="log:1", tests=["ru.company.T.m3"],
+        file="src/T.java", line=1, before=flat_before, after=flat_after,
+        launch_id=777, date="2026-12-05", hunks=hunks_m3,
+    )
+    store.save(fact_legacy_m3)
+    store.forget(legacy_id, "2026-12-05")
+
+    # Новый структурированный факт для того же m3 имеет новый ID, но is_rejected_fact обязан его отклонить.
+    new_id_m3 = fact_id("v13:sig", "log:1", "src/T.java", 1, flat_after, hunks=hunks_m3)
+    assert new_id_m3 != legacy_id
+    fact_new_m3 = FixFact(
+        id=new_id_m3, signature="v13:sig", log_digest="log:1", tests=["ru.company.T.m3"],
+        file="src/T.java", line=1, before=flat_before, after=flat_after,
+        launch_id=778, date="2026-12-06", hunks=hunks_m3,
+    )
+    assert store.is_rejected_fact(fact_new_m3) is True
+
+    # Предложение с ФАЙЛ: src/T.java:<m3_line> и БЕЗ номера строки у первого блока (import на строке 1)
+    # после revert должно распознаваться как отвергнутое по разрешённым позициям (1, m3_line).
+    run_dir = tmp_path / "alla-reports" / "778-run"
+    paths = ws.RunPaths(run_dir)
+    paths.proposal("01").parent.mkdir(parents=True)
+    entry = {"file_id": "01", "kb_dir": str(kb_dir), "signature": "v13:sig", "log_digest": "log:1"}
+    paths.proposal("01").write_text(
+        f"РЕШЕНИЕ: исправить\nФАЙЛ: src/T.java:{m3_line}\n"
+        "БЫЛО:\npackage ru.company;\n"
+        "СТАЛО:\npackage ru.company;\nimport java.time.Duration;\n"
+        f"БЫЛО (строка {m3_line}):\n        assertEquals(200, status);\n"
+        "СТАЛО:\n        assertEquals(201, status);\n"
+        "ПОЧЕМУ: m3.\n",
+        encoding="utf-8",
+    )
+    assert rejected_proposal(paths, entry, tmp_path) is True
+
+    # Отвергнем m1 и проверим, что соседний метод m2 (в 9 строках, < LINE_WINDOW) НЕ считается отвергнутым.
+    id_m1 = fact_id("v13:sig", "log:1", "src/T.java", 1, flat_after, hunks=hunks_m1)
+    fact_m1 = FixFact(
+        id=id_m1, signature="v13:sig", log_digest="log:1", tests=["ru.company.T.m1"],
+        file="src/T.java", line=1, before=flat_before, after=flat_after,
+        launch_id=778, date="2026-12-06", hunks=hunks_m1,
+    )
+    store.save(fact_m1)
+    store.forget(id_m1, "2026-12-06")
+
+    paths.proposal("01").write_text(
+        f"РЕШЕНИЕ: исправить\nФАЙЛ: src/T.java:{m2_line}\n"
+        "БЫЛО (строка 1):\npackage ru.company;\n"
+        "СТАЛО:\npackage ru.company;\nimport java.time.Duration;\n"
+        f"БЫЛО (строка {m2_line}):\n        assertEquals(200, status);\n"
+        "СТАЛО:\n        assertEquals(201, status);\n"
+        "ПОЧЕМУ: m2.\n",
+        encoding="utf-8",
+    )
+    assert rejected_proposal(paths, entry, tmp_path) is False
+
+    # Вставка несвязанной строки выше обоих блоков (сдвиг на +1) не должна снимать reject для m3.
+    target.write_text("// unrelated comment\n" + target.read_text(encoding="utf-8"), encoding="utf-8")
+    shifted_m3 = m3_line + 1
+    paths.proposal("01").write_text(
+        f"РЕШЕНИЕ: исправить\nФАЙЛ: src/T.java:{shifted_m3}\n"
+        "БЫЛО (строка 2):\npackage ru.company;\n"
+        "СТАЛО:\npackage ru.company;\nimport java.time.Duration;\n"
+        f"БЫЛО (строка {shifted_m3}):\n        assertEquals(200, status);\n"
+        "СТАЛО:\n        assertEquals(201, status);\n"
+        "ПОЧЕМУ: m3 shifted.\n",
+        encoding="utf-8",
+    )
+    assert rejected_proposal(paths, entry, tmp_path) is True
+
+
+def test_single_hunk_blank_line_rejection_does_not_collide_with_multi_hunk_fact(tmp_path: Path) -> None:
+    """[P2] Одноблочный reject с пустой строкой не должен отклонять двухблочный факт в is_rejected_fact."""
+    from alla_skill_lib.fix_facts import FixFact, FixStore, fact_id
+    from alla_skill_lib.proposals import ProposalHunk
+
+    kb_dir = tmp_path / "alla-kb"
+    store = FixStore(kb_dir)
+    # _flatten_hunks для двух блоков вставляет "" между блоками:
+    flat_before = ["a();", "", "b();"]
+    flat_after = ["a2();", "", "b2();"]
+    single_id = fact_id("v13:sig", "log:1", "src/T.java", 10, flat_after)
+    single_fact = FixFact(
+        id=single_id, signature="v13:sig", log_digest="log:1", tests=["ru.company.T.m1"],
+        file="src/T.java", line=10, before=flat_before, after=flat_after,
+        launch_id=777, date="2026-12-06",
+    )
+    store.save(single_fact)
+    store.forget(single_id, "2026-12-06")
+
+    multi_hunks = (
+        ProposalHunk(["a();"], ["a2();"], 10),
+        ProposalHunk(["b();"], ["b2();"], 40),
+    )
+    multi_id = fact_id("v13:sig", "log:1", "src/T.java", 10, flat_after, hunks=multi_hunks)
+    multi_fact = FixFact(
+        id=multi_id, signature="v13:sig", log_digest="log:1", tests=["ru.company.T.m1"],
+        file="src/T.java", line=10, before=flat_before, after=flat_after,
+        launch_id=778, date="2026-12-06", hunks=multi_hunks,
+    )
+    assert store.is_rejected_fact(multi_fact) is False
+
+
+def test_code_hints_skips_symlink_cycles_without_crashing(tmp_path: Path) -> None:
+    """[P2] Циклический симлинк с тем же именем файла не роняет поиск корректного исходника."""
+    project = tmp_path / "proj"
+    _write(
+        project,
+        "src/test/java/ru/company/OrderTest.java",
+        "package ru.company;\nclass OrderTest { void create() {} }\n",
+    )
+    bad_dir = project / "misc"
+    bad_dir.mkdir(parents=True)
+    loop_a = bad_dir / "OrderTest.java"
+    loop_b = bad_dir / "Loop.java"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    hints = hints_for_cluster(ProjectIndex(project), ["ru.company.OrderTest.create"], [])
+    assert [h.path for h in hints] == ["src/test/java/ru/company/OrderTest.java"]
