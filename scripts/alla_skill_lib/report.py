@@ -1740,7 +1740,15 @@ def _unit_growth_tags(unit: list[_Problem]) -> list[str]:
         tag = _growth_tag(unit[0].delta)
         return [tag] if tag else []
     if all(p.delta_status == "recurring" and p.delta and p.delta.get("prev_members") for p in unit):
-        prev = sum(int(p.delta["prev_members"]) for p in unit if p.delta)
+        if all(isinstance(p.delta.get("baseline_members"), Mapping) for p in unit if p.delta):
+            union_rows: dict[str, int] = {}
+            for p in unit:
+                assert p.delta is not None
+                for row_id, count in p.delta["baseline_members"].items():
+                    union_rows[str(row_id)] = max(union_rows.get(str(row_id), 0), int(count))
+            prev = sum(union_rows.values())
+        else:
+            prev = sum(int(p.delta["prev_members"]) for p in unit if p.delta)
         cur = sum(p.size for p in unit)
         return [f"выросла: {prev} → {cur}"] if cur > prev else []
     if len(grown) == 1:

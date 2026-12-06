@@ -43,6 +43,7 @@ from alla_skill_lib.kb import (
     secret_lines,
 )
 from alla_skill_lib.proposals import (
+    LINE_WINDOW,
     Proposal,
     ProposalFiles,
     ProposalHunk,
@@ -146,12 +147,29 @@ class FixFact:
         return fact
 
 
-def fact_id(signature: str, log_digest: str, file: str, line: int, after: list[str]) -> str:
+def fact_id(
+    signature: str,
+    log_digest: str,
+    file: str,
+    line: int,
+    after: list[str],
+    hunks: tuple[ProposalHunk, ...] = (),
+) -> str:
     """Свой у каждой пары сигнатура + лог (сигнатура, которая сама называет причину, лог не
     берёт, и разные причины за ней — разные факты) и у каждой правки (другая проверенная правка
-    той же строки — другой эксперимент, а не перезапись прежнего) — ревью Grok."""
+    той же строки или другого блока в многоблочной правке — другой эксперимент, а не перезапись
+    прежнего) — ревью Grok, Codex."""
     # JSON, а не склейка через «|»: строка СТАЛО с «|» иначе совпала бы с двумя строками (ревью Grok).
-    key = json.dumps([signature, log_digest, file, line, after], ensure_ascii=False)
+    if len(hunks) > 1:
+        payload: list[Any] = [
+            signature,
+            log_digest,
+            file,
+            [[h.line, list(h.after)] for h in hunks],
+        ]
+    else:
+        payload = [signature, log_digest, file, line, after]
+    key = json.dumps(payload, ensure_ascii=False)
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
@@ -323,7 +341,7 @@ def record_checked(
                 for idx, h in enumerate(proposal.hunks)
             )
         fact = FixFact(fact_id(str(entry["signature"]), str(entry["log_digest"]), file,
-                               line, list(proposal.after)),
+                               line, list(proposal.after), hunks=hunks),
                        str(entry["signature"]), str(entry["log_digest"]), names, file,
                        line, list(proposal.before), list(proposal.after),
                        run.get("launch_id"), today, datetime.now().isoformat(timespec="seconds"),
@@ -544,9 +562,35 @@ def rejected_proposal(paths: ws.RunPaths, entry: dict[str, Any]) -> bool:
         if (isinstance(data, dict) and data.get(REJECTED)
                 and data.get("signature") == entry["signature"]
                 and data.get("log_digest") == entry["log_digest"]
-                and data.get("file") == file and data.get("after") == list(proposal.after)):
+                and data.get("file") == file
+                and _matches_rejected_hunks(data, proposal)):
             return True
     return False
+
+
+def _matches_rejected_hunks(data: dict[str, Any], proposal: Proposal) -> bool:
+    """Сверка отвергнутой правки: для многоблочных правок проверяем структуру и позиции блоков."""
+    saved_hunks = data.get("hunks")
+    if len(proposal.hunks) > 1:
+        if not isinstance(saved_hunks, list) or len(saved_hunks) != len(proposal.hunks):
+            return False
+        for idx, (saved_h, prop_h) in enumerate(zip(saved_hunks, proposal.hunks)):
+            if not isinstance(saved_h, dict):
+                return False
+            if saved_h.get("after") != list(prop_h.after):
+                return False
+            if saved_h.get("before") != list(prop_h.before):
+                return False
+            saved_line = saved_h.get("line")
+            prop_line = prop_h.line if prop_h.line is not None else (proposal.line if idx == 0 else None)
+            if (isinstance(saved_line, int) and not isinstance(saved_line, bool)
+                    and prop_line is not None
+                    and abs(saved_line - prop_line) > LINE_WINDOW):
+                return False
+        return True
+    if isinstance(saved_hunks, list) and len(saved_hunks) > 1:
+        return False
+    return data.get("after") == list(proposal.after)
 
 
 def fix_why(fact: FixFact) -> str:

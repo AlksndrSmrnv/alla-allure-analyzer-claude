@@ -993,3 +993,118 @@ def test_parse_proposal_gives_clear_error_on_malformed_hunk_line_headers(tmp_pat
     assert any("не диапазон" in err for err in errs_range), errs_range
 
 
+def test_code_hints_rejects_symlinks_outside_root_before_reading_package(tmp_path: Path) -> None:
+    """[P1] Симлинк .java наружу или в .alla-sut не читается в _match_by_package/_hint_from_frame/best_matches."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    outside = _write(tmp_path, "outside/LeakTest.java", "package ru.company;\nclass LeakTest { void run() {} }\n")
+    sut_dir = project / ".alla-sut" / "svc" / "trees" / "abc"
+    sut_dir.mkdir(parents=True)
+    sut_target = sut_dir / "SutLeakTest.java"
+    sut_target.write_text("package ru.company;\nclass SutLeakTest { void run() {} }\n", encoding="utf-8")
+
+    flat_dir = project / "src" / "test" / "kotlin"
+    flat_dir.mkdir(parents=True)
+    (flat_dir / "LeakTest.java").symlink_to(outside)
+    (flat_dir / "SutLeakTest.java").symlink_to(sut_target)
+
+    idx = ProjectIndex(project)
+    assert hints_for_cluster(
+        idx,
+        ["ru.company.LeakTest.run", "ru.company.SutLeakTest.run"],
+        [
+            "    at ru.company.LeakTest.run(LeakTest.java:2)",
+            "    at ru.company.SutLeakTest.run(SutLeakTest.java:2)",
+        ],
+    ) == []
+
+
+def test_fix_fact_multi_hunk_identity_and_rejection_distinguish_hunk_locations(tmp_path: Path) -> None:
+    """[P1] Две многоблочные правки с одинаковым текстом в разных методах имеют разные fact_id и reject."""
+    from alla_skill_lib import workspace as ws
+    from alla_skill_lib.fix_facts import FixFact, FixStore, fact_id, rejected_proposal
+    from alla_skill_lib.proposals import ProposalHunk
+
+    hunks_a = (
+        ProposalHunk(["package ru.company;"], ["package ru.company;", "import java.time.Duration;"], 1),
+        ProposalHunk(["assertEquals(200, status);"], ["assertEquals(201, status);"], 12),
+    )
+    hunks_b = (
+        ProposalHunk(["package ru.company;"], ["package ru.company;", "import java.time.Duration;"], 1),
+        ProposalHunk(["assertEquals(200, status);"], ["assertEquals(201, status);"], 80),
+    )
+    flat_before = ["package ru.company;", "assertEquals(200, status);"]
+    flat_after = ["package ru.company;", "import java.time.Duration;", "assertEquals(201, status);"]
+
+    id_a = fact_id("v13:sig", "log:1", "src/OrderTest.java", 1, flat_after, hunks=hunks_a)
+    id_b = fact_id("v13:sig", "log:1", "src/OrderTest.java", 1, flat_after, hunks=hunks_b)
+    assert id_a != id_b
+
+    kb_dir = tmp_path / "alla-kb"
+    store = FixStore(kb_dir)
+    fact_a = FixFact(
+        id=id_a, signature="v13:sig", log_digest="log:1", tests=["ru.company.OrderTest.m1"],
+        file="src/OrderTest.java", line=1, before=flat_before, after=flat_after,
+        launch_id=777, date="2026-12-06", hunks=hunks_a,
+    )
+    store.save(fact_a)
+    store.forget(id_a, "2026-12-06")
+
+    run_dir = tmp_path / "alla-reports" / "777-run"
+    paths = ws.RunPaths(run_dir)
+    paths.proposal("01").parent.mkdir(parents=True)
+    entry = {"file_id": "01", "kb_dir": str(kb_dir), "signature": "v13:sig", "log_digest": "log:1"}
+
+    # Предложение в том же месте (метод A, строка 12) распознаётся как отвергнутое.
+    paths.proposal("01").write_text(
+        "РЕШЕНИЕ: исправить\nФАЙЛ: src/OrderTest.java:1\n"
+        "БЫЛО (строка 1):\npackage ru.company;\n"
+        "СТАЛО:\npackage ru.company;\nimport java.time.Duration;\n"
+        "БЫЛО (строка 12):\nassertEquals(200, status);\n"
+        "СТАЛО:\nassertEquals(201, status);\n"
+        "ПОЧЕМУ: Метод A.\n",
+        encoding="utf-8",
+    )
+    assert rejected_proposal(paths, entry) is True
+
+    # Предложение с тем же текстом, но в другом методе (строка 80) — НЕ отвергнуто.
+    paths.proposal("01").write_text(
+        "РЕШЕНИЕ: исправить\nФАЙЛ: src/OrderTest.java:1\n"
+        "БЫЛО (строка 1):\npackage ru.company;\n"
+        "СТАЛО:\npackage ru.company;\nimport java.time.Duration;\n"
+        "БЫЛО (строка 80):\nassertEquals(200, status);\n"
+        "СТАЛО:\nassertEquals(201, status);\n"
+        "ПОЧЕМУ: Метод B.\n",
+        encoding="utf-8",
+    )
+    assert rejected_proposal(paths, entry) is False
+
+
+def test_apply_preview_computes_weakening_warnings_per_hunk_even_when_offsetting(tmp_path: Path) -> None:
+    """[P2] Встречные смены ожидаемых значений (200→201 и 201→200) не обнуляют предупреждение preview."""
+    _write(
+        tmp_path,
+        "src/T.java",
+        "class T {\n"
+        "    void a() {\n"
+        "        assertEquals(200, api.create());\n"
+        "    }\n"
+        "    void b() {\n"
+        "        assertEquals(201, api.update());\n"
+        "    }\n"
+        "}\n",
+    )
+    proposal = parse_proposal(
+        "РЕШЕНИЕ: исправить\nФАЙЛ: src/T.java:3\n"
+        "БЫЛО (строка 3):\n        assertEquals(200, api.create());\n"
+        "СТАЛО:\n        assertEquals(201, api.create());\n"
+        "БЫЛО (строка 6):\n        assertEquals(201, api.update());\n"
+        "СТАЛО:\n        assertEquals(200, api.update());\n"
+        "ПОЧЕМУ: Поменялись коды ответа.\n"
+    )
+    preview = apply_proposal(proposal, tmp_path, confirm=False, files=_files(tmp_path))
+    assert preview.status == "diff"
+    assert "Проверь:" in preview.text
+
+
+

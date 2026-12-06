@@ -1976,3 +1976,68 @@ def test_log_gate_splits_stale_same_millisecond_background_but_keeps_recurring_c
         other_bg + cause_a_2,
         stale_bg + cause_b,
     )) == [[1, 2], [3]]
+
+
+def test_log_gate_processes_all_standalone_http_sections() -> None:
+    """[P2] Несколько самостоятельных HTTP-секций (502 и 403) все попадают в gate и различают падения."""
+    t1 = make_failed_test_summary(
+        test_result_id=1, status_message=ASSERT_500, failed_step_path="Checkout",
+        log_snippet=(
+            "--- [HTTP: req1.json] ---\nHTTP статус: 502\nupstream gateway timeout\n\n"
+            "--- [HTTP: req2.json] ---\nHTTP статус: 403\naccess denied for merchant A\n"
+        ),
+    )
+    t2 = make_failed_test_summary(
+        test_result_id=2, status_message=ASSERT_500, failed_step_path="Checkout",
+        log_snippet=(
+            "--- [HTTP: req1.json] ---\nHTTP статус: 502\nupstream gateway timeout\n\n"
+            "--- [HTTP: req2.json] ---\nHTTP статус: 404\nresource not found\n"
+        ),
+    )
+    blocks_1 = _log_error_blocks(t1, head_lines=20, tail_lines=20)
+    statuses_1 = frozenset().union(*(b.http_statuses for b in blocks_1))
+    assert statuses_1 == frozenset({"http=502", "http=403"})
+    blocks_2 = _log_error_blocks(t2, head_lines=20, tail_lines=20)
+    statuses_2 = frozenset().union(*(b.http_statuses for b in blocks_2))
+    assert statuses_2 == frozenset({"http=502", "http=404"})
+
+
+def test_log_gate_preserves_repeated_timestamps_and_keeps_recurring_shared_error() -> None:
+    """[P2] Ошибка, встретившаяся и в общий момент, и повторно в другое время — не разовый фон."""
+    shared_ts_1 = (
+        "[ERROR] [10/14/2026 11:01:06.104] [akka://svc/user/db] "
+        "Database shard coordinator unavailable\n"
+    )
+    shared_ts_2 = (
+        "[ERROR] [10/14/2026 11:02:19.551] [akka://svc/user/db] "
+        "Database shard coordinator unavailable\n"
+    )
+    shared_ts_3 = (
+        "[ERROR] [10/14/2026 11:03:42.812] [akka://svc/user/db] "
+        "Database shard coordinator unavailable\n"
+    )
+    rem_a = (
+        "[ERROR] [10/14/2026 11:02:20.100] [akka://svc/user/order] "
+        "Order creation failed: warehouse stock table locked\n"
+    )
+    rem_b = (
+        "[ERROR] [10/14/2026 11:03:43.200] [akka://svc/user/order] "
+        "Order creation rejected: customer sanctions watchlist match\n"
+    )
+    # Оба теста видят shared_ts_1, но каждый видит ту же ошибку ещё и в своё время (ts_2 / ts_3):
+    # она НЕ должна списываться как разовый фон и остаётся SHARED (не SPLIT).
+    from alla_core.services.clustering_service import _LogErrorGate
+
+    pair = _orders(
+        shared_ts_1 + "\n" + shared_ts_2 + "\n" + rem_a,
+        shared_ts_1 + "\n" + shared_ts_3 + "\n" + rem_b,
+    )
+    blocks = [_log_error_blocks(f, head_lines=20, tail_lines=20) for f in pair]
+    gate = _LogErrorGate(blocks, threshold=0.30, ngram_range=(1, 2))
+    assert gate.verdict(0, 1) == _LogErrorGate.SHARED
+    # А когда общий блок встретился ровно один раз в один и тот же момент — это разовый фон (SPLIT).
+    pair_once = _orders(shared_ts_1 + "\n" + rem_a, shared_ts_1 + "\n" + rem_b)
+    blocks_once = [_log_error_blocks(f, head_lines=20, tail_lines=20) for f in pair_once]
+    gate_once = _LogErrorGate(blocks_once, threshold=0.30, ngram_range=(1, 2))
+    assert gate_once.verdict(0, 1) == _LogErrorGate.SPLIT
+

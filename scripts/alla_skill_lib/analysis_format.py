@@ -613,8 +613,8 @@ LOG_NOT_FOUND_ERROR = (
     "лог операции этого теста не найден (пометка в «Данных») — в «НЕ ХВАТАЕТ:» назови его: "
     "лог сервиса за время теста с записями его операции"
 )
-_ENV_EVIDENCE_RE = re.compile(
-    r"(?:\b(?:"
+_ENV_KEYWORD_RE = re.compile(
+    r"\b(?:"
     r"ConnectionRefused(?:Error)?|Connection\s+refused|ECONNREFUSED"
     r"|ConnectException|ConnectTimeout(?:Error)?|Connection\s+reset|ConnectionReset(?:Error)?|ECONNRESET"
     r"|UnknownHostException|Name\s+or\s+service\s+not\s+known|Could\s+not\s+resolve\s+host"
@@ -622,8 +622,21 @@ _ENV_EVIDENCE_RE = re.compile(
     r"|NoRouteToHost(?:Exception)?|No\s+route\s+to\s+host|Network\s+is\s+unreachable|ENETUNREACH"
     r"|SSLHandshakeException|CertPathBuilderException|CERTIFICATE_VERIFY_FAILED"
     r"|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout"
-    r")\b|(?<![.\d-])(?:502|503|504)(?![.\d-])"
-    r"(?!\s*(?:ms|s|sec|bytes?|kb|mb|rows?|items?|шт|мс|сек)\b))",
+    r")\b",
+    re.IGNORECASE,
+)
+_EXPECTED_STATUS_STRIP_RE = re.compile(
+    r"(?:\b(?:expected|ожидал(?:ся|ось|ась|ись)?)\s*[:=]?\s*[<(\[\"'«]?\s*(?:502|503|504)\b"
+    r"|\.\w+:\s*(?:502|503|504)\b)",
+    re.IGNORECASE,
+)
+_ENV_OBSERVED_STATUS_RE = re.compile(
+    r"(?:"
+    r"(?:HTTP(?:/\d(?:\.\d)?)?|status(?:[_-]?code)?|статус|код(?:\s+ответа)?|code"
+    r"|was|got|returned|received|actual|получен[оа]?|вернул[оа]?|приш(?:ёл|ло|ла)|->|=>)"
+    r"\s*[:=]?\s*[<(\[\"'«]?\s*(?:502|503|504)"
+    r"|(?<![.\d:-])(?:502|503|504)\s+(?:Bad|Service|Gateway)"
+    r")(?![.\d-])(?!\s*(?:ms|s|sec|bytes?|kb|mb|rows?|items?|шт|мс|сек)\b)",
     re.IGNORECASE,
 )
 _HTTP_META_STRIP_RE = re.compile(
@@ -730,6 +743,29 @@ def quotes_checked_source(analysis: ClusterAnalysis, sources: dict[str, dict[str
     return False
 
 
+_BENIGN_BODY_VAL_RE = re.compile(
+    r"</(?:faultstring|errorMessage)>|\b(?:null|none|nil|false|true|ok|success)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_env_evidence(quote: str) -> bool:
+    """В цитате есть сетевой сбой или фактически полученный статус 502/503/504 (не expected и не номер строки)."""
+    if _ENV_KEYWORD_RE.search(quote):
+        return True
+    cleaned = _EXPECTED_STATUS_STRIP_RE.sub(" ", quote)
+    return bool(_ENV_OBSERVED_STATUS_RE.search(cleaned))
+
+
+def _has_embedded_http_error_details(quote: str) -> bool:
+    """Извлечь тело ответа / значение поля ошибки из сообщения или трейса и проверить его содержание."""
+    match = _EMBEDDED_HTTP_BODY_RE.search(quote)
+    if not match:
+        return False
+    tail = _BENIGN_BODY_VAL_RE.sub(" ", quote[match.end():])
+    return _has_http_error_details(tail)
+
+
 def _has_http_error_details(quote: str) -> bool:
     """В цитате ответа HTTP есть осмысленные детали ошибки, а не только голый код/запрос/метаданные."""
     stripped = _HTTP_META_STRIP_RE.sub(" ", quote)
@@ -775,7 +811,7 @@ def _proven_without_service_log(
         return bool(code_errors) and any(_has_file_ref_syntax(line) for line in analysis.code)
     verified = _verified_observations(analysis, sources)
     if category == "окружение":
-        return any(_ENV_EVIDENCE_RE.search(obs.quote) for obs, _record in verified)
+        return any(_has_env_evidence(obs.quote) for obs, _record in verified)
     if category in SERVICE_FAULT_CATEGORIES:
         for obs, record in verified:
             if (
@@ -786,8 +822,7 @@ def _proven_without_service_log(
                 return True
             if (
                 record.get("kind") in ("message", "trace")
-                and _EMBEDDED_HTTP_BODY_RE.search(obs.quote)
-                and _has_http_error_details(obs.quote)
+                and _has_embedded_http_error_details(obs.quote)
             ):
                 return True
     return False

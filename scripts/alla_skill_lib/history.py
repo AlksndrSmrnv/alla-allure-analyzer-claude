@@ -155,6 +155,7 @@ def run_records(
             "launch_id": run["launch_id"],
             "launch_name": run.get("launch_name"),
             "project_id": run.get("project_id"),
+            "project_module": str(run.get("project_module") or ""),
             "run": run_name,
             "file_id": file_id,
             "signature": entry["signature"],
@@ -261,7 +262,29 @@ def _launch_matches_scope(
     non_green = [r for r in records if not r.get("green")]
     if current_modules is None:
         return bool(non_green)
-    return any(str(r.get("module") or "") in current_modules for r in non_green)
+    if any(str(r.get("module") or "") in current_modules for r in non_green):
+        return True
+    if project_module and any(str(r.get("project_module") or "") == project_module for r in non_green):
+        return True
+    return False
+
+
+def baseline_project_mismatch(
+    history: list[dict[str, Any]],
+    compare_launch_id: int,
+    project_id: int | None,
+) -> int | None:
+    """Если ``compare_launch_id`` есть в истории, но относится к другому ``project_id`` — вернуть его."""
+    latest_by_launch = _latest_runs_by_launch(history)
+    entry = latest_by_launch.get(compare_launch_id)
+    if entry is None:
+        return None
+    rec_project = next(
+        (r.get("project_id") for r in entry[1] if r.get("project_id") is not None), None
+    )
+    if not _same_project(rec_project, project_id) and isinstance(rec_project, int):
+        return rec_project
+    return None
 
 
 def _sanitize_resolved_label(raw: Any, file_id: str) -> str:
@@ -340,8 +363,15 @@ def launch_delta(
     if compare_launch_id is not None:
         if compare_launch_id == launch_id or compare_launch_id not in latest_by_launch:
             return None
+        candidate_records = latest_by_launch[compare_launch_id][1]
+        rec_project = next(
+            (r.get("project_id") for r in candidate_records if r.get("project_id") is not None),
+            None,
+        )
+        if not _same_project(rec_project, project_id):
+            return None
         baseline_id = compare_launch_id
-        baseline_records = latest_by_launch[compare_launch_id][1]
+        baseline_records = candidate_records
     else:
         best_key: tuple[str, str, int] | None = None
         for lid, (key, recs) in latest_by_launch.items():
@@ -374,7 +404,11 @@ def launch_delta(
     elif current_modules is None:
         scoped_baseline = non_green
     else:
-        scoped_baseline = [r for r in non_green if str(r.get("module") or "") in current_modules]
+        scoped_baseline = [
+            r for r in non_green
+            if str(r.get("module") or "") in current_modules
+            or (not clusters and project_module and str(r.get("project_module") or "") == project_module)
+        ]
 
     cluster_deltas: dict[str, dict[str, Any]] = {}
     matched_baseline: set[int] = set()
@@ -408,15 +442,13 @@ def launch_delta(
         if matched:
             for idx, _ in matched:
                 matched_baseline.add(idx)
-            chosen = [rec for _, rec in matched]
-            member_values = [
-                int(rec["members"])
-                for rec in chosen
-                if isinstance(rec.get("members"), int)
-                and not isinstance(rec.get("members"), bool)
-                and rec["members"] > 0
-            ]
-            prev_members = sum(member_values) if member_values else None
+            baseline_members: dict[str, int] = {}
+            for idx, rec in matched:
+                raw_m = rec.get("members")
+                if isinstance(raw_m, int) and not isinstance(raw_m, bool) and raw_m > 0:
+                    row_key = str(rec.get("file_id") or f"idx-{idx}")
+                    baseline_members[row_key] = raw_m
+            prev_members = sum(baseline_members.values()) if baseline_members else None
             grown = prev_members is not None and cur_members > prev_members
             rec_info = recurrence(
                 history,
@@ -436,6 +468,7 @@ def launch_delta(
                 "launches": launches,
                 "first_date": first_date,
                 "prev_members": prev_members,
+                "baseline_members": baseline_members,
                 "members": cur_members,
                 "grown": grown,
             }

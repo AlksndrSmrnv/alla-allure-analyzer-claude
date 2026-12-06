@@ -115,6 +115,7 @@ from alla_skill_lib.feedback import (
 )
 from alla_skill_lib.history import (
     append_changed_run,
+    baseline_project_mismatch,
     green_run_records,
     is_fetch_complete,
     launch_delta,
@@ -1395,6 +1396,7 @@ def _write_run(
         complete_fetch=fetch_complete,
     )
     if compare is not None and delta is None:
+        mismatch_pid = baseline_project_mismatch(history, compare, resolved_project_id)
         if not fetch_complete and not entries:
             local_warnings.append(
                 f"Сравнение с прогоном #{compare} пропущено: выгрузка прогона "
@@ -1403,6 +1405,11 @@ def _write_run(
         elif compare == triage.launch_id:
             local_warnings.append(
                 f"Сравнение с прогоном #{compare} пропущено: это тот же самый прогон."
+            )
+        elif mismatch_pid is not None:
+            local_warnings.append(
+                f"Сравнение с прогоном #{compare} пропущено: он относится к другому "
+                f"проекту TestOps ({mismatch_pid})."
             )
         else:
             local_warnings.append(

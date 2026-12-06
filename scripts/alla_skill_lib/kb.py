@@ -299,9 +299,22 @@ def missing_fingerprint_lines(fingerprint: str, text: str) -> list[str]:
     return _missing_in(fingerprint, normalize_fp(text))
 
 
+def _fp_line_in(needle: str, haystack: str) -> bool:
+    """Подстрока признака в тексте с границей цифр по краям, чтобы ``errorCode=6`` не матчил ``60``."""
+    if not needle:
+        return False
+    lead = needle[0].isdigit()
+    trail = needle[-1].isdigit()
+    if not lead and not trail:
+        return needle in haystack
+    prefix = r"(?<!\d)" if lead else ""
+    suffix = r"(?!\d)" if trail else ""
+    return re.search(f"{prefix}{re.escape(needle)}{suffix}", haystack) is not None
+
+
 def _missing_in(fingerprint: str, haystack: str) -> list[str]:
     """То же для уже нормализованного текста: его нормализуют один раз на кластер."""
-    return [line for line in fingerprint_lines(fingerprint) if normalize_fp(line) not in haystack]
+    return [line for line in fingerprint_lines(fingerprint) if not _fp_line_in(normalize_fp(line), haystack)]
 
 
 def fingerprint_hits(fingerprint: str, text: str) -> bool:

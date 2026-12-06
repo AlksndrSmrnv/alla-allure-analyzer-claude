@@ -174,6 +174,8 @@ class ProjectIndex:
         for candidate in self.candidates(stem):
             if PurePath(name).suffix and candidate.name != name:
                 continue
+            if not self.is_safe_path(candidate):
+                continue
             score = _common_tail(candidate.with_suffix("").parts, _strip_suffix(parts))
             if score > best_score:
                 best, best_score = [candidate], score
@@ -352,7 +354,9 @@ def _match_by_package(index: ProjectIndex, full_name: str) -> _FullNameMatch:
         package = ".".join(class_parts[:-1])
         matches = [
             path for path in index.candidates(outer)
-            if path.suffix in JVM_EXTENSIONS and _package_of(index.root / path) == package
+            if path.suffix in JVM_EXTENSIONS
+            and index.is_safe_path(path)
+            and _package_of(index.root / path) == package
         ]
         if not matches:
             continue
@@ -503,7 +507,9 @@ def _hint_from_frame(index: ProjectIndex, frame: str) -> CodeHint | None:
             pkg_str = ".".join(package)
             pkg_matches = [
                 path for path in index.candidates(PurePath(filename).stem)
-                if path.name == filename and _package_of(index.root / path) == pkg_str
+                if path.name == filename
+                and index.is_safe_path(path)
+                and _package_of(index.root / path) == pkg_str
             ]
             if len(pkg_matches) == 1:
                 match = pkg_matches[0]

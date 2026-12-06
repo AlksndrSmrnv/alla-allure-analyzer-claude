@@ -185,11 +185,11 @@ def test_launch_delta_classifies_new_recurring_grown_and_resolved() -> None:
 
     assert delta["clusters"]["01"] == {
         "status": "recurring", "launches": 1, "first_date": "2026-10-01",
-        "prev_members": 3, "members": 3, "grown": False,
+        "prev_members": 3, "baseline_members": {"01": 3}, "members": 3, "grown": False,
     }
     assert delta["clusters"]["02"] == {
         "status": "recurring", "launches": 2, "first_date": "2026-09-25",
-        "prev_members": 3, "members": 12, "grown": True,
+        "prev_members": 3, "baseline_members": {"02": 3}, "members": 12, "grown": True,
     }
     assert delta["clusters"]["03"] == {"status": "new", "members": 4}
     # Кластер без данных (auto) не помечается ложно как «новый» против незелёного прогона.
@@ -874,4 +874,92 @@ def test_run_records_prefers_confirmed_category_over_model_category() -> None:
     confirmed = {"01": {"category": "приложение", "cause": "Баг в AuthController"}}
     recs = history.run_records(run, analyses, set(), "10-run", confirmed=confirmed)
     assert recs[0]["category"] == "приложение"
+
+
+def test_explicit_compare_enforces_project_isolation_in_delta_and_cli(
+    project: Path, testops: FakeTestOps, monkeypatch: Any, capsys: Any,
+) -> None:
+    """[P1] --compare между разными проектами TestOps отклоняется и даёт явное предупреждение."""
+    rows = [_hist_row(100, "01", signature="v13:same", project_id=2, members=4)]
+    clusters = [_cluster_entry("01", signature="v13:same", member_count=4)]
+    assert history.launch_delta(
+        rows, launch_id=101, clusters=clusters, project_id=1, compare_launch_id=100
+    ) is None
+    assert history.baseline_project_mismatch(rows, 100, 1) == 2
+
+    # Сквозной вызов prepare --compare против прогона другого проекта.
+    env_file = project / ".qwen" / "alla.env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text(
+        "ALLURE_ENDPOINT=https://testops.example\nALLURE_PROJECT_ID=1\n",
+        encoding="utf-8",
+    )
+    reports = project / "alla-reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    history.append_run(reports, rows)
+
+    from alla_skill_lib import cli
+
+    FakeTestOps(default_launch(785)).install(monkeypatch)
+    rc = cli.cmd_prepare(785, project, reports, fresh=True, compare=100)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "относится к другому проекту TestOps (2)" in out
+    run_dirs = sorted(p for p in reports.iterdir() if p.is_dir() and p.name.startswith("785-"))
+    assert run_dirs
+    run = json.loads((run_dirs[-1] / "run.json").read_text(encoding="utf-8"))
+    assert run["delta"] is None
+
+
+def test_failing_run_retains_project_module_so_subsequent_green_run_reports_resolved() -> None:
+    """[P2] Неразрешённый module='' кластера не мешает следующему зелёному прогону модуля orders."""
+    failed_run = {
+        "launch_id": 200,
+        "launch_name": "Orders",
+        "created_at": "2026-10-05T09:00:00",
+        "project_id": 5,
+        "project_module": "orders",
+        "clusters": [
+            {"file_id": "01", "signature": "v13:x", "module": "", "label": "Orders 500", "member_count": 3},
+        ],
+    }
+    recs = history.run_records(failed_run, {}, set(), "200-run")
+    assert recs[0]["project_module"] == "orders"
+
+    delta = history.launch_delta(
+        recs,
+        launch_id=201,
+        clusters=[],
+        project_id=5,
+        project_module="orders",
+    )
+    assert delta is not None
+    assert delta["baseline_launch_id"] == 200
+    assert delta["counts"]["resolved"] == 1
+    assert delta["resolved"][0]["label"] == "Orders 500"
+
+
+def test_merged_card_deduplicates_shared_baseline_row_for_growth(tmp_path: Path) -> None:
+    """[P2] Если 1 базовая проблема (3 теста) распалась на 2 кластера по 4 теста, рост 3 → 8, а не 6 → 8."""
+    from alla_skill_lib.related import Related, RelatedGroup
+
+    rows = [_hist_row(100, "01", signature="v13:shared", members=3, label="Order NPE")]
+    clusters = [
+        _cluster_entry("01", signature="v13:shared", member_count=4),
+        _cluster_entry("02", signature="v13:shared", member_count=4),
+    ]
+    delta = history.launch_delta(rows, launch_id=101, clusters=clusters, project_id=5)
+    assert delta is not None
+    assert delta["clusters"]["01"]["baseline_members"] == {"01": 3}
+    assert delta["clusters"]["02"]["baseline_members"] == {"01": 3}
+
+    run = make_report_run([4, 4])
+    related = Related([RelatedGroup(["01", "02"], "общая причина", 8)])
+    console, full = _render(tmp_path, run, [APP, APP], related=related, delta=delta)
+    merged_brief = next(line for line in console.splitlines() if line.startswith("**Проблема 1 и 2**"))
+    assert "выросла: 3 → 8" in merged_brief
+    assert "выросла: 6 → 8" not in merged_brief
+    merged_full = next(line for line in full.splitlines() if line.startswith("**Проблема 1 и 2**"))
+    assert "выросла: 3 → 8" in merged_full
+
 

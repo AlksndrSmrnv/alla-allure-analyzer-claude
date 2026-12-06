@@ -1023,7 +1023,11 @@ def apply_proposal(
                 "Хэш --diff не совпал с текущим diff (или не указан): файл или предложение "
                 "изменились с момента показа. Покажи пользователю diff ниже заново.\n"
             )
-        warnings = weakening_warnings(proposal.before, proposal.after, file_path=proposal.file)
+        warnings: list[str] = []
+        for hunk in proposal.hunks:
+            for warning in weakening_warnings(hunk.before, hunk.after, file_path=proposal.file):
+                if warning not in warnings:
+                    warnings.append(warning)
         if state == "unknown":
             warnings.insert(0, (
                 "правка уже применялась, файл потом менялся, и скрипт не смог установить, стоит ли она "

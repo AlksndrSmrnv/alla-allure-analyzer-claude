@@ -738,3 +738,69 @@ def test_log_not_found_does_not_fire_on_test_code_typo_and_task_has_no_contradic
     )
     assert "при 502/503/504 — и балансировщика): «нет» тут не подходит" not in task
     assert "кроме случаев, когда причина уже доказана" in task
+
+
+def test_env_exception_requires_observed_502_504_not_expected_or_line_number(tmp_path: Path) -> None:
+    """[P2] expected: <503> but was: <200> и OrderTest.java:503 не доказывают недоступность стенда."""
+    for bogus_quote in (
+        "AssertionError: expected: <503> but was: <200>",
+        "at ru.company.OrderTest.run(OrderTest.java:503)",
+    ):
+        sources = {"S1": {"kind": "message", "text": bogus_quote}}
+        analysis = parse_analysis(
+            "ЧТО СЛОМАЛОСЬ: Тест упал.\n"
+            "ПРИЧИНА: окружение — сервис недоступен.\n"
+            f"НАБЛЮДЕНИЯ:\n- [S1] «{bogus_quote}»\n"
+            "НЕ ХВАТАЕТ: нет\n"
+            "КАК ИСПРАВИТЬ:\n1. Проверить стенд.\n"
+        )
+        assert LOG_NOT_FOUND_ERROR in validate_analysis(
+            analysis, tmp_path, observed=True, sources=sources, log_not_found=True
+        ), bogus_quote
+
+    for valid_quote in (
+        "AssertionError: expected: <200> but was: <503>",
+        "HTTP/1.1 502 on POST /api/orders",
+        "POST /api/orders -> 504",
+    ):
+        sources = {"S1": {"kind": "message", "text": valid_quote}}
+        analysis = parse_analysis(
+            "ЧТО СЛОМАЛОСЬ: Сервис не ответил.\n"
+            "ПРИЧИНА: окружение — сервис недоступен.\n"
+            f"НАБЛЮДЕНИЯ:\n- [S1] «{valid_quote}»\n"
+            "НЕ ХВАТАЕТ: нет\n"
+            "КАК ИСПРАВИТЬ:\n1. Проверить стенд.\n"
+        )
+        assert validate_analysis(
+            analysis, tmp_path, observed=True, sources=sources, log_not_found=True
+        ) == [], valid_quote
+
+
+def test_embedded_http_body_check_inspects_body_not_assertion_prose(tmp_path: Path) -> None:
+    """[P2] Пустое тело ответа в «expected HTTP 200 but was 500; response body: {}» не снимает log_not_found."""
+    for empty_body_quote in (
+        "expected HTTP 200 but was 500; response body: {}",
+        'AssertionError: expected 200 but was 500; {"error": ""}',
+        'AssertionError: expected 200 but was 500; {"message": null}',
+    ):
+        sources = {"S1": {"kind": "message", "text": empty_body_quote}}
+        analysis = parse_analysis(
+            "ЧТО СЛОМАЛОСЬ: Запрос вернул 500.\n"
+            "ПРИЧИНА: приложение — внутренняя ошибка сервиса.\n"
+            f"НАБЛЮДЕНИЯ:\n- [S1] «{empty_body_quote}»\n"
+            "НЕ ХВАТАЕТ: нет\n"
+            "КАК ИСПРАВИТЬ:\n1. Починить сервис.\n"
+        )
+        assert LOG_NOT_FOUND_ERROR in validate_analysis(
+            analysis, tmp_path, observed=True, sources=sources, log_not_found=True
+        ), empty_body_quote
+
+
+def test_fingerprint_hits_enforces_numeric_boundary_for_error_codes() -> None:
+    """[P2] payment errorCode=6 не должен совпадать с payment errorCode=60."""
+    assert fingerprint_hits("payment errorCode=6", "payment errorCode=6 declined") is True
+    assert fingerprint_hits("payment errorCode=6", "payment errorCode=6") is True
+    assert fingerprint_hits("payment errorCode=6", "payment errorCode=60") is False
+    assert fingerprint_hits("payment errorCode=6", "payment errorCode=60 declined") is False
+    assert fingerprint_hits("500 Internal Server Error", "1500 Internal Server Error") is False
+

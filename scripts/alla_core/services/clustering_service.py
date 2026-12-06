@@ -47,7 +47,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -460,6 +460,24 @@ def _filter_file_error_sections(log_snippet: str) -> str:
     return "\n\n".join(kept_parts)
 
 
+_REPEAT_MARK_RE = re.compile(r"^\[строк[аи]\s[^\]]*·\s*повторялось\b[^\]]*\]\s*$")
+
+
+def _repeated_block_timestamps(raw_snippet: str) -> frozenset[str]:
+    """Субсекундные метки блоков, отмеченных ``ErrorBlocksHandler`` как повторяющиеся."""
+    tss: set[str] = set()
+    lines = raw_snippet.splitlines()
+    for idx, line in enumerate(lines):
+        if _REPEAT_MARK_RE.match(line):
+            for nxt in lines[idx + 1:]:
+                if nxt.strip():
+                    ts = _extract_block_ts(nxt)
+                    if ts is not None:
+                        tss.add(ts)
+                    break
+    return frozenset(tss)
+
+
 @dataclass(frozen=True)
 class _PreparedLog:
     """Кэш разбора секций ``log_snippet``: ``_file_error_text`` вызывается один раз."""
@@ -467,6 +485,7 @@ class _PreparedLog:
     filtered: str
     file_error_bodies: tuple[str, ...]
     http_error_bodies: tuple[str, ...] = ()
+    repeated_tss: frozenset[str] = frozenset()
 
 
 def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
@@ -479,6 +498,7 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
     """
     if not failure.log_snippet:
         return _PreparedLog("", ())
+    repeated_tss = _repeated_block_timestamps(failure.log_snippet)
     snippet = strip_source_marks(failure.log_snippet)
     if failure.log_selection_truncated:
         snippet = strip_log_selection_metadata(snippet)
@@ -492,7 +512,11 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
             if allow_fallback
             else ""
         )
-        return _PreparedLog(strict_body, (gate_body,) if gate_body else ())
+        return _PreparedLog(
+            strict_body,
+            (gate_body,) if gate_body else (),
+            repeated_tss=repeated_tss,
+        )
 
     kept_parts: list[str] = []
     file_error_bodies: list[str] = []
@@ -555,6 +579,7 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
         "\n\n".join(kept_parts),
         tuple(file_error_bodies),
         tuple(http_error_bodies),
+        repeated_tss=repeated_tss,
     )
 
 
@@ -803,7 +828,8 @@ class _ErrorBlock:
     codes: frozenset[str] = frozenset()
     http_statuses: frozenset[str] = frozenset()
     is_http: bool = False
-    raw_ts: str | None = field(default=None, compare=False, hash=False)
+    raw_tss: frozenset[str] = field(default=frozenset(), compare=False, hash=False)
+    repeated: bool = field(default=False, compare=False, hash=False)
 
 
 def _is_frame(lines: list[str], index: int) -> bool:
@@ -838,7 +864,8 @@ def _make_error_block(raw: str, *, is_http: bool) -> _ErrorBlock | None:
     )
     keys = frozenset(classes[-1:]) | num_codes | codes
     raw_ts = None if is_http else _extract_block_ts(raw)
-    return _ErrorBlock(text, keys, len(lines), codes, http_statuses, is_http=is_http, raw_ts=raw_ts)
+    raw_tss = frozenset((raw_ts,)) if raw_ts is not None else frozenset()
+    return _ErrorBlock(text, keys, len(lines), codes, http_statuses, is_http=is_http, raw_tss=raw_tss)
 
 
 def _log_error_blocks(
@@ -869,14 +896,27 @@ def _log_error_blocks(
                 background_blocks.append(block)
             else:
                 primary_blocks.append(block)
-    for http_body in prepared.http_error_bodies:
-        if primary_blocks or background_blocks:
-            break
-        block = _make_error_block(http_body, is_http=True)
-        if block is not None:
-            primary_blocks.append(block)
+    if not primary_blocks and not background_blocks:
+        for http_body in prepared.http_error_bodies:
+            block = _make_error_block(http_body, is_http=True)
+            if block is not None:
+                primary_blocks.append(block)
     blocks = primary_blocks if primary_blocks else background_blocks
-    return _compact_blocks(list(dict.fromkeys(blocks)), head_lines, tail_lines)
+    merged_tss: dict[_ErrorBlock, set[str]] = {}
+    merged_rep: dict[_ErrorBlock, bool] = {}
+    for block in blocks:
+        if block in merged_tss:
+            merged_rep[block] = True
+        else:
+            merged_rep[block] = bool(block.raw_tss & prepared.repeated_tss)
+        merged_tss.setdefault(block, set()).update(block.raw_tss)
+    deduped = [
+        replace(block, raw_tss=frozenset(tss), repeated=merged_rep[block])
+        if (tss or merged_rep[block])
+        else block
+        for block, tss in merged_tss.items()
+    ]
+    return _compact_blocks(deduped, head_lines, tail_lines)
 
 
 def _compact_blocks(
@@ -933,17 +973,23 @@ class _LogErrorGate:
         self._threshold = threshold
         index: dict[_ErrorBlock, int] = {}
         test_block_ts: list[dict[int, set[str]]] = []
+        test_block_rep: list[frozenset[int]] = []
         for test_blocks in blocks:
             ts_map: dict[int, set[str]] = {}
+            rep_ids: set[int] = set()
             for block in test_blocks:
                 bid = index.setdefault(block, len(index))
-                if block.raw_ts is not None:
-                    ts_map.setdefault(bid, set()).add(block.raw_ts)
+                if block.raw_tss:
+                    ts_map.setdefault(bid, set()).update(block.raw_tss)
+                if block.repeated:
+                    rep_ids.add(bid)
             test_block_ts.append(ts_map)
+            test_block_rep.append(frozenset(rep_ids))
         self._test_block_ts: list[dict[int, frozenset[str]]] = [
             {bid: frozenset(ts_set) for bid, ts_set in ts_map.items()}
             for ts_map in test_block_ts
         ]
+        self._test_block_rep = test_block_rep
         self._block_strong_keys = [block.keys - _GENERIC_EXCEPTION_KEYS for block in index]
         self._block_generic_keys = [block.keys & _GENERIC_EXCEPTION_KEYS for block in index]
         self._sets = [frozenset(index[block] for block in test_blocks)
@@ -999,6 +1045,7 @@ class _LogErrorGate:
         self._unique_vectors: sparse.csr_matrix | None = None
         self._verdict_table: np.ndarray | None = None
         self._verdict_cache: dict[tuple[int, int], int] = {}
+        self._rem_split_cache: dict[tuple[int, int], bool] = {}
         self._active = False
         self.has_blocks = np.zeros(len(blocks), dtype=bool)
         if not index or not unique_sets:
@@ -1148,11 +1195,16 @@ class _LogErrorGate:
             return False
         ts_i = self._test_block_ts[i]
         ts_j = self._test_block_ts[j]
-        # Каждый общий блок должен совпасть до миллисекунды в обоих тестах.
+        rep_i = self._test_block_rep[i]
+        rep_j = self._test_block_rep[j]
+        # Каждый общий блок должен быть одноразовым событием с одной и той же миллисекундной
+        # меткой в обоих тестах (повтор того же блока в другое время — уже не разовый фон).
         for b in shared:
+            if b in rep_i or b in rep_j:
+                return False
             ti = ts_i.get(b)
             tj = ts_j.get(b)
-            if not ti or not tj or not (ti & tj):
+            if not ti or not tj or ti != tj or len(ti) != 1:
                 return False
         rem_i = first - second
         rem_j = second - first
@@ -1164,6 +1216,18 @@ class _LogErrorGate:
         rem_ts_j = frozenset().union(*(ts_j.get(b, frozenset()) for b in rem_j))
         if not rem_ts_i or not rem_ts_j or (rem_ts_i & rem_ts_j):
             return False
+        u, v = int(self._set_ids[i]), int(self._set_ids[j])
+        pair = (u, v) if u < v else (v, u)
+        cached = self._rem_split_cache.get(pair)
+        if cached is not None:
+            return cached
+        res = self._remainder_splits(rem_i, rem_j)
+        if len(self._rem_split_cache) < self._MAX_VERDICT_CACHE:
+            self._rem_split_cache[pair] = res
+        return res
+
+    def _remainder_splits(self, rem_i: frozenset[int], rem_j: frozenset[int]) -> bool:
+        assert self._weighted is not None
         strong_i = frozenset().union(*(self._block_strong_keys[b] for b in rem_i))
         strong_j = frozenset().union(*(self._block_strong_keys[b] for b in rem_j))
         if strong_i & strong_j:
