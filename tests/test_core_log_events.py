@@ -780,3 +780,51 @@ def test_is_log_text_is_lazy_and_skips_collector_scan_on_normal_log(
     text = "2026-10-14 10:00:00 [INFO] line 1\n" + "plain filler\n" * 500
     assert le.is_log_text(text) is True
     assert le.is_log_text('{\n  "status": "ok",\n  "items": [1, 2, 3]\n}\n') is False
+
+
+def test_redis_log_extracts_errors_and_skips_startup_banner() -> None:
+    text = (
+        "1:C 14 Oct 2026 09:00:00.512 # oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo\n"
+        "1:C 14 Oct 2026 09:00:00.512 # Redis version=7.2.5, bits=64, just started\n"
+        "1:M 14 Oct 2026 09:00:00.514 * Ready to accept connections tcp\n"
+        "1:M 14 Oct 2026 10:06:02.004 # Can't save in background: fork: Cannot allocate memory\n"
+    )
+    errors = list(error_events(text))
+    assert len(errors) == 1
+    assert "Cannot allocate memory" in errors[0].text
+    assert "Redis is starting" not in errors[0].text
+
+
+def test_ibm_mq_amqerr_log_extracts_error_and_ignores_info() -> None:
+    text = (
+        "10/14/2026 10:09:00 AM - Process(3311.10) User(mqm) Program(amqrmppa)\n"
+        "AMQ5026I: The listener has started.\n"
+        "10/14/2026 10:10:05 AM - Process(3311.27) User(mqm) Program(amqrmppa)\n"
+        "                    Host(mq-clr-01) QMgr(QM.CLR.UAT)\n"
+        "\n"
+        "AMQ9777E: Channel was blocked\n"
+        "\n"
+        "EXPLANATION:\n"
+        "The inbound channel 'PAYHUB.SVRCONN' was blocked.\n"
+    )
+    errors = list(error_events(text))
+    assert len(errors) == 1
+    assert errors[0].level == "ERROR"
+    assert "AMQ9777E: Channel was blocked" in errors[0].text
+    assert "AMQ5026I" not in errors[0].text
+
+
+def test_sidekiq_warn_job_exception_extracted_with_ruby_backtrace() -> None:
+    text = (
+        "2026-10-14T10:31:12.000Z pid=7 tid=3c0 class=StatementPdfJob jid=abc INFO: start\n"
+        "2026-10-14T10:31:12.733Z pid=7 tid=3c0 class=StatementPdfJob jid=abc elapsed=0.3 INFO: fail\n"
+        '2026-10-14T10:31:12.734Z pid=7 tid=3c0 WARN: {"context":"Job raised exception","job":{"class":"StatementPdfJob"}}\n'
+        "2026-10-14T10:31:12.734Z pid=7 tid=3c0 WARN: Prawn::Errors::IncompatibleStringEncoding: bad text\n"
+        "2026-10-14T10:31:12.734Z pid=7 tid=3c0 WARN: /app/app/pdfs/statement_pdf.rb:57:in 'render'\n"
+        "2026-10-14T10:31:13.000Z pid=7 tid=3c0 WARN: Slow redis ping\n"
+    )
+    errors = list(error_events(text))
+    assert len(errors) == 1
+    assert "Prawn::Errors::IncompatibleStringEncoding" in errors[0].text
+    assert "statement_pdf.rb:57" in errors[0].text
+    assert "Slow redis ping" not in errors[0].text

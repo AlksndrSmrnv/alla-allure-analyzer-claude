@@ -757,6 +757,7 @@ class LogExtractionService:
                     decoded_text=decoded_text,
                     operation_ids=ids,
                     operation_keys=keys,
+                    status_message=summary.status_message,
                 )
 
                 def _run_handlers() -> tuple[list[tuple[str, str]], int, set[tuple[str, str]]]:

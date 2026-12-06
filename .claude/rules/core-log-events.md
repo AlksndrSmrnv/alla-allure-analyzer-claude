@@ -16,7 +16,12 @@ paths:
   `[DD-Mon-YYYY HH:MM:SS]` PHP-FPM, `HH:mm:ss.SSS`, Serilog `[HH:mm:ss ERR]` без долей
   секунды, syslog, JUL, в `[]`, с опциональным префиксом `[service]` / `[Nest] pid -`),
   уровнем **перед** временем (`ERROR 2026-…`, `ERROR [ReadStage-3] 2026-…`, `[ERROR] [10/14/2026 …]`),
-  WebLogic `####<…> <Error>`, `PHP Fatal error:`/`PHP Warning:`, logfmt
+  WebLogic `####<…> <Error>`, Redis `1:M 14 Oct 2026 10:06:02.004 # …` (`#` → ERROR кроме
+  стартового баннера и явных `WARNING`, `*` → INFO, `.`/`-` → DEBUG), IBM MQ `AMQERR*.LOG`
+  (`AMQ\d{4}[IWEST]:` как вторая/внутренняя строка записи `MM/DD/YYYY … - Process(…)` или
+  самостоятельно: `E`/`S`/`T` → ERROR/SEVERE/FATAL, `W` → WARNING, `I` → INFO), Sidekiq
+  `pid=… tid=… WARN: {"context":"Job raised exception",…}` с продолжением класса и Ruby-стека
+  того же `(pid, tid)` на `WARN:` (обычные `WARN:` остаются WARN), `PHP Fatal error:`/`PHP Warning:`, logfmt
   `time=`, заголовком klog/glog `E1003 10:00:00.123456 12 file.go:42]` (уровень — первая
   буква: `I`/`W`/`E`/`F` → INFO/WARNING/ERROR/FATAL), Ruby `Logger` (Rails)
   `E, [2026-10-04T11:00:00.126776 #52] ERROR -- : …` (уровень — слово после `]`), .NET

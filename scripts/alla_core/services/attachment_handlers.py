@@ -62,6 +62,8 @@ class AttachmentContext:
     operation_ids: frozenset[str] | None = None
     # Ключи id операции проекта (``ALLURE_OPERATION_ID_KEYS``) к реестру ``log_utils``.
     operation_keys: tuple[str, ...] = ()
+    # Сообщение ошибки теста (для fallback-отбора бизнес-отказов в не-общем логе без ERROR).
+    status_message: str | None = None
     # Кэш распарсенных событий и событий своей операции в рамках одного прохода по handlers.
     parsed_events: list[LogEvent] | None = None
     own_events: list[LogEvent] | None = None
@@ -286,6 +288,27 @@ class StructuredErrorLogHandler:
 
 _WARN_LEVELS = frozenset({"WARN", "WARNING"})
 _PRE_ERROR_WARN_CONTEXT = 3
+_FAILURE_WARN_RE = re.compile(
+    r"\b(?:timed?\s*out|timeout|rejected|declined|denied|blocked|refused"
+    r"|unauthorized|forbidden)\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_WARN_RE = re.compile(
+    r"\b(?:retrying|will\s+retry|retry\s+request|backing\s+off)\b",
+    re.IGNORECASE,
+)
+_FALLBACK_ACTUAL_RE = re.compile(
+    r"(?:but\s+was|но\s+было)\s*:?\s*(?:<([^>]+)>|\[([^\]]+)\]|\"([^\"]+)\")"
+    r"|\bexpected\s*:[^\n]*?\bactual\s*:\s*(?:<([^>]+)>|\[([^\]]+)\]|\"([^\"]+)\")"
+    r"|\bexpected\s+(?:'([^'\n]+)'|\"([^\"\n]+)\")\s+to\s+(?:(?:strictly|deeply)\s+)?(?:be|equal)\b"
+    r"|\bexpected\s*:[^\n]*?(?:\n+\s*|[,;]\s+)received\s*:\s*(.+?)\s*(?:\n|$)"
+    r"|(?:^|\n)\s*(?:actual|фактическое)\s*:\s*(.+?)\s*(?:\n|$)",
+    re.IGNORECASE,
+)
+_GENERIC_ACTUAL_WORDS = frozenset({
+    "true", "false", "null", "none", "undefined", "empty", "zero",
+})
+_STATUS_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{3,31}$")
 _THREAD_BRACKET_RE = re.compile(r"\[([^\[\]=\n]{2,80})\]")
 _THREAD_NAME_HINT_RE = re.compile(r"(?:thread|worker|exec|pool|task|nio|grpc|kafka|http|reactor)", re.IGNORECASE)
 # Только явные поля id/корреляции (отдельные id/uid/trace/corr, snake_case *_id и camelCase *Id/*Uid),
@@ -368,15 +391,68 @@ def _get_own_events(ctx: AttachmentContext) -> tuple[list[LogEvent], int]:
     return ctx.own_events, ctx.foreign_events
 
 
-def _error_events_with_warn_context(parsed: list[LogEvent]) -> list[LogEvent]:
+def _assertion_actual_word(status_message: str | None) -> str | None:
+    """Значимое слово-статус из actual-части assertion (``DECLINED``, ``REJECTED``…)."""
+    if not status_message:
+        return None
+    match = _FALLBACK_ACTUAL_RE.search(status_message)
+    if match is None:
+        return None
+    raw = next((group for group in match.groups() if group is not None), None)
+    if not raw:
+        return None
+    word = raw.strip().strip("\"'")
+    if not _STATUS_WORD_RE.fullmatch(word) or word.lower() in _GENERIC_ACTUAL_WORDS:
+        return None
+    return word
+
+
+def _fallback_failure_events(
+    parsed: list[LogEvent],
+    status_message: str | None,
+) -> list[LogEvent]:
+    """Fallback для не-общего лога без ``ERROR``: ``WARN`` с явным отказом/таймаутом
+    или записи, содержащие фактический статус-отказ из assertion теста (например ``DECLINED``).
+
+    Обычный лог без признаков отказа (``INFO Request received``, ``WARN Slow query``)
+    по-прежнему возвращает пустой список.
+    """
+    actual_word = _assertion_actual_word(status_message)
+    actual_re = (
+        re.compile(rf"(?<!\b0\s)(?<!\bno\s)\b{re.escape(actual_word)}\b", re.IGNORECASE)
+        if actual_word is not None
+        else None
+    )
+    selected: list[LogEvent] = []
+    for event in parsed:
+        if event.kind != "level":
+            continue
+        text = event.text
+        level = (event.level or "").upper()
+        if (
+            level in _WARN_LEVELS
+            and _FAILURE_WARN_RE.search(text)
+            and not _TRANSIENT_WARN_RE.search(text)
+        ):
+            selected.append(event)
+        elif actual_re is not None and actual_re.search(text):
+            selected.append(event)
+    return selected
+
+
+def _error_events_with_warn_context(
+    parsed: list[LogEvent],
+    *,
+    status_message: str | None = None,
+) -> list[LogEvent]:
     """События-ошибки плюс до ``_PRE_ERROR_WARN_CONTEXT`` предшествующих ``WARN`` перед ошибкой.
 
-    Если в логе нет ни одного ``reports_error``, возвращает пустой список (логи без ошибок
-    по-прежнему не попадают в задание).
+    Если в логе нет ни одного ``reports_error``, пробует :func:`_fallback_failure_events`
+    (``WARN`` с отказом/таймаутом и записи с фактическим статусом из assertion).
     """
     error_indices = [idx for idx, event in enumerate(parsed) if event.reports_error]
     if not error_indices:
-        return []
+        return _fallback_failure_events(parsed, status_message)
     keep: set[int] = set(error_indices)
     for idx in error_indices:
         warn_added = 0
@@ -419,7 +495,10 @@ class ErrorBlocksHandler:
         if ctx.operation_ids is not None:
             events, foreign = _get_own_events(ctx)
         else:
-            events = _error_events_with_warn_context(_get_parsed_events(ctx))
+            events = _error_events_with_warn_context(
+                _get_parsed_events(ctx),
+                status_message=ctx.status_message,
+            )
         blocks = render_event_blocks(events)
         if not blocks.strip():
             if foreign:

@@ -466,3 +466,49 @@ class TestHandlerPerformanceAndCaching:
         assert regex_calls == 0
         assert ah.belongs_to_operation("2026-10-14 INFO [operUID=OP-OWN-1] ok", ids) is True
         assert regex_calls == 1
+
+    def test_error_blocks_fallback_extracts_rejection_warn_and_assertion_actual_info(self) -> None:
+        warn_text = (
+            "10:40:00,101 INFO [App] request received\n"
+            "10:40:01,077 WARN [AvScanner] File income.pdf rejected by antivirus: EICAR FOUND\n"
+        )
+        warn_ctx = AttachmentContext(
+            att=AttachmentMeta(id=1, name="app.log", type="text/plain"),
+            content=warn_text.encode("utf-8"),
+            detected_type="text",
+            decoded_text=warn_text,
+            status_message="AssertionError: expected 'FAILED' to be 'UPLOADED'",
+        )
+        warn_res = ErrorBlocksHandler().handle(warn_ctx)
+        assert warn_res is not None
+        assert "rejected by antivirus" in warn_res.section
+        assert "request received" not in warn_res.section
+
+        info_text = (
+            "10:35:00,101 INFO [App] application received\n"
+            "10:35:01,077 INFO [PolicyRules] Applicant age 17 is below minimum 18, DECLINED\n"
+        )
+        info_ctx = AttachmentContext(
+            att=AttachmentMeta(id=2, name="app.log", type="text/plain"),
+            content=info_text.encode("utf-8"),
+            detected_type="text",
+            decoded_text=info_text,
+            status_message="AssertionError: expected 'DECLINED' to be 'APPROVED'",
+        )
+        info_res = ErrorBlocksHandler().handle(info_ctx)
+        assert info_res is not None
+        assert "Applicant age 17" in info_res.section
+        assert "application received" not in info_res.section
+
+        noise_text = (
+            "10:35:00,101 INFO [App] request received\n"
+            "10:35:01,077 WARN [Db] Slow query took 1200ms\n"
+        )
+        noise_ctx = AttachmentContext(
+            att=AttachmentMeta(id=3, name="app.log", type="text/plain"),
+            content=noise_text.encode("utf-8"),
+            detected_type="text",
+            decoded_text=noise_text,
+            status_message="AssertionError: expected 'DECLINED' to be 'APPROVED'",
+        )
+        assert ErrorBlocksHandler().handle(noise_ctx) is None

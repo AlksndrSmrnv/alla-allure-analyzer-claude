@@ -42,11 +42,13 @@
 """
 
 import hashlib
+import json
 import logging
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 from scipy import sparse
@@ -65,12 +67,17 @@ from alla_core.models.clustering import (
 )
 from alla_core.models.testops import FailedTestSummary
 from alla_core.utils.log_events import (
+    ERROR_LEVELS,
     error_field_codes,
     has_error_fields,
     iter_events,
     strip_source_marks,
 )
-from alla_core.utils.log_focus import split_source_mark, strip_log_selection_metadata
+from alla_core.utils.log_focus import (
+    error_tokens,
+    split_source_mark,
+    strip_log_selection_metadata,
+)
 from alla_core.utils.message_resources import (
     MessageResources,
     message_resources,
@@ -184,7 +191,7 @@ def _extract_assertion_actual(message: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 _LOG_SECTION_HEADER_RE = re.compile(
-    r"^---\s*\[(?P<section_type>[^\]:\s][^\]:]*?):\s.+?\]\s*---$", re.MULTILINE
+    r"^---\s*\[(?P<section_type>[^\]:\s][^\]:]*?):\s(?P<section_name>.+?)\]\s*---$", re.MULTILINE
 )
 
 
@@ -282,20 +289,151 @@ def _build_trace_document(
     return normalize_text(compacted) if compacted else ""
 
 
-def _file_error_text(body: str) -> str:
+_JOURNAL_LEVEL_KEYS = frozenset({"level", "loglevel", "severity", "lvl", "log_level"})
+_JOURNAL_NUMERIC_ERROR_LEVELS = frozenset({3, 4, 5, 50, 60})
+_JOURNAL_EXCEPTION_KEYS = frozenset({"exception", "stacktrace", "stack_trace", "stack", "throwable"})
+_JOURNAL_OK_VALUES = frozenset({"", "null", "none", "nil", "ok", "success", "false", "0"})
+_JOURNAL_ENVELOPE_KEYS = frozenset({
+    "deploymentunit", "tenantcode", "timestamp", "time", "ts", "@t",
+    "level", "loglevel", "log_level", "severity", "lvl", "@l",
+    "thread", "threadname", "logger", "loggername", "classname",
+    "rquid", "operuid", "traceid", "trace_id", "spanid", "span_id",
+    "requestid", "request_id", "correlationid", "corrid", "corr", "traceparent",
+})
+
+
+def _iter_journal_objects(body: str) -> list[dict[str, Any]]:
+    """Разобрать JSON-записи секции ``журнал`` (массив или развёрнутые объекты через пустую строку)."""
+    stripped = body.strip()
+    if not stripped:
+        return []
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+        if isinstance(parsed, dict):
+            return [parsed]
+    except ValueError:
+        pass
+    objs: list[dict[str, Any]] = []
+    for chunk in re.split(r"\n[ \t]*\n", stripped):
+        chunk = chunk.strip()
+        if not chunk.startswith("{"):
+            continue
+        try:
+            item = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            objs.append(item)
+    return objs
+
+
+def _is_journal_error_entry(entry: dict[str, Any]) -> bool:
+    """Является ли запись секции ``журнал`` ошибкой (уровень, поля ошибки или исключение)."""
+    raw = json.dumps(entry, ensure_ascii=False)
+    if has_error_fields(raw):
+        return True
+    for key, val in entry.items():
+        kl = str(key).lower()
+        if kl in _JOURNAL_LEVEL_KEYS:
+            if isinstance(val, str) and val.strip().upper() in ERROR_LEVELS:
+                return True
+            if isinstance(val, int) and not isinstance(val, bool) and val in _JOURNAL_NUMERIC_ERROR_LEVELS:
+                return True
+        elif kl in _JOURNAL_EXCEPTION_KEYS and val is not None:
+            if isinstance(val, str):
+                if val.strip().lower() not in _JOURNAL_OK_VALUES:
+                    return True
+            elif val:
+                return True
+    return False
+
+
+def _journal_error_blocks(body: str) -> list[str]:
+    """Извлечь ошибочные записи секции ``журнал`` без общих метаданных сервиса для gate."""
+    blocks: list[str] = []
+    for entry in _iter_journal_objects(body):
+        if not _is_journal_error_entry(entry):
+            continue
+        payload = {k: v for k, v in entry.items() if str(k).lower() not in _JOURNAL_ENVELOPE_KEYS}
+        rendered = json.dumps(payload or entry, ensure_ascii=False)
+        if rendered.strip():
+            blocks.append(rendered)
+    return blocks
+
+
+_FALLBACK_FAILURE_WARN_RE = re.compile(
+    r"\b(?:timed?\s*out|timeout|rejected|declined|denied|blocked|refused"
+    r"|unauthorized|forbidden)\b",
+    re.IGNORECASE,
+)
+_FALLBACK_TRANSIENT_WARN_RE = re.compile(
+    r"\b(?:retrying|will\s+retry|retry\s+request|backing\s+off)\b",
+    re.IGNORECASE,
+)
+_FALLBACK_GENERIC_ACTUALS = frozenset({
+    "true", "false", "null", "none", "undefined", "empty", "zero",
+})
+_FALLBACK_STATUS_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{3,31}$")
+
+
+def _fallback_actual_re(status_message: str | None) -> re.Pattern[str] | None:
+    if not status_message:
+        return None
+    raw = _extract_assertion_actual(status_message)
+    if not raw:
+        return None
+    word = raw.strip().strip("\"'")
+    if not _FALLBACK_STATUS_WORD_RE.fullmatch(word) or word.lower() in _FALLBACK_GENERIC_ACTUALS:
+        return None
+    return re.compile(rf"(?<!\b0\s)(?<!\bno\s)\b{re.escape(word)}\b", re.IGNORECASE)
+
+
+def _file_error_text(
+    body: str,
+    *,
+    allow_fallback: bool = False,
+    status_message: str | None = None,
+) -> str:
     """Оставить в теле секции ``файл`` только события-ошибки (и нераспознанный текст).
 
     Для общего лога ``ErrorBlocksHandler`` включает и обычные записи операции теста
     (INFO/WARN/DEBUG). В кластеризацию они не входят: одинаковые ``INFO Request
     received`` разных операций иначе держали бы вместе разные ошибки в ``_LogErrorGate``
     и давали ложный log override.
+
+    При ``allow_fallback=True`` (только для ``_LogErrorGate`` на не-общем логе без
+    ``reports_error``) сохраняются только события с явным сигналом отказа (``WARN``
+    отказа/таймаута или запись с фактическим статусом из assertion).
     """
+    events = list(iter_events(body))
     kept = [
         "\n".join(event.lines).strip("\n")
-        for event in iter_events(body)
+        for event in events
         if event.kind != "level" or event.reports_error
     ]
-    return "\n\n".join(part for part in kept if part.strip())
+    result = "\n\n".join(part for part in kept if part.strip())
+    if result or not allow_fallback:
+        return result
+    actual_re = _fallback_actual_re(status_message)
+    fallback: list[str] = []
+    for event in events:
+        if event.kind != "level":
+            continue
+        text = "\n".join(event.lines).strip("\n")
+        if not text:
+            continue
+        level = (event.level or "").upper()
+        if (
+            level in ("WARN", "WARNING")
+            and _FALLBACK_FAILURE_WARN_RE.search(text)
+            and not _FALLBACK_TRANSIENT_WARN_RE.search(text)
+        ):
+            fallback.append(text)
+        elif actual_re is not None and actual_re.search(text):
+            fallback.append(text)
+    return "\n\n".join(fallback)
 
 
 def _filter_file_error_sections(log_snippet: str) -> str:
@@ -328,25 +466,42 @@ class _PreparedLog:
 
     filtered: str
     file_error_bodies: tuple[str, ...]
+    http_error_bodies: tuple[str, ...] = ()
 
 
 def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
-    """Отфильтровать HTTP-корреляции и обычные INFO/WARN записи секций ``файл``."""
+    """Отфильтровать HTTP-корреляции и обычные INFO/WARN записи секций ``файл``.
+
+    В ``file_error_bodies`` попадают ошибки секций ``файл``, ``журнал`` (только ошибочные
+    записи JSON-массива), а в ``http_error_bodies`` — ошибки секций ``HTTP`` (без строк
+    ``Корреляция:``), чтобы ``_LogErrorGate`` разделял разные API/JSON-ошибки за одним
+    ассертом.
+    """
     if not failure.log_snippet:
         return _PreparedLog("", ())
     snippet = strip_source_marks(failure.log_snippet)
     if failure.log_selection_truncated:
         snippet = strip_log_selection_metadata(snippet)
+    allow_fallback = not bool(failure.operation_logs)
 
     headers = list(_LOG_SECTION_HEADER_RE.finditer(snippet))
     if not headers:
-        err_body = _file_error_text(snippet)
-        return _PreparedLog(err_body, (err_body,) if err_body else ())
+        strict_body = _file_error_text(snippet)
+        gate_body = strict_body or (
+            _file_error_text(snippet, allow_fallback=True, status_message=failure.status_message)
+            if allow_fallback
+            else ""
+        )
+        return _PreparedLog(strict_body, (gate_body,) if gate_body else ())
 
     kept_parts: list[str] = []
     file_error_bodies: list[str] = []
+    service_log_names: set[str] = set()
+    http_candidates: list[tuple[str, list[str]]] = []
     for idx, match in enumerate(headers):
         header_line = match.group(0)
+        section_type = match.group("section_type")
+        section_name = match.group("section_name").strip()
         body_start = match.end()
         body_end = headers[idx + 1].start() if idx + 1 < len(headers) else len(snippet)
         body = snippet[body_start:body_end].strip()
@@ -356,16 +511,51 @@ def _prepare_log(failure: FailedTestSummary) -> _PreparedLog:
             if body_lines and all(line.strip().startswith("Корреляция:") for line in body_lines):
                 continue
             kept_parts.append(f"{header_line}\n{body}")
-        elif match.group("section_type") == "файл":
-            err_body = _file_error_text(body)
-            if not err_body:
-                continue
-            file_error_bodies.append(err_body)
-            kept_parts.append(f"{header_line}\n{err_body}")
+            http_err_lines = [
+                line for line in body_lines if not line.strip().startswith("Корреляция:")
+            ]
+            if http_err_lines:
+                http_candidates.append((section_name, http_err_lines))
+        elif section_type == "файл":
+            strict_body = _file_error_text(body)
+            if strict_body:
+                service_log_names.add(section_name)
+                file_error_bodies.append(strict_body)
+                kept_parts.append(f"{header_line}\n{strict_body}")
+            elif allow_fallback:
+                fb_body = _file_error_text(
+                    body, allow_fallback=True, status_message=failure.status_message,
+                )
+                if fb_body:
+                    service_log_names.add(section_name)
+                    file_error_bodies.append(fb_body)
+        elif section_type == "журнал":
+            kept_parts.append(f"{header_line}\n{body}")
+            journal_blocks = _journal_error_blocks(body)
+            if journal_blocks:
+                service_log_names.add(section_name)
+                file_error_bodies.append("\n\n".join(journal_blocks))
         else:
             kept_parts.append(f"{header_line}\n{body}")
 
-    return _PreparedLog("\n\n".join(kept_parts), tuple(file_error_bodies))
+    # HTTP-секции входят в _LogErrorGate, если это самостоятельный HTTP-ответ (не дубль
+    # секции ``файл``/``журнал`` того же вложения, где HttpSignalsHandler мог зацепить
+    # фоновый INFO-текст или голый статус 500, создавая ложный SHARED-блок).
+    http_error_bodies: list[str] = []
+    for section_name, err_lines in http_candidates:
+        if section_name in service_log_names:
+            continue
+        if file_error_bodies and all(
+            line.strip().startswith("HTTP статус:") for line in err_lines
+        ):
+            continue
+        http_error_bodies.append("\n".join(err_lines))
+
+    return _PreparedLog(
+        "\n\n".join(kept_parts),
+        tuple(file_error_bodies),
+        tuple(http_error_bodies),
+    )
 
 
 def _build_log_document(
@@ -374,23 +564,57 @@ def _build_log_document(
     head_lines: int,
     tail_lines: int,
     _prepared: _PreparedLog | None = None,
+    strip_background: bool = False,
 ) -> str:
     """Собрать log-документ из log_snippet с предварительной компактацией.
 
     Перед компактацией убираются HTTP-секции, содержащие только
     корреляционные ID, и обычные (не-ошибочные) записи секций ``файл`` —
     они одинаковы после нормализации и создают ложную схожесть между
-    несвязанными тестами.
+    несвязанными тестами. При ``strip_background=True`` из ``файл``-секций
+    убираются распознанные фоновые ошибки, если в том же логе есть прикладные.
     """
     prepared = _prepared if _prepared is not None else _prepare_log(failure)
-    if not prepared.filtered.strip():
+    raw = prepared.filtered
+    if not raw.strip():
         return ""
+    if strip_background:
+        raw = _strip_background_blocks_from_text(raw, failure)
     compacted = _compact_trace(
-        prepared.filtered,
+        raw,
         head_lines=head_lines,
         tail_lines=tail_lines,
     )
     return normalize_text(compacted) if compacted else ""
+
+
+def _strip_background_blocks_from_text(filtered: str, failure: FailedTestSummary) -> str:
+    """Убрать фоновые инфраструктурные блоки из текста для ``log_sim``, если есть основные."""
+    if not _BACKGROUND_NOISE_RE.search(filtered):
+        return filtered
+    test_context = "\n".join(
+        part for part in (failure.status_message, failure.failed_step_path) if part
+    )
+    test_tokens = frozenset(error_tokens(test_context)) - _GENERIC_ACTION_TOKENS
+    headers = list(_LOG_SECTION_HEADER_RE.finditer(filtered))
+    if not headers:
+        chunks = [c for c in re.split(r"\n[ \t]*\n", filtered) if c.strip()]
+        primary = [c for c in chunks if not _is_background_noise_block(c, test_tokens)]
+        return "\n\n".join(primary) if primary else filtered
+    out: list[str] = []
+    for idx, match in enumerate(headers):
+        header_line = match.group(0)
+        section_type = match.group("section_type")
+        body_start = match.end()
+        body_end = headers[idx + 1].start() if idx + 1 < len(headers) else len(filtered)
+        body = filtered[body_start:body_end].strip()
+        if section_type == "файл" and body:
+            chunks = [c for c in re.split(r"\n[ \t]*\n", body) if c.strip()]
+            primary = [c for c in chunks if not _is_background_noise_block(c, test_tokens)]
+            if primary:
+                body = "\n\n".join(primary)
+        out.append(f"{header_line}\n{body}")
+    return "\n\n".join(out)
 
 
 # Кадры стека Java и Python: у одной ошибки различаются путём вызова, у разных — совпадают
@@ -447,21 +671,108 @@ _LOG_ENVELOPE_RE = re.compile(
 )
 
 
+# Шапка WebLogic: ``####<ts> <Error> <SubSystem> <Machine> <Server> <Thread> <<WLS Kernel>>
+# <> <TxId> <RawTime> <[severity-value: ...]> <BEA-000000> <message>``.
+# Нулевой код ``BEA-000000`` — заглушка для прикладных сообщений, снимается вместе с шапкой;
+# ненулевой ``BEA-NNNNNN`` сохраняется как настоящий код ошибки.
+_WEBLOGIC_ENVELOPE_RE = re.compile(
+    r"^####<(?:[^<>]|<[^<>]*>)*>\s+<[^>\n]+>(?:\s+<(?:[^<>]|<[^<>]*>)*>)*?\s+"
+    r"(?P<bea><BEA-(?P<bea_num>\d+|#|<NUM>)>)\s+<"
+)
+_ALL_ZERO_CODE_RE = re.compile(r"^[a-z0-9_-]*[-_]0+$", re.IGNORECASE)
+# Общие исключения рантайма: сами по себе не доказывают общую причину, если тексты блоков
+# непохожи (два разных NPE за одним ассертом — ``same_assertion_two_npes``).
+_GENERIC_EXCEPTION_KEYS = frozenset({
+    "NullPointerException",
+    "IllegalArgumentException",
+    "IllegalStateException",
+    "RuntimeException",
+    "Exception",
+    "Error",
+    "Throwable",
+    "TypeError",
+    "ValueError",
+    "KeyError",
+    "AttributeError",
+    "IndexError",
+    "AssertionError",
+    "NullReferenceException",
+    "InvalidOperationException",
+    "ArgumentException",
+    "ArgumentNullException",
+})
+# Общие глаголы шагов/сообщений, которые не считаются доменным совпадением с фоновым шумом.
+_GENERIC_ACTION_TOKENS = frozenset({
+    "send", "request", "requests", "response", "data", "call", "check", "create",
+    "open", "start", "load", "save", "read", "write", "post", "list", "update",
+    "delete", "submit", "execute", "verify", "confirm", "activate", "activates",
+    "client", "server", "service", "internal",
+})
+# Только безусловные SDK телеметрии, feature-флагов и health-проб: при наличии в том же
+# логе прикладной ошибки не должны склеивать разные проблемы (но сохраняются, если это
+# единственные ошибки в логе или если совпадают с доменом сообщения/шага теста).
+_BACKGROUND_NOISE_RE = re.compile(
+    r"OpenTelemetry\.Exporter|Otlp(?:Trace|Metric|Log)Exporter|UnleashApiClient|LaunchDarkly"
+    r"|Flagsmith|SplitClient"
+    r"|HealthIndicator|\bhealth[-_\s]?check\b|\b(?:liveness|readiness)\s+probe\b"
+    r"|\bmetrics[\s._-](?:push|export|flush|report)\b|\bpushgw\b|\bpushgateway\b|\bstatsd\b"
+    r"|\b(?:jaeger|zipkin)\b",
+    re.IGNORECASE,
+)
+# Субсекундная метка времени в первой строке блока (ISO, Akka, Logback, WildFly, Unix ms):
+# совпадение до миллисекунды в двух разных тестах, у которых свои ошибки произошли в разное
+# время, указывает на одноразовую фоновую ошибку из общего окна лога.
+_SUBSECOND_TS_RE = re.compile(
+    r"(?:(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[/.]\d{2}[/.]\d{4})[T ])?"
+    r"\d{2}:\d{2}:\d{2}[.,]\d{3,9}"
+    r'|"(?:time|ts|timestamp)"\s*:\s*(\d{13})\b'
+)
+
+
+def _extract_block_ts(raw: str) -> str | None:
+    """Субсекундная метка времени первой непустой строки блока (или ``None``)."""
+    for line in raw.splitlines():
+        if line.strip():
+            m = _SUBSECOND_TS_RE.search(line)
+            if m is None:
+                return None
+            return m.group(1) if m.group(1) is not None else m.group(0)
+    return None
+
+
 def _strip_log_envelope(text: str) -> str:
     """Снять шапку лог-записи с каждой строки блока, не обнуляя строку без токенов."""
     out: list[str] = []
     for line in text.splitlines():
-        stripped = _LOG_ENVELOPE_RE.sub("", line, count=1).strip()
+        wls = _WEBLOGIC_ENVELOPE_RE.match(line)
+        if wls:
+            bea_num = wls.group("bea_num")
+            body = line[wls.end():].strip()
+            if body.endswith(">"):
+                body = body[:-1].strip()
+            if bea_num.strip("0") and bea_num not in ("#", "<NUM>"):
+                stripped = f"{wls.group('bea')} {body}".strip()
+            else:
+                stripped = body
+        else:
+            stripped = _LOG_ENVELOPE_RE.sub("", line, count=1).strip()
         out.append(stripped if stripped and _TOKEN_RE.search(stripped) else line)
     return "\n".join(out)
 
 
-def _file_sections(snippet: str) -> list[str]:
-    """Тела секций ``--- [файл: …] ---``; лог без заголовков — одна такая секция.
+def _is_background_noise_block(raw_source: str, test_tokens: frozenset[str]) -> bool:
+    """Является ли блок фоновой инфраструктурной ошибкой, не связанной с сообщением/шагом теста."""
+    if not _BACKGROUND_NOISE_RE.search(raw_source):
+        return False
+    if test_tokens:
+        block_words = set(error_tokens(raw_source))
+        if block_words & test_tokens:
+            return False
+    return True
 
-    Секции ``HTTP`` и ``журнал`` (весь JSON-массив, с INFO) в документ ошибок не входят;
-    из секций ``файл`` обычные записи операции отсеивает :func:`_file_error_text`.
-    """
+
+def _file_sections(snippet: str) -> list[str]:
+    """Тела секций ``--- [файл: …] ---``; лог без заголовков — одна такая секция."""
     headers = list(_LOG_SECTION_HEADER_RE.finditer(snippet))
     if not headers:
         return [snippet]
@@ -479,14 +790,20 @@ class _ErrorBlock:
     ``text`` — строки без кадров стека, времени, ID, имён потоков и цифр: номера строк,
     потоков и заказов — не другая ошибка. ``keys`` — корневой класс исключения (последний в
     блоке, то есть самый глубокий ``Caused by``; обёртки не считаются), коды ошибок
-    (``numeric_codes``) и ``codes``. ``codes`` — коды полей ошибки ответа
-    (``error_field_codes``: ``"errorCode":6`` — ``errorcode=6``).
+    (``numeric_codes`` без нулевых заглушек вроде ``BEA-000000``) и ``codes``. ``codes`` —
+    коды полей ошибки ответа (``error_field_codes``: ``"errorCode":6`` — ``errorcode=6``).
+    ``http_statuses`` — HTTP-статусы из секции ``HTTP`` (разделяют разные статусы, но не
+    удерживают разные ошибки с одним статусом 500). ``is_http`` отмечает блоки, пришедшие
+    из секции ``HTTP`` (клиентский ответ, а не серверный лог ``файл``/``журнал``).
     """
 
     text: str
     keys: frozenset[str]
     lines: int
     codes: frozenset[str] = frozenset()
+    http_statuses: frozenset[str] = frozenset()
+    is_http: bool = False
+    raw_ts: str | None = field(default=None, compare=False, hash=False)
 
 
 def _is_frame(lines: list[str], index: int) -> bool:
@@ -497,6 +814,33 @@ def _is_frame(lines: list[str], index: int) -> bool:
                 or (index + 1 < len(lines) and _GO_FRAME_FILE_RE.match(lines[index + 1])))
 
 
+def _make_error_block(raw: str, *, is_http: bool) -> _ErrorBlock | None:
+    raw_lines = raw.splitlines()
+    lines = [line for index, line in enumerate(raw_lines)
+             if line.strip() and not _is_frame(raw_lines, index)]
+    source = "\n".join(lines)
+    normalized = _DIGITS_RE.sub("#", normalize_text(replace_thread_names(source)))
+    text = _strip_log_envelope(normalized)
+    if not _TOKEN_RE.search(text):
+        return None
+    classes = _EXCEPTION_CLASS_RE.findall(source)
+    codes = frozenset(error_field_codes(source))
+    code_source = _strip_log_envelope(
+        normalize_text_for_llm(replace_thread_names(source))
+    )
+    num_codes = frozenset(
+        code for code in numeric_codes(code_source) if not _ALL_ZERO_CODE_RE.fullmatch(code)
+    )
+    http_statuses = (
+        frozenset("http=" + (a or b) for a, b in _HTTP_STATUS_RE.findall(source))
+        if is_http
+        else frozenset()
+    )
+    keys = frozenset(classes[-1:]) | num_codes | codes
+    raw_ts = None if is_http else _extract_block_ts(raw)
+    return _ErrorBlock(text, keys, len(lines), codes, http_statuses, is_http=is_http, raw_ts=raw_ts)
+
+
 def _log_error_blocks(
     failure: FailedTestSummary,
     *,
@@ -504,30 +848,34 @@ def _log_error_blocks(
     tail_lines: int,
     _prepared: _PreparedLog | None = None,
 ) -> tuple[_ErrorBlock, ...]:
-    """Блоки ошибок лога для gate по логу; длинный лог — блоки начала и конца."""
+    """Блоки ошибок лога (``файл``, ``журнал``, ``HTTP``) для gate по логу."""
     prepared = _prepared if _prepared is not None else _prepare_log(failure)
-    if not prepared.file_error_bodies:
+    if not prepared.file_error_bodies and not prepared.http_error_bodies:
         return ()
-    blocks: list[_ErrorBlock] = []
+    test_context = "\n".join(
+        part for part in (failure.status_message, failure.failed_step_path) if part
+    )
+    test_tokens = frozenset(error_tokens(test_context)) - _GENERIC_ACTION_TOKENS
+    primary_blocks: list[_ErrorBlock] = []
+    background_blocks: list[_ErrorBlock] = []
     for err_body in prepared.file_error_bodies:
         # Блоки событий разделены пустыми строками (render_event_blocks); обычные записи
         # операции (INFO/WARN/DEBUG) уже отсеяны в _prepare_log.
         for raw in re.split(r"\n[ \t]*\n", err_body):
-            raw_lines = raw.splitlines()
-            lines = [line for index, line in enumerate(raw_lines)
-                     if line.strip() and not _is_frame(raw_lines, index)]
-            source = "\n".join(lines)
-            normalized = _DIGITS_RE.sub("#", normalize_text(replace_thread_names(source)))
-            text = _strip_log_envelope(normalized)
-            if not _TOKEN_RE.search(text):
+            block = _make_error_block(raw, is_http=False)
+            if block is None:
                 continue
-            classes = _EXCEPTION_CLASS_RE.findall(source)
-            codes = frozenset(error_field_codes(source))
-            code_source = _strip_log_envelope(
-                normalize_text_for_llm(replace_thread_names(source))
-            )
-            keys = frozenset(classes[-1:]) | frozenset(numeric_codes(code_source)) | codes
-            blocks.append(_ErrorBlock(text, keys, len(lines), codes))
+            if _is_background_noise_block(raw, test_tokens):
+                background_blocks.append(block)
+            else:
+                primary_blocks.append(block)
+    for http_body in prepared.http_error_bodies:
+        if primary_blocks or background_blocks:
+            break
+        block = _make_error_block(http_body, is_http=True)
+        if block is not None:
+            primary_blocks.append(block)
+    blocks = primary_blocks if primary_blocks else background_blocks
     return _compact_blocks(list(dict.fromkeys(blocks)), head_lines, tail_lines)
 
 
@@ -584,13 +932,25 @@ class _LogErrorGate:
     ) -> None:
         self._threshold = threshold
         index: dict[_ErrorBlock, int] = {}
+        test_block_ts: list[dict[int, set[str]]] = []
         for test_blocks in blocks:
+            ts_map: dict[int, set[str]] = {}
             for block in test_blocks:
-                index.setdefault(block, len(index))
-        self._block_keys = [block.keys for block in index]
+                bid = index.setdefault(block, len(index))
+                if block.raw_ts is not None:
+                    ts_map.setdefault(bid, set()).add(block.raw_ts)
+            test_block_ts.append(ts_map)
+        self._test_block_ts: list[dict[int, frozenset[str]]] = [
+            {bid: frozenset(ts_set) for bid, ts_set in ts_map.items()}
+            for ts_map in test_block_ts
+        ]
+        self._block_strong_keys = [block.keys - _GENERIC_EXCEPTION_KEYS for block in index]
+        self._block_generic_keys = [block.keys & _GENERIC_EXCEPTION_KEYS for block in index]
         self._sets = [frozenset(index[block] for block in test_blocks)
                       for test_blocks in blocks]
         self._block_codes = [bool(block.codes) for block in index]
+        self._block_http_statuses = [block.http_statuses for block in index]
+        self._block_is_http = [block.is_http for block in index]
 
         unique_map: dict[frozenset[int], int] = {}
         unique_sets: list[frozenset[int]] = []
@@ -611,15 +971,30 @@ class _LogErrorGate:
 
         self._unique_sets = unique_sets
         self._unique_counts = set_counts
-        self._unique_keys = [
-            frozenset().union(*(self._block_keys[b] for b in members))
+        self._unique_strong_keys = [
+            frozenset().union(*(self._block_strong_keys[b] for b in members))
+            for members in unique_sets
+        ]
+        self._unique_generic_keys = [
+            frozenset().union(*(self._block_generic_keys[b] for b in members))
             for members in unique_sets
         ]
         self._unique_codes = [
             any(self._block_codes[b] for b in members) for members in unique_sets
         ]
+        self._unique_http_statuses = [
+            frozenset().union(*(self._block_http_statuses[b] for b in members))
+            for members in unique_sets
+        ]
+        self._unique_has_service = [
+            any(not self._block_is_http[b] for b in members) for members in unique_sets
+        ]
+        self._unique_has_http = [
+            any(self._block_is_http[b] for b in members) for members in unique_sets
+        ]
         self._set_ids = set_ids
         self._weighted: sparse.csr_matrix | None = None
+        self._block_vectors: sparse.csr_matrix | None = None
         self._unique_sim: np.ndarray | None = None
         self._unique_vectors: sparse.csr_matrix | None = None
         self._verdict_table: np.ndarray | None = None
@@ -643,6 +1018,7 @@ class _LogErrorGate:
         unique_vectors = normalize(sparse.csr_matrix(unique_per_test.multiply(idf)))
         # Взвешенные счётчики блоков: остаток лога без общих блоков — сумма своих строк.
         self._weighted = sparse.csr_matrix(counts.multiply(idf))
+        self._block_vectors = normalize(self._weighted)
         self._active = True
         self.has_blocks = set_ids >= 0
 
@@ -659,22 +1035,63 @@ class _LogErrorGate:
         else:
             self._unique_vectors = unique_vectors
 
+    def _shared_key_holds(self, u: int, v: int) -> bool:
+        """Держит ли общий ключ пару ``(u, v)``.
+
+        Специфичные классы исключений и коды ошибок держат пару напрямую. Общие
+        исключения рантайма (``NullPointerException``, ``IllegalStateException``…)
+        держат пару, только если хотя бы одна пара их блоков с этим ключом похожа сама
+        по себе (защита от склейки разных NPE за одним ассертом при сохранении
+        одной NPE среди посторонних ошибок).
+        """
+        if self._unique_strong_keys[u] & self._unique_strong_keys[v]:
+            return True
+        shared_generic = self._unique_generic_keys[u] & self._unique_generic_keys[v]
+        if not shared_generic or self._block_vectors is None:
+            return False
+        u_blocks = [b for b in self._unique_sets[u] if self._block_generic_keys[b] & shared_generic]
+        v_blocks = [b for b in self._unique_sets[v] if self._block_generic_keys[b] & shared_generic]
+        if not u_blocks or not v_blocks:
+            return False
+        for a in u_blocks:
+            a_keys = self._block_generic_keys[a]
+            for b in v_blocks:
+                if a_keys & self._block_generic_keys[b]:
+                    sim = float(self._block_vectors[a].multiply(self._block_vectors[b]).sum())
+                    if sim >= self._threshold:
+                        return True
+        return False
+
+    def _comparable_layers(self, u: int, v: int) -> bool:
+        """Есть ли у пары общий слой лога: оба имеют серверный лог (``файл``/``журнал``)
+        или оба имеют клиентский ``HTTP``-ответ. Сравнение серверного лога с голым
+        клиентским ``HTTP``-ответом не применяется (разные слои одной ошибки)."""
+        return (
+            (self._unique_has_service[u] and self._unique_has_service[v])
+            or (self._unique_has_http[u] and self._unique_has_http[v])
+        )
+
     def _compute_unique_verdict(self, u: int, v: int, similarity: float | None) -> int:
+        if not self._comparable_layers(u, v):
+            return self.NOT_APPLICABLE
         first, second = self._unique_sets[u], self._unique_sets[v]
         if first & second:
             # Блоки одного лога целиком в другом — разделять нечем и без общих.
             if first <= second or second <= first:
                 return self.SIMILAR
             return self.SHARED
-        shared_key = bool(self._unique_keys[u] & self._unique_keys[v])
-        if self._unique_codes[u] and self._unique_codes[v] and not shared_key:
+        http_u, http_v = self._unique_http_statuses[u], self._unique_http_statuses[v]
+        if http_u and http_v and not (http_u & http_v):
+            return self.SPLIT  # разные HTTP-статусы в HTTP-секциях (напр. 401 vs 403)
+        shared_strong = bool(self._unique_strong_keys[u] & self._unique_strong_keys[v])
+        if self._unique_codes[u] and self._unique_codes[v] and not shared_strong:
             return self.SPLIT  # разные коды ошибки ответа: похожесть слов не решает
         if similarity is None:
             assert self._unique_vectors is not None
             similarity = float(self._unique_vectors[u].multiply(self._unique_vectors[v]).sum())
         if similarity >= self._threshold:
             return self.SIMILAR
-        if shared_key:
+        if self._shared_key_holds(u, v):
             return self.HELD_BY_KEY
         return self.SPLIT
 
@@ -698,6 +1115,73 @@ class _LogErrorGate:
             pair = (u, v) if u < v else (v, u)
             self._verdict_cache[pair] = res
 
+    def _generic_key_holds_blocks(self, first: frozenset[int], second: frozenset[int]) -> bool:
+        """Общий шаблонный ключ (например ``NullPointerException``) удерживает два набора
+        блоков только если хотя бы одна пара блоков с этим ключом близка по TF-IDF."""
+        if self._block_vectors is None:
+            return False
+        gen_i = frozenset().union(*(self._block_generic_keys[b] for b in first))
+        gen_j = frozenset().union(*(self._block_generic_keys[b] for b in second))
+        shared_gen = gen_i & gen_j
+        if not shared_gen:
+            return False
+        for a in first:
+            a_keys = self._block_generic_keys[a] & shared_gen
+            if not a_keys:
+                continue
+            for b in second:
+                if a_keys & self._block_generic_keys[b]:
+                    bsim = float(self._block_vectors[a].multiply(self._block_vectors[b]).sum())
+                    if bsim >= self._threshold:
+                        return True
+        return False
+
+    def _stale_shared_splits(self, i: int, j: int) -> bool:
+        """Вернуть True, если все общие блоки пары ``SHARED`` имеют одну и ту же субсекундную
+        метку времени (одноразовый фон из общего окна лога), а собственные остатки тестов
+        произошли в разное время и сами по себе разделяются gate."""
+        if self._weighted is None:
+            return False
+        first, second = self._sets[i], self._sets[j]
+        shared = first & second
+        if not shared:
+            return False
+        ts_i = self._test_block_ts[i]
+        ts_j = self._test_block_ts[j]
+        # Каждый общий блок должен совпасть до миллисекунды в обоих тестах.
+        for b in shared:
+            ti = ts_i.get(b)
+            tj = ts_j.get(b)
+            if not ti or not tj or not (ti & tj):
+                return False
+        rem_i = first - second
+        rem_j = second - first
+        if not rem_i or not rem_j:
+            return False
+        # Остатки должны иметь собственные субсекундные метки, не совпадающие между собой
+        # (тесты выполнялись в разное время и получили каждый свою ошибку).
+        rem_ts_i = frozenset().union(*(ts_i.get(b, frozenset()) for b in rem_i))
+        rem_ts_j = frozenset().union(*(ts_j.get(b, frozenset()) for b in rem_j))
+        if not rem_ts_i or not rem_ts_j or (rem_ts_i & rem_ts_j):
+            return False
+        strong_i = frozenset().union(*(self._block_strong_keys[b] for b in rem_i))
+        strong_j = frozenset().union(*(self._block_strong_keys[b] for b in rem_j))
+        if strong_i & strong_j:
+            return False
+        if (any(self._block_codes[b] for b in rem_i)
+                and any(self._block_codes[b] for b in rem_j)):
+            return True
+        vec_i = normalize(sparse.csr_matrix(
+            self._membership([rem_i], self._weighted.shape[0]) @ self._weighted
+        ))
+        vec_j = normalize(sparse.csr_matrix(
+            self._membership([rem_j], self._weighted.shape[0]) @ self._weighted
+        ))
+        sim = float(vec_i.multiply(vec_j).sum())
+        if sim >= self._threshold:
+            return False
+        return not self._generic_key_holds_blocks(rem_i, rem_j)
+
     def verdict(self, i: int, j: int) -> int:
         if not self._active:
             return self.NOT_APPLICABLE
@@ -705,15 +1189,19 @@ class _LogErrorGate:
         if u < 0 or v < 0:
             return self.NOT_APPLICABLE
         if self._verdict_table is not None:
-            return int(self._verdict_table[u, v])
-        if u == v:
-            return self.SIMILAR
-        pair = (u, v) if u < v else (v, u)
-        cached = self._verdict_cache.get(pair)
-        if cached is not None:
-            return cached
-        res = self._compute_unique_verdict(u, v, None)
-        self._cache_verdict(u, v, res)
+            res = int(self._verdict_table[u, v])
+        elif u == v:
+            res = self.SIMILAR
+        else:
+            pair = (u, v) if u < v else (v, u)
+            cached = self._verdict_cache.get(pair)
+            if cached is not None:
+                res = cached
+            else:
+                res = self._compute_unique_verdict(u, v, None)
+                self._cache_verdict(u, v, res)
+        if res == self.SHARED and self._stale_shared_splits(i, j):
+            return self.SPLIT
         return res
 
     def row_verdicts(self, i: int, js: np.ndarray) -> np.ndarray:
@@ -730,6 +1218,10 @@ class _LogErrorGate:
             return out
         if self._verdict_table is not None:
             out[valid] = self._verdict_table[u, vs[valid]]
+            shared_pos = np.flatnonzero(out == self.SHARED)
+            for idx_pos in shared_pos:
+                if self._stale_shared_splits(i, int(js[idx_pos])):
+                    out[idx_pos] = self.SPLIT
             return out
 
         assert self._unique_vectors is not None
@@ -738,8 +1230,9 @@ class _LogErrorGate:
         need_sim_pos: list[int] = []
         need_sim_vs: list[int] = []
         first = self._unique_sets[u]
-        first_keys = self._unique_keys[u]
+        first_strong = self._unique_strong_keys[u]
         first_codes = self._unique_codes[u]
+        first_http = self._unique_http_statuses[u]
         for pos, v_raw in enumerate(uniq_vs):
             v = int(v_raw)
             if u == v:
@@ -751,11 +1244,17 @@ class _LogErrorGate:
                 uniq_verdicts[pos] = cached
                 continue
             second = self._unique_sets[v]
-            if first & second:
+            if not self._comparable_layers(u, v):
+                self._cache_verdict(u, v, self.NOT_APPLICABLE)
+                uniq_verdicts[pos] = self.NOT_APPLICABLE
+            elif first & second:
                 res = self.SIMILAR if (first <= second or second <= first) else self.SHARED
                 self._cache_verdict(u, v, res)
                 uniq_verdicts[pos] = res
-            elif first_codes and self._unique_codes[v] and not (first_keys & self._unique_keys[v]):
+            elif first_http and self._unique_http_statuses[v] and not (first_http & self._unique_http_statuses[v]):
+                self._cache_verdict(u, v, self.SPLIT)
+                uniq_verdicts[pos] = self.SPLIT
+            elif first_codes and self._unique_codes[v] and not (first_strong & self._unique_strong_keys[v]):
                 self._cache_verdict(u, v, self.SPLIT)
                 uniq_verdicts[pos] = self.SPLIT
             else:
@@ -770,7 +1269,7 @@ class _LogErrorGate:
             for pos, v, sim in zip(need_sim_pos, need_sim_vs, sims):
                 if float(sim) >= self._threshold:
                     res = self.SIMILAR
-                elif first_keys & self._unique_keys[v]:
+                elif self._shared_key_holds(u, v):
                     res = self.HELD_BY_KEY
                 else:
                     res = self.SPLIT
@@ -778,6 +1277,10 @@ class _LogErrorGate:
                 uniq_verdicts[pos] = res
 
         out[valid] = uniq_verdicts[inverse]
+        shared_pos = np.flatnonzero(out == self.SHARED)
+        for idx_pos in shared_pos:
+            if self._stale_shared_splits(i, int(js[idx_pos])):
+                out[idx_pos] = self.SPLIT
         return out
 
     # Пар остатков на одно поэлементное произведение: память — строки пакета, а не всех пар.
@@ -799,13 +1302,15 @@ class _LogErrorGate:
         for position, (i, j) in enumerate(pairs):
             first = self._sets[i] - self._sets[j]
             second = self._sets[j] - self._sets[i]
-            first_keys = frozenset().union(*(self._block_keys[b] for b in first))
-            second_keys = frozenset().union(*(self._block_keys[b] for b in second))
-            if first_keys & second_keys:
+            first_strong = frozenset().union(*(self._block_strong_keys[b] for b in first))
+            second_strong = frozenset().union(*(self._block_strong_keys[b] for b in second))
+            if first_strong & second_strong:
                 continue
             if (any(self._block_codes[b] for b in first)
                     and any(self._block_codes[b] for b in second)):
                 held[position] = True
+                continue
+            if self._generic_key_holds_blocks(first, second):
                 continue
             rows = sorted((remainders.setdefault(first, len(remainders)),
                            remainders.setdefault(second, len(remainders))))
@@ -1102,6 +1607,7 @@ class ClusteringService:
                 head_lines=self._config.log_compact_head_lines,
                 tail_lines=self._config.log_compact_tail_lines,
                 _prepared=prep,
+                strip_background=True,
             )
             for f, prep in zip(failures, prepared_logs)
         ]
@@ -1152,9 +1658,16 @@ class ClusteringService:
                 [message_resources(failures[i].status_message) for i in has_text_indices]
                 if self._config.resource_gate else None
             )
+            op_missing = [
+                bool(failures[i].operation_logs)
+                and bool(failures[i].correlation_hint)
+                and not bool((failures[i].log_snippet or "").strip())
+                for i in has_text_indices
+            ]
             labels = self._cluster_texts(
                 message_docs, trace_docs, log_docs if log_weight_positive else None, step_docs,
                 assertion_actuals=actuals, log_errors=errors, resources=resources,
+                op_log_missing=op_missing,
             )
 
             for idx, label in zip(has_text_indices, labels):
@@ -1169,8 +1682,25 @@ class ClusteringService:
             "held_test_pairs": test_ids(self._last_gates.held_test_pairs),
             "override_test_pairs": test_ids(self._last_gates.override_test_pairs),
         })
-        documents = (message_documents, step_documents, log_documents)
-        filtered_logs = [prep.filtered for prep in prepared_logs]
+        example_logs: list[str] = [
+            log_doc
+            if log_doc.strip()
+            else normalize_text(
+                _compact_trace(
+                    "\n\n".join(prep.file_error_bodies),
+                    head_lines=self._config.log_compact_head_lines,
+                    tail_lines=self._config.log_compact_tail_lines,
+                )
+            )
+            if prep.file_error_bodies
+            else ""
+            for log_doc, prep in zip(log_documents, prepared_logs)
+        ]
+        documents = (message_documents, step_documents, example_logs)
+        filtered_logs = [
+            prep.filtered if prep.filtered.strip() else "\n\n".join(prep.file_error_bodies)
+            for prep in prepared_logs
+        ]
 
         # 4. Конвертация в выходные модели
         result_clusters: list[FailureCluster] = []
@@ -1245,6 +1775,7 @@ class ClusteringService:
         assertion_actuals: list[str | None] | None = None,
         log_errors: list[tuple[_ErrorBlock, ...]] | None = None,
         resources: list[MessageResources] | None = None,
+        op_log_missing: list[bool] | None = None,
     ) -> list[int]:
         """Message-first TF-IDF + агломеративная кластеризация.
 
@@ -1299,6 +1830,25 @@ class ClusteringService:
             if step_documents
             else [False] * n,
             dtype=bool,
+        )
+        op_missing_arr = np.asarray(
+            op_log_missing
+            if (op_log_missing is not None and log_weight > 0 and self._config.log_split_threshold > 0)
+            else [False] * n,
+            dtype=bool,
+        )
+        any_op_missing = bool(op_missing_arr.any())
+        has_service_log = (
+            np.asarray(
+                [
+                    (int(log_gate._set_ids[k]) >= 0
+                     and log_gate._unique_has_service[int(log_gate._set_ids[k])])
+                    for k in range(n)
+                ],
+                dtype=bool,
+            )
+            if (any_op_missing and log_gate is not None)
+            else has_log
         )
 
         # Индексация assertion actuals и MessageResources для векторной проверки по строкам.
@@ -1387,6 +1937,24 @@ class ClusteringService:
                     any_gate_split = True
 
             # 3. Gate по логу: оцениваем только для пар, прошедших assertion и step gates.
+            # Тест, у которого общий лог сервиса приложен, но своя операция не найдена
+            # (op_log_missing), не сливается с тестом с найденным сервисным логом — иначе
+            # падение без подтверждённой причины окажется скрыто чужим диагнозом.
+            if any_op_missing and active.any():
+                if op_missing_arr[i]:
+                    m_split = active & has_service_log[sl]
+                elif has_service_log[i]:
+                    m_split = active & op_missing_arr[sl]
+                else:
+                    m_split = None
+                if m_split is not None and m_split.any():
+                    cnt = int(m_split.sum())
+                    log_pairs += cnt
+                    log_split += cnt
+                    row_reasons[m_split] = _REASON_LOG
+                    active &= ~m_split
+                    any_gate_split = True
+
             if log_gate is not None and log_gate.has_blocks[i] and active.any():
                 log_offsets = np.flatnonzero(active & log_gate.has_blocks[sl])
                 if len(log_offsets) > 0:
@@ -1704,10 +2272,16 @@ class ClusteringService:
         """Создать FailureCluster из группы индексов."""
         group_failures = [failures[i] for i in indices]
 
-        # Представитель: тест с самым длинным message, при равенстве — меньший ID
+        # Представитель: тест с самым длинным message; при равенстве — с явной ошибкой
+        # в логе (чтобы fallback WARN/INFO без ERROR не заслонял тест с ERROR в сигнатуре),
+        # затем меньший ID.
         representative = max(
             group_failures,
-            key=lambda f: (len(f.status_message or ""), -f.test_result_id),
+            key=lambda f: (
+                len(f.status_message or ""),
+                1 if _strict_error_events(f) > 0 else 0,
+                -f.test_result_id,
+            ),
         )
 
         member_ids = sorted(f.test_result_id for f in group_failures)
@@ -1883,29 +2457,78 @@ def _log_codes(
     return tuple(sorted(set(numeric_codes(raw)) | set(error_field_codes(raw)) | http))
 
 
+def _strict_error_events(failure: FailedTestSummary) -> int:
+    """Сколько строгих событий-ошибок (``reports_error``) в секциях ``файл``/``журнал``."""
+    return _count_error_events(failure, allow_fallback=False)
+
+
 def _error_events(failure: FailedTestSummary) -> int:
-    """Сколько событий-ошибок в логе теста (обычные INFO/WARN не считаются)."""
+    """Сколько событий-ошибок в логе теста (секции ``файл``, ``HTTP``, ``журнал``)."""
+    return _count_error_events(failure, allow_fallback=not bool(failure.operation_logs))
+
+
+def _count_error_events(failure: FailedTestSummary, *, allow_fallback: bool) -> int:
     if not failure.log_snippet:
         return 0
     snippet = failure.log_snippet
     if failure.log_selection_truncated:
         snippet = strip_log_selection_metadata(snippet)
-    count = 0
-    for body in _file_sections(snippet):
+
+    def _count_file_body(body: str) -> int:
+        file_count = 0
+        fallback_count = 0
         in_non_error = False
+        actual_re = _fallback_actual_re(failure.status_message) if allow_fallback else None
         for raw in re.split(r"\n[ \t]*\n", body):
             mark, content = split_source_mark(raw.strip("\n"))
             if mark is None:
                 continue
             events = list(iter_events(content))
             if any(event.kind != "plain" for event in events):
-                non_error = all(event.kind == "level" and not event.reports_error for event in events)
+                non_error = all(
+                    event.kind == "level" and not event.reports_error for event in events
+                )
                 in_non_error = events[-1].kind == "level" and not events[-1].reports_error
                 if not non_error:
-                    count += 1
+                    file_count += 1
+                elif allow_fallback:
+                    for ev in events:
+                        lvl = (ev.level or "").upper()
+                        txt = ev.text
+                        if (
+                            lvl in ("WARN", "WARNING")
+                            and _FALLBACK_FAILURE_WARN_RE.search(txt)
+                            and not _FALLBACK_TRANSIENT_WARN_RE.search(txt)
+                        ) or (actual_re is not None and actual_re.search(txt)):
+                            fallback_count += 1
+                            break
             elif not in_non_error or has_error_fields(content):
                 in_non_error = False
+                file_count += 1
+        if file_count == 0 and allow_fallback:
+            return fallback_count
+        return file_count
+
+    headers = list(_LOG_SECTION_HEADER_RE.finditer(snippet))
+    if not headers:
+        return _count_file_body(snippet)
+
+    count = 0
+    for idx, match in enumerate(headers):
+        section_type = match.group("section_type")
+        body_start = match.end()
+        body_end = headers[idx + 1].start() if idx + 1 < len(headers) else len(snippet)
+        body = snippet[body_start:body_end].strip()
+        if not body:
+            continue
+        if section_type == "файл":
+            count += _count_file_body(body)
+        elif section_type == "HTTP":
+            body_lines = [line for line in body.splitlines() if line.strip()]
+            if any(not line.strip().startswith("Корреляция:") for line in body_lines):
                 count += 1
+        elif section_type == "журнал":
+            count += sum(1 for entry in _iter_journal_objects(body) if _is_journal_error_entry(entry))
     return count
 
 

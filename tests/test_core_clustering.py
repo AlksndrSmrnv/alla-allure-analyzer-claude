@@ -1183,11 +1183,18 @@ def test_log_gate_keeps_one_error_with_different_background(third: str | None) -
 
 
 def test_log_gate_shared_background_keeps_the_pair() -> None:
-    """Одинаковая фоновая ошибка в обоих логах неотличима от общей ошибки падения: пару не
-    делим (осторожная сторона, различает модель по примерам)."""
-    failures = _orders(_log(POOL_LOG) + REDIS_BACKGROUND_LOG, _log(NPE_LOG) + REDIS_BACKGROUND_LOG)
-    failures.append(_other_symptom(9, REDIS_BACKGROUND_LOG))
+    """Нераспознанная общая ошибка без субсекундной метки (например, Kafka consumer)
+    по-прежнему удерживает пару; явная health-проба (HealthIndicator) при наличии
+    прикладных ошибок отсеивается и разделяет пул БД от NPE."""
+    failures = _orders(_log(POOL_LOG) + KAFKA_BACKGROUND_LOG, _log(NPE_LOG) + KAFKA_BACKGROUND_LOG)
+    failures.append(_other_symptom(9, KAFKA_BACKGROUND_LOG))
     assert [1, 2] in _groups(failures)
+
+    # Явный фоновый HealthIndicator не склеивает разные прикладные ошибки.
+    health_failures = _orders(
+        _log(POOL_LOG) + REDIS_BACKGROUND_LOG, _log(NPE_LOG) + REDIS_BACKGROUND_LOG,
+    )
+    assert _groups(health_failures) == [[1], [2]]
 
 
 def test_log_gate_clean_log_separates_groups_despite_shared_background() -> None:
@@ -1514,34 +1521,48 @@ def test_gates_count_log_split_and_problem_pairs() -> None:
 
 
 def test_gates_count_pair_held_by_shared_root_class() -> None:
-    """Два разных NPE за одним ассертом: общих блоков нет, логи непохожи, держит ключ."""
+    """Разные общие NPE с непохожими блоками разделяются; специфичное исключение
+    (SQLTransientConnectionException) при низкой похожести по-прежнему держит пару по ключу."""
     other_npe = (
         "2026-10-03 10:00:00 [ERROR] [{thread}] PriceCalculator: cart total unavailable\n"
         "java.lang.NullPointerException: Cannot read field \"amount\" because \"tax\" is null\n"
         "\tat ru.company.orders.PriceCalculator.total(PriceCalculator.java:{line})\n")
-    gates = _gates(_orders(_log(NPE_LOG), _log(other_npe)))
+    assert _nonzero(_gates(_orders(_log(NPE_LOG), _log(other_npe)))) == {
+        "pairs": 1, "log_pairs": 1, "log_split": 1,
+    }
+
+    other_sql = (
+        "2026-10-03 10:00:00 [ERROR] [{thread}] BillingRepo: invoice write stalled\n"
+        "java.sql.SQLTransientConnectionException: billing-pool exhausted waiting for slot\n"
+        "\tat ru.company.billing.BillingRepo.insert(BillingRepo.java:{line})\n")
+    gates = _gates(_orders(_log(POOL_LOG), _log(other_sql)))
     assert _nonzero(gates) == {"pairs": 1, "pairs_in_one_problem": 1, "log_pairs": 1,
                                "log_held_by_key": 1, "log_held_merged": 1}
 
 
 def test_gates_count_pair_held_by_shared_background() -> None:
-    """Общий Redis поднимает похожесть пула и NPE выше порога (0.52): по похожести пару не
-    отличить от одной ошибки — без общего блока gate разделил бы её."""
-    failures = _orders(_log(POOL_LOG) + REDIS_BACKGROUND_LOG, _log(NPE_LOG) + REDIS_BACKGROUND_LOG)
+    """Нераспознанная общая ошибка (Kafka) поднимает похожесть и держит пару; без общего
+    блока gate разделил бы её."""
+    failures = _orders(_log(POOL_LOG) + KAFKA_BACKGROUND_LOG, _log(NPE_LOG) + KAFKA_BACKGROUND_LOG)
     assert _nonzero(_gates(failures)) == {"pairs": 1, "pairs_in_one_problem": 1, "log_pairs": 1,
                                           "log_held_by_block": 1, "log_held_merged": 1}
 
 
 def test_gates_count_one_error_with_different_background_as_held_by_block() -> None:
-    """Обратный случай неотличим по паре: общая NPE, разный фон — тоже «держит общий блок»."""
-    failures = _orders(_log(NPE_LOG) + REDIS_BACKGROUND_LOG, _log(NPE_LOG) + KAFKA_BACKGROUND_LOG)
+    """Обратный случай неотличим по паре: общая NPE, разный нераспознанный фон — тоже
+    «держит общий блок»."""
+    other_bg = (
+        "2026-10-03 10:00:07 [ERROR] [worker-2] MailSender: smtp relay refused connection\n"
+        "jakarta.mail.MessagingException: could not connect to smtp-relay:25\n"
+        "\tat ru.company.mail.MailSender.send(MailSender.java:41)\n")
+    failures = _orders(_log(NPE_LOG) + other_bg, _log(NPE_LOG) + KAFKA_BACKGROUND_LOG)
     assert _gates(failures)["log_held_by_block"] == 1
 
 
 def test_gates_count_different_business_codes_behind_shared_background_as_held() -> None:
-    """Общий Redis держит пару, а остатки — разные коды ответа: gate без фона разделил бы
-    их при любой похожести."""
-    failures = _orders(_rejected(6) + REDIS_BACKGROUND_LOG, _rejected(12) + REDIS_BACKGROUND_LOG)
+    """Общая нераспознанная ошибка держит пару, а остатки — разные коды ответа: gate без
+    общей ошибки разделил бы их при любой похожести."""
+    failures = _orders(_rejected(6) + KAFKA_BACKGROUND_LOG, _rejected(12) + KAFKA_BACKGROUND_LOG)
     assert _gates(failures)["log_held_by_block"] == 1
 
 
@@ -1595,7 +1616,7 @@ def test_gates_are_zero_without_pairs() -> None:
 
 
 def test_gate_pairs_carry_test_ids_but_stay_out_of_the_dump() -> None:
-    failures = _orders(_log(POOL_LOG) + REDIS_BACKGROUND_LOG, _log(NPE_LOG) + REDIS_BACKGROUND_LOG,
+    failures = _orders(_log(POOL_LOG) + KAFKA_BACKGROUND_LOG, _log(NPE_LOG) + KAFKA_BACKGROUND_LOG,
                        first_id=40)
     report = ClusteringService(ClusteringConfig(log_similarity_weight=0.15)
                                ).cluster_failures(launch_id=1, failures=failures)
@@ -1619,11 +1640,15 @@ def test_gates_split_counters_never_exceed_pairs() -> None:
 
 
 def test_gates_held_by_block_is_the_same_in_small_batches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Остатки повторяются (три пула и три NPE за одним фоном — одна пара остатков на девять
-    пар тестов) и считаются пакетами: результат от размера пакета не зависит."""
+    """Остатки повторяются (три пула и три NPE за одним общим блоком — одна пара остатков на
+    девять пар тестов) и считаются пакетами: результат от размера пакета не зависит."""
     other_pool = POOL_LOG.replace("OrderRepository: could not save", "CartRepository: could not load")
-    failures = _orders(*(_log(POOL_LOG, order=index) + REDIS_BACKGROUND_LOG for index in range(3)),
-                       *(_log(NPE_LOG, order=index) + REDIS_BACKGROUND_LOG for index in range(3)),
+    other_shared = (
+        "2026-10-03 10:00:07 [ERROR] [worker-2] MailSender: smtp relay refused connection\n"
+        "jakarta.mail.MessagingException: could not connect to smtp-relay:25\n"
+        "\tat ru.company.mail.MailSender.send(MailSender.java:41)\n")
+    failures = _orders(*(_log(POOL_LOG, order=index) + other_shared for index in range(3)),
+                       *(_log(NPE_LOG, order=index) + other_shared for index in range(3)),
                        _log(other_pool) + KAFKA_BACKGROUND_LOG, _log(NPE_LOG) + KAFKA_BACKGROUND_LOG)
     default = _gates(failures)
     monkeypatch.setattr(_LogErrorGate, "PAIR_BATCH", 1)
@@ -1821,3 +1846,133 @@ def test_empty_failures_group_by_non_empty_step_path_and_keep_stepless_singleton
         _failure(5),
     ]
     assert _groups(failures) == [[1, 2], [3], [4], [5]]
+
+
+def test_log_gate_and_error_events_include_http_and_journal_sections() -> None:
+    """Секции HTTP и журнал участвуют в _LogErrorGate и _error_events: разные API/JSON ошибки
+    за одним ассертом разделяются и считаются событиями-ошибками."""
+    from alla_core.services.clustering_service import _error_events
+
+    http_a = (
+        "--- [HTTP: response.json] ---\n"
+        "Корреляция: rqUID=11111111-1111-1111-1111-111111111111\n"
+        "HTTP статус: 403\n"
+        "errorCode: CARD_BLOCKED\n"
+        "errorMessage: card is blocked by compliance"
+    )
+    http_b = (
+        "--- [HTTP: response.json] ---\n"
+        "Корреляция: rqUID=22222222-2222-2222-2222-222222222222\n"
+        "HTTP статус: 422\n"
+        "errorCode: LIMIT_EXCEEDED\n"
+        "errorMessage: daily transfer limit exceeded"
+    )
+    f_http_a = make_failed_test_summary(
+        test_result_id=1, status_message=ASSERT_500, failed_step_path="POST /transfer",
+        log_snippet=http_a,
+    )
+    f_http_b = make_failed_test_summary(
+        test_result_id=2, status_message=ASSERT_500, failed_step_path="POST /transfer",
+        log_snippet=http_b,
+    )
+    assert _error_events(f_http_a) == 1
+    assert _error_events(f_http_b) == 1
+    assert _groups([f_http_a, f_http_b]) == [[1], [2]]
+
+    journal_a = (
+        "--- [журнал: audit.json] ---\n"
+        '[\n'
+        '  {"deploymentUnit": "payhub", "tenantCode": "t1", "level": "INFO", "message": "started"},\n'
+        '  {"deploymentUnit": "payhub", "tenantCode": "t1", "level": "ERROR", '
+        '"errorCode": "ABS-4013", "message": "payer account arrested"}\n'
+        ']'
+    )
+    journal_b = (
+        "--- [журнал: audit.json] ---\n"
+        '[\n'
+        '  {"deploymentUnit": "payhub", "tenantCode": "t1", "level": "INFO", "message": "started"},\n'
+        '  {"deploymentUnit": "payhub", "tenantCode": "t1", "level": "ERROR", '
+        '"errorCode": "ABS-5009", "message": "upstream clearing gateway unreachable"}\n'
+        ']'
+    )
+    f_j_a = make_failed_test_summary(
+        test_result_id=3, status_message=ASSERT_500, failed_step_path="POST /transfer",
+        log_snippet=journal_a,
+    )
+    f_j_b = make_failed_test_summary(
+        test_result_id=4, status_message=ASSERT_500, failed_step_path="POST /transfer",
+        log_snippet=journal_b,
+    )
+    assert _error_events(f_j_a) == 1
+    assert _error_events(f_j_b) == 1
+    assert _groups([f_j_a, f_j_b]) == [[3], [4]]
+
+
+def test_log_gate_splits_op_not_in_log_from_found_service_log() -> None:
+    """Тест с известным correlation_hint, чья операция не найдена в общем логе сервиса,
+    не сливается с тестом, у которого найдена ошибка в сервисном логе."""
+    found = make_failed_test_summary(
+        test_result_id=1, status_message=ASSERT_500, failed_step_path="Execute transfer",
+        log_snippet=make_error_log(_log(POOL_LOG)),
+        operation_logs=["payhub.log"],
+        correlation_hint="rqUID=aaa111",
+    )
+    missing = make_failed_test_summary(
+        test_result_id=2, status_message=ASSERT_500, failed_step_path="Execute transfer",
+        log_snippet=None,
+        operation_logs=["payhub.log"],
+        correlation_hint="rqUID=bbb222",
+        foreign_log_events=20,
+    )
+    assert _groups([found, missing]) == [[1], [2]]
+
+
+def test_log_gate_strips_weblogic_envelope_and_zero_bea_code() -> None:
+    """Шапка WebLogic и заглушка <BEA-000000> не склеивают разные прикладные ошибки."""
+    wls_a = (
+        "####<Oct 14, 2026 10:41:41,537 AM UTC> <Error> <TransfersApp> <wls-trn-01> "
+        "<TransfersServer1> <[ACTIVE] ExecuteThread: '9' for queue: 'weblogic.kernel.Default "
+        "(self-tuning)'> <<WLS Kernel>> <> <a30c6cc4-5c1e-4b7a-9f02-a30c6cc4b3d4-0000012a> "
+        "<1791974501537> <[severity-value: 8] [rid: 0] [partition-id: 0] "
+        "[partition-name: DOMAIN] > <BEA-000000> <LimitService: ORA-04021 timeout occurred "
+        "while waiting to lock object TRANSFERS.PKG_LIMITS>\n"
+    )
+    wls_b = (
+        "####<Oct 14, 2026 10:43:00,460 AM UTC> <Error> <TransfersApp> <wls-trn-01> "
+        "<TransfersServer1> <[ACTIVE] ExecuteThread: '10' for queue: 'weblogic.kernel.Default "
+        "(self-tuning)'> <<WLS Kernel>> <> <4f4a1c60-5c1e-4b7a-9f02-4f4a1c60e4f2-0000012a> "
+        "<1791974580460> <[severity-value: 8] [rid: 0] [partition-id: 0] "
+        "[partition-name: DOMAIN] > <BEA-000000> <AmlScreeningClient: screening request "
+        "timed out after 30000 ms>\n"
+    )
+    assert _groups(_orders(wls_a, wls_b)) == [[1], [2]]
+
+
+def test_log_gate_splits_stale_same_millisecond_background_but_keeps_recurring_cause() -> None:
+    """Общий блок с одинаковой миллисекундной меткой времени и разными по времени остатками —
+    одноразовый фон из общего окна лога (делим); общая ошибка в разное время — держим."""
+    stale_bg = (
+        "[ERROR] [10/14/2026 11:01:06.104] [akka://svc/user/custom-sync] "
+        "Custom cache refresh failed for partition P-1\n"
+    )
+    cause_a_1 = (
+        "[ERROR] [10/14/2026 11:03:05.403] [akka://svc/user/order] "
+        "Order creation failed: warehouse stock table locked\n"
+    )
+    cause_a_2 = (
+        "[ERROR] [10/14/2026 11:03:18.403] [akka://svc/user/order] "
+        "Order creation failed: warehouse stock table locked\n"
+    )
+    cause_b = (
+        "[ERROR] [10/14/2026 11:03:31.403] [akka://svc/user/order] "
+        "Order creation rejected: customer sanctions watchlist match\n"
+    )
+    other_bg = (
+        "[ERROR] [10/14/2026 11:01:07.233] [akka://svc/user/mailer] "
+        "SMTP relay connection reset by peer\n"
+    )
+    assert _groups(_orders(
+        stale_bg + cause_a_1,
+        other_bg + cause_a_2,
+        stale_bg + cause_b,
+    )) == [[1, 2], [3]]

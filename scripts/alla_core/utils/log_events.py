@@ -150,6 +150,28 @@ _LOGFMT_PAIR_RE = re.compile(r'(?:^|\s)(?P<key>[\w.-]+)=(?P<value>"(?:[^"\\]|\\.
 _LOGFMT_LEVEL_KEYS = frozenset({"level", "lvl", "severity"})
 _KLOG_RE = re.compile(r"^(?P<level>[IWEF])\d{4} \d{2}:\d{2}:\d{2}\.\d{6}\s+\d+ [^\s\]]+:\d+\] ")
 _KLOG_LEVELS = {"I": "INFO", "W": "WARNING", "E": "ERROR", "F": "FATAL"}
+# Redis server log: ``1:M 14 Oct 2026 10:06:02.004 # Can't save in background: ...``.
+# В Redis нет отдельного уровня ERROR — все ошибки и критические предупреждения пишутся с ``#``
+# (кроме стартового баннера и явных строк ``WARNING ...``).
+_REDIS_RE = re.compile(
+    r"^\d+:[XCSM]\s+\d{1,2}\s+" + _MONTH + r"\s+\d{4}\s+\d{2}:\d{2}:\d{2}\.\d{3}"
+    r"\s+(?P<sym>[.\-*#])\s+(?P<msg>.*)$"
+)
+_REDIS_STARTUP_RE = re.compile(
+    r"^(?:oO0Oo|Redis version=|Configuration loaded|Warning: no config file specified)",
+    re.IGNORECASE,
+)
+# IBM MQ error log (AMQERR01.LOG): код ``AMQ9777E: ...`` с суффиксом серьёзности I/W/E/S/T.
+_AMQ_CODE_RE = re.compile(r"^AMQ\d{4}(?P<sev>[IWEST]):\s")
+_AMQ_LEVELS = {"I": "INFO", "W": "WARNING", "E": "ERROR", "S": "SEVERE", "T": "FATAL"}
+# Sidekiq логирует необработанные исключения джоб на уровне WARN:
+# ``<ISO> pid=7 tid=3c0 WARN: {"context":"Job raised exception",...}`` + класс + стек Ruby.
+_SIDEKIQ_WARN_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?"
+    r"\s+pid=(?P<pid>\d+)\s+tid=(?P<tid>\S+)(?:\s+\S+=\S+)*\s+WARN:\s+(?P<body>.*)$"
+)
+_SIDEKIQ_EXC_BODY_RE = re.compile(r'^\{"context"\s*:\s*"Job raised exception"')
+_RUBY_FRAME_RE = re.compile(r"^\s*\S+\.rb:\d+:in\s+")
 # Ruby ``Logger`` (Rails): ``E, [2026-10-04T11:00:00.126776 #52] ERROR -- : …``.
 _RUBY_RE = re.compile(r"^[DIWEFAU], \[\d{4}-\d{2}-\d{2}T[\d:.]+ #\d+\]\s+(?P<level>[A-Z]+) -- ")
 # .NET ``Microsoft.Extensions.Logging`` SimpleConsole: ``fail: Category[EventId]`` строкой,
@@ -483,6 +505,9 @@ def json_array_lines(text: str) -> str | None:
 def _start(line: str) -> tuple[str | None, str | None]:
     """Вид записи, которую начинает строка (``None`` — продолжение), и её уровень."""
     line = _strip_ansi(line)
+    sidekiq = _SIDEKIQ_WARN_RE.match(line)
+    if sidekiq and _SIDEKIQ_EXC_BODY_RE.match(sidekiq.group("body")):
+        return "level", "ERROR"
     before_ts = _LEVEL_BEFORE_TS_RE.match(line)
     if before_ts:
         raw_level = before_ts.group("level")
@@ -492,6 +517,22 @@ def _start(line: str) -> tuple[str | None, str | None]:
     match = _TIMESTAMP_RE.match(line)
     if match:
         return "level", _level_after_timestamp(line[match.end():])
+    redis = _REDIS_RE.match(line)
+    if redis:
+        sym = redis.group("sym")
+        if sym in (".", "-"):
+            return "level", "DEBUG"
+        if sym == "*":
+            return "level", "INFO"
+        msg = redis.group("msg").strip()
+        if _REDIS_STARTUP_RE.match(msg):
+            return "level", "INFO"
+        if msg.upper().startswith("WARNING"):
+            return "level", "WARNING"
+        return "level", "ERROR"
+    amq = _AMQ_CODE_RE.match(line)
+    if amq:
+        return "level", _AMQ_LEVELS[amq.group("sev")]
     weblogic = _WEBLOGIC_RE.match(line)
     if weblogic:
         level = weblogic.group("level").upper()
@@ -582,6 +623,43 @@ def _pg_continuation(current: LogEvent | None, line: str) -> bool:
     return head is not None and head.group("pid") == cont.group("pid")
 
 
+def _amq_level(current: LogEvent | None, line: str) -> str | None:
+    """Уровень IBM MQ (``AMQ9777E:``) внутри события с заголовком ``MM/DD/YYYY ... - Process(...)``."""
+    if (
+        current is None
+        or current.kind != "level"
+        or current.level is not None
+        or not current.lines
+        or not _TIMESTAMP_RE.match(current.lines[0])
+    ):
+        return None
+    amq = _AMQ_CODE_RE.match(line)
+    return _AMQ_LEVELS[amq.group("sev")] if amq else None
+
+
+def _sidekiq_continuation(current: LogEvent | None, line: str) -> bool:
+    """Продолжение исключения Sidekiq: класс и Ruby-стек с тем же ``pid`` и ``tid`` на ``WARN:``."""
+    if current is None or not current.is_error or current.closed or not current.lines:
+        return False
+    head = _SIDEKIQ_WARN_RE.match(current.lines[0])
+    if head is None or not _SIDEKIQ_EXC_BODY_RE.match(head.group("body")):
+        return False
+    cont = _SIDEKIQ_WARN_RE.match(line)
+    if cont is None:
+        return False
+    if head.group("pid") != cont.group("pid") or head.group("tid") != cont.group("tid"):
+        return False
+    body = cont.group("body")
+    if _SIDEKIQ_EXC_BODY_RE.match(body):
+        return False
+    return (
+        len(current.lines) == 1
+        or bool(_RUBY_FRAME_RE.match(body))
+        or body.startswith((" ", "\t"))
+        or bool(_CONTINUATION_RE.match(body))
+    )
+
+
 ATTACHMENT_GAP_MARKER_FMT = "[... вложение обрезано при скачивании: пропущено строк {lines} ...]"
 ATTACHMENT_GAP_RE = re.compile(
     r"^\[\.\.\. вложение обрезано при скачивании: пропущено строк (?P<lines>\d+) \.\.\.\]$"
@@ -619,8 +697,15 @@ def iter_events(text: str) -> Iterator[LogEvent]:
         number = index + 1 + line_offset
         clean_rest = _strip_ansi(rest)
         line = _strip_ansi(rest if own else lines[index])
-        if _pg_continuation(current, clean_rest):
+        if _pg_continuation(current, clean_rest) or _sidekiq_continuation(current, clean_rest):
             assert current is not None
+            current.lines.append(line)
+            continue
+        amq = _amq_level(current, clean_rest)
+        if amq is not None:
+            assert current is not None
+            current.level = amq
+            current.level_line = len(current.lines)
             current.lines.append(line)
             continue
         started, level = _start(clean_rest)
