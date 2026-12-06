@@ -1288,3 +1288,30 @@ def test_summary_category_totals_respects_confirmed_kb_and_changes_hash() -> Non
         hashlib.sha256(before.encode("utf-8")).hexdigest()
         != hashlib.sha256(after.encode("utf-8")).hexdigest()
     )
+
+
+def test_merged_problem_preserves_delta_tags_and_sorts_new_unit_first(tmp_path: Path) -> None:
+    run = _run([5, 2, 1])
+    related = _related(([2, 3], "новый баг сервиса"), run=run)
+    delta = {
+        "baseline_launch_id": 4,
+        "baseline_date": "2026-10-01",
+        "baseline_green": False,
+        "explicit": False,
+        "clusters": {
+            "01": {"status": "recurring", "launches": 2, "first_date": "2026-09-20",
+                   "prev_members": 2, "members": 5, "grown": True},
+            "02": {"status": "new", "members": 2},
+            "03": {"status": "new", "members": 1},
+        },
+        "counts": {"new": 2, "recurring": 1, "grown": 1, "resolved": 0},
+        "resolved": [],
+    }
+    console, full = _render(tmp_path, run, [APP, APP, APP], related=related, delta=delta)
+    for text in (console, full):
+        attention = _section(text, "Требуют вашего внимания")
+        assert attention.index("Проблема 2 и 3") < attention.index("Проблема 1")
+    assert "**Проблема 2 и 3** · 3 теста · [объединил агент] · [новая]" in console
+    assert "**Проблема 1** · 5 тестов · [повторяется · 2 прогона] · [выросла: 2 → 5]" in console
+    assert "**Проблема 2 и 3** — 3 теста · объединил агент · новая" in full
+    assert "**Проблема 1** — 5 тестов · повторяется · 2 прогона · выросла: 2 → 5" in full

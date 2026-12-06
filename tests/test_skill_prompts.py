@@ -248,6 +248,15 @@ def test_summary_task_names_merged_problems_as_one() -> None:
     assert "не известной проблемой" in text and "«Проблем после объединения»" in text
 
 
+def test_summary_task_keeps_launch_delta_directive() -> None:
+    from alla_skill_lib.report import SUMMARY_TASK
+
+    text = " ".join(SUMMARY_TASK.split())
+    assert "«Сравнение с прогоном #…»" in text
+    assert "начни с новых проблем" in text
+    assert "бери только числа и номера проблем из этого блока" in text
+
+
 def test_relate_task_keeps_its_directives() -> None:
     """Задание сравнения: одна причина — одно исправление одного объекта, общий текст ошибки и
     класс причины — не довод, сомнение — РАЗНЫЕ, каждый номер ровно один раз, новых фактов нет."""

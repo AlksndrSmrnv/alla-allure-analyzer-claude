@@ -474,3 +474,11 @@ def test_checked_fix_analysis_is_named_as_the_script_writes_it() -> None:
     assert start == "Эту ошибку уже исправляла проверенная правка"
     for path in (SKILL_MD, REFERENCES / "feedback.md", SKILL_DIR / "commands" / "alla" / "reject.md"):
         assert f"«{start}" in " ".join(_read(path).split()), path
+
+
+def test_compare_flag_and_delta_summary_guidance_are_documented() -> None:
+    protocol = " ".join(_read(REFERENCES / "protocol.md").split())
+    assert "--compare" in protocol
+    summary_ref = " ".join(_read(REFERENCES / "summary-format.md").split())
+    assert "«Сравнение с прогоном #…»" in summary_ref
+    assert "бери только числа и номера проблем" in summary_ref.lower()

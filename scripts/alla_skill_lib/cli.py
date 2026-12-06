@@ -113,7 +113,15 @@ from alla_skill_lib.feedback import (
     remember_many,
     reject,
 )
-from alla_skill_lib.history import append_changed_run, load_history, recurrence, run_records
+from alla_skill_lib.history import (
+    append_changed_run,
+    green_run_records,
+    is_fetch_complete,
+    launch_delta,
+    load_history,
+    recurrence,
+    run_records,
+)
 from alla_skill_lib.images import place_images
 from alla_skill_lib.learn import learn_from_rerun
 from alla_skill_lib.learn import render as render_learned
@@ -361,7 +369,8 @@ def _dispatch(argv: list[str] | None) -> int:
     if args.command == "prepare":
         return cmd_prepare(args.launch_id, project_root, reports_dir, fresh=args.fresh,
                            in_job=_JOB_DIR is not None, repeat=_same_command(argv),
-                           module=args.module, project=args.project, serial=args.serial)
+                           module=args.module, project=args.project, serial=args.serial,
+                           compare=args.compare)
     if args.command == "next":
         return cmd_next(
             args.run_dir or args.run, reports_dir, workers=1 if args.serial else args.workers
@@ -507,6 +516,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--serial",
         action="store_true",
         help="разбирать кластеры по одному, без субагентов (то же, что next --serial)",
+    )
+    prepare.add_argument(
+        "--compare",
+        type=_launch_id,
+        help="ID прогона (или ссылка на него) из локальной истории для сравнения",
     )
     step = commands.add_parser("next", parents=[common], help="следующий шаг разбора")
     step.add_argument("run_dir", nargs="?", help="папка разбора (по умолчанию последняя)")
@@ -752,6 +766,17 @@ def _finish_job(
     return 1
 
 
+def _can_resume(unfinished: ws.RunPaths, compare: int | None) -> bool:
+    """Продолжать неоконченный разбор, если не запрошено сравнение с другим базовым прогоном."""
+    if compare is None:
+        return True
+    try:
+        saved = ws.read_json(unfinished.run_json)
+    except (OSError, ValueError):
+        return False
+    return bool(saved.get("compare_launch_id") == compare)
+
+
 def cmd_prepare(
     launch_id: int,
     project_root: Path,
@@ -763,6 +788,7 @@ def cmd_prepare(
     module: str | None = None,
     project: int | None = None,
     serial: bool = False,
+    compare: int | None = None,
 ) -> int:
     """Выгрузить прогон и подготовить задания.
 
@@ -777,11 +803,13 @@ def cmd_prepare(
     по MCP внутри выгрузки. Неоконченный разбор продолжается без выбора.
     """
     started = time.monotonic()
+    compare_args = ["--compare", str(compare)] if compare is not None else []
     if RUN_IN_BACKGROUND and not in_job:
         repeat = repeat or ws.skill_command(
-            "prepare", str(launch_id), *(["--serial"] if serial else [])
+            "prepare", str(launch_id), *(["--serial"] if serial else []), *compare_args
         )
-        slot = jobs.job_slot(reports_dir, f"prepare-{launch_id}")
+        slot_name = f"prepare-{launch_id}" if compare is None else f"prepare-{launch_id}-cmp-{compare}"
+        slot = jobs.job_slot(reports_dir, slot_name)
         with jobs.start_lock(slot):
             files = slot.current()
             # Идущая выгрузка этого прогона (или законченная, чей итог ещё не показан) — её
@@ -790,17 +818,19 @@ def cmd_prepare(
             if not attached:
                 if not fresh:
                     unfinished = ws.find_unfinished_run(reports_dir, launch_id)
-                    if unfinished is not None:
+                    if unfinished is not None and _can_resume(unfinished, compare):
                         return _resume(unfinished, launch_id, reports_dir, serial=serial)
                 settings = _prepare_settings(project_root)
                 if isinstance(settings, int):
                     return 2
                 choice = _prepare_project(settings, launch_id, module, project, fresh=fresh,
-                                          serial=serial, paths=(project_root, reports_dir))
+                                          serial=serial, compare=compare,
+                                          paths=(project_root, reports_dir))
                 if isinstance(choice, int):
                     return choice
                 files = jobs.start(slot, ["prepare", str(launch_id), "--fresh",
                                           *(["--serial"] if serial else []),
+                                          *compare_args,
                                           *_project_args(choice),
                                           "--project-root", str(project_root),
                                           "--reports-dir", str(reports_dir)])
@@ -816,7 +846,7 @@ def cmd_prepare(
 
     if not fresh:
         unfinished = ws.find_unfinished_run(reports_dir, launch_id)
-        if unfinished is not None:
+        if unfinished is not None and _can_resume(unfinished, compare):
             return _resume(unfinished, launch_id, reports_dir, serial=serial)
 
     env_file = ws.active_env_file(project_root)
@@ -824,7 +854,7 @@ def cmd_prepare(
     if isinstance(settings, int):
         return settings
     choice = _prepare_project(settings, launch_id, module, project, fresh=fresh, serial=serial,
-                              paths=(project_root, reports_dir))
+                              compare=compare, paths=(project_root, reports_dir))
     if isinstance(choice, int):
         return choice
 
@@ -850,6 +880,7 @@ def cmd_prepare(
                     env_file,
                     fresh=fresh and not in_job,
                     serial=serial,
+                    compare=compare,
                     paths=(project_root, reports_dir),
                 )
             return _fetch_failed(launch_id, exc, settings, env_file)
@@ -867,6 +898,7 @@ def cmd_prepare(
                 choice,
                 fresh=fresh and not in_job,
                 serial=serial,
+                compare=compare,
                 paths=(project_root, reports_dir),
             )
 
@@ -876,7 +908,7 @@ def cmd_prepare(
             else choice
         )
         paths = ws.create_run_dir(reports_dir, launch_id, datetime.now())
-        run = _write_run(paths, data, settings, project_root, resolved)
+        run = _write_run(paths, data, settings, project_root, resolved, compare=compare)
     ws.remember_last_run(reports_dir, paths)
     _note_session(paths)
     if serial:
@@ -946,12 +978,18 @@ def _prepare_settings(project_root: Path) -> Settings | int:
 
 
 def _prepare_extra_args(
-    *, fresh: bool, serial: bool = False, paths: tuple[Path, Path] | None = None,
+    *,
+    fresh: bool,
+    serial: bool = False,
+    compare: int | None = None,
+    paths: tuple[Path, Path] | None = None,
 ) -> list[str]:
-    """Флаги ``--fresh``/``--serial``/``--project-root``/``--reports-dir`` для повторной команды ``prepare``."""
+    """Флаги ``--fresh``/``--serial``/``--compare``/``--project-root``/``--reports-dir`` для повторной команды ``prepare``."""
     extra = ["--fresh"] if fresh else []
     if serial:
         extra.append("--serial")
+    if compare is not None:
+        extra += ["--compare", str(compare)]
     if paths is not None:
         root, reports = paths
         if root != ws.detect_project_root():
@@ -967,10 +1005,11 @@ def _ask_project_id(
     *,
     fresh: bool,
     serial: bool = False,
+    compare: int | None = None,
     paths: tuple[Path, Path] | None = None,
 ) -> int:
     """Сервер MCP требует ``projectId``, а ``ALLURE_PROJECT_ID`` пуст: спросить номер в чате."""
-    extra = _prepare_extra_args(fresh=fresh, serial=serial, paths=paths)
+    extra = _prepare_extra_args(fresh=fresh, serial=serial, compare=compare, paths=paths)
     print("STATUS: error")
     print(
         f"Поиску результатов TestOps нужен номер проекта (projectId), а ALLURE_PROJECT_ID "
@@ -994,10 +1033,11 @@ def _empty_launch(
     *,
     fresh: bool,
     serial: bool = False,
+    compare: int | None = None,
     paths: tuple[Path, Path] | None = None,
 ) -> int:
     """Прогон пуст или не найден в проверенных проектах TestOps."""
-    extra = _prepare_extra_args(fresh=fresh, serial=serial, paths=paths)
+    extra = _prepare_extra_args(fresh=fresh, serial=serial, compare=compare, paths=paths)
     print("STATUS: error")
     if choice.id is None and not choice.candidates:
         print(
@@ -1021,14 +1061,14 @@ def _empty_launch(
 
 def _prepare_project(
     settings: Settings, launch_id: int, module: str | None, project: int | None, *, fresh: bool,
-    serial: bool = False, paths: tuple[Path, Path] | None = None,
+    serial: bool = False, compare: int | None = None, paths: tuple[Path, Path] | None = None,
 ) -> ProjectChoice | int:
     """Проект прогона (или кандидаты автоопределения); неизвестный ``--module`` — ``error``."""
     try:
         return choose_project(settings, module=module, project=project)
     except ProjectNotChosen as exc:
         modules = [item for item in exc.projects if item.module]
-        extra = _prepare_extra_args(fresh=fresh, serial=serial, paths=paths)
+        extra = _prepare_extra_args(fresh=fresh, serial=serial, compare=compare, paths=paths)
         print("STATUS: error")
         if exc.unknown is not None:
             print(f"Модуля «{exc.unknown}» нет в ALLURE_PROJECT_ID: там модули "
@@ -1123,6 +1163,8 @@ def _write_run(
     settings: Settings,
     project_root: Path,
     project: ProjectChoice | None = None,
+    *,
+    compare: int | None = None,
 ) -> dict[str, Any]:
     triage = data.triage
     clusters = data.clustering.clusters if data.clustering else []
@@ -1130,6 +1172,10 @@ def _write_run(
     index = ProjectIndex(project_root)
     kb_dir = find_kb_dir(project_root)
     history = load_history(paths.reports_dir)
+    resolved_project_id = (
+        project.id if project is not None and project.id is not None else triage.project_id
+    )
+    resolved_project_module = project.module if project is not None else None
     width = max(2, len(str(len(clusters))))
     entries: list[dict[str, Any]] = []
     local_warnings: list[str] = []
@@ -1202,6 +1248,7 @@ def _write_run(
                     signature=signature,
                     kb_ids={match["id"] for match in kb_matches},
                     module=module,
+                    project_id=resolved_project_id,
                 ),
             })
 
@@ -1331,6 +1378,38 @@ def _write_run(
             entry.pop("images", None)
             ws.write_text(paths.analysis(file_id), failed_prepare_analysis(type(exc).__name__))
 
+    triage_dump = triage.model_dump(
+        mode="json",
+        exclude={
+            "failed_tests": {"__all__": {"execution_steps", "log_snippet", "status_trace"}}
+        },
+    )
+    fetch_complete = is_fetch_complete({"triage": triage_dump})
+    delta = launch_delta(
+        history,
+        launch_id=triage.launch_id,
+        clusters=entries,
+        project_id=resolved_project_id,
+        project_module=resolved_project_module,
+        compare_launch_id=compare,
+        complete_fetch=fetch_complete,
+    )
+    if compare is not None and delta is None:
+        if not fetch_complete and not entries:
+            local_warnings.append(
+                f"Сравнение с прогоном #{compare} пропущено: выгрузка прогона "
+                f"#{triage.launch_id} неполная."
+            )
+        elif compare == triage.launch_id:
+            local_warnings.append(
+                f"Сравнение с прогоном #{compare} пропущено: это тот же самый прогон."
+            )
+        else:
+            local_warnings.append(
+                f"Прогон #{compare} не найден в локальной истории "
+                f"({paths.reports_dir / 'history.jsonl'}) — сравнение пропущено."
+            )
+
     run = {
         "schema": ws.RUN_SCHEMA,
         "launch_id": triage.launch_id,
@@ -1340,9 +1419,10 @@ def _write_run(
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "project_root": str(project_root),
         # Проект TestOps прогона и модуль из ALLURE_PROJECT_ID, по которому он выбран.
-        "project_id": project.id if project is not None and project.id is not None
-        else triage.project_id,
-        "project_module": project.module if project is not None else None,
+        "project_id": resolved_project_id,
+        "project_module": resolved_project_module,
+        "compare_launch_id": compare,
+        "delta": delta,
         "kb_dir": str(kb_dir),
         "counts": {
             "total": triage.total_results,
@@ -1356,12 +1436,7 @@ def _write_run(
         },
         "warnings": [*data.warnings, *kb_warnings, *local_warnings],
         "clusters": entries,
-        "triage": triage.model_dump(
-            mode="json",
-            exclude={
-                "failed_tests": {"__all__": {"execution_steps", "log_snippet", "status_trace"}}
-            },
-        ),
+        "triage": triage_dump,
         "clustering": data.clustering.model_dump(mode="json") if data.clustering else None,
     }
     ws.write_json(paths.run_json, run)
@@ -1510,8 +1585,10 @@ def next_step(paths: ws.RunPaths) -> tuple[str, str]:
 def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
     run = ws.read_json(paths.run_json)
     if not run["clusters"]:
-        console, full = render_green_report(run, paths)
+        green_delta = run.get("delta") if is_fetch_complete(run) else None
+        console, full = render_green_report(run, paths, delta=green_delta)
         ws.write_atomic(paths.report, full)
+        append_changed_run(paths.reports_dir, green_run_records(run, paths.root.name))
         return "done", _done_body(console, paths, {})
 
     project_root = Path(run["project_root"])
@@ -1681,7 +1758,14 @@ def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
     }
     # Проблемы с правкой агента в отчёте не объединяются: у каждой своя команда apply.
     separate = {file_id for file_id, state in states.items() if state != "unknown"}
-    summary_data = build_summary_data(run, analyses, flagged, known, related, separate, confirmed)
+    known_refs = {file_id: ref.id for file_id, ref in known.refs.items()}
+    for file_id, sure in confirmed.items():
+        if isinstance(sure.get("kb_entry"), str) and sure["kb_entry"]:
+            known_refs[file_id] = sure["kb_entry"]
+    delta = _current_delta(paths, run, known_refs)
+    summary_data = build_summary_data(
+        run, analyses, flagged, known, related, separate, confirmed, delta=delta
+    )
     # Разобранные по базе знаний — набором: в данных хвоста сводки они только числом, а сводку
     # прогона, где все проблемы известны, пишет скрипт — по этому набору (ревью Codex).
     summary_hash = hashlib.sha256(
@@ -1712,9 +1796,9 @@ def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
         ws.write_json(paths.state_json, state)
         return "summary", _summary_body(paths, total)
 
-    known_refs = {file_id: ref.id for file_id, ref in known.refs.items()}
     append_changed_run(
-        paths.reports_dir, run_records(run, analyses, flagged, paths.root.name, known_refs)
+        paths.reports_dir,
+        run_records(run, analyses, flagged, paths.root.name, known_refs, confirmed=confirmed),
     )
 
     job = rerun.job_state(rerun.job_files(paths))
@@ -1727,6 +1811,7 @@ def _next_step(paths: ws.RunPaths, notices: list[str]) -> tuple[str, str]:
         run, analyses, flagged, summary, paths, proposals, states, notes, not_proposed, known,
         related, confirmed, rerun.RerunView.of(job),
         flaky.marked_by_problem(run, flaky.marks_for_run(run)),
+        delta=delta,
     )
     ws.write_atomic(paths.report, full)
     # Уже применённую, неоднозначную или подтверждённую не как «тест» правку повторно не предлагаем.
@@ -1758,6 +1843,32 @@ FIX_NOT_WRITTEN = (
 MIXED_GROUP_NOT_PROPOSED = (
     "в группе, похоже, несколько проблем — одна правка на все тесты не предлагается"
 )
+
+
+def _current_delta(
+    paths: ws.RunPaths,
+    run: dict[str, Any],
+    known_refs: dict[str, str],
+) -> dict[str, Any] | None:
+    """Пересчитать дельту против зафиксированного при prepare базового прогона с актуальными known_refs."""
+    saved = run.get("delta")
+    if not isinstance(saved, dict) or saved.get("baseline_launch_id") is None:
+        return None
+    baseline_id = int(saved["baseline_launch_id"])
+    refreshed = launch_delta(
+        load_history(paths.reports_dir),
+        launch_id=int(run["launch_id"]),
+        clusters=run["clusters"],
+        project_id=run.get("project_id"),
+        project_module=run.get("project_module"),
+        compare_launch_id=baseline_id,
+        known_refs=known_refs,
+        complete_fetch=is_fetch_complete(run),
+    )
+    if refreshed is None:
+        return saved
+    refreshed["explicit"] = bool(saved.get("explicit"))
+    return refreshed
 
 
 def _note_session(paths: ws.RunPaths) -> None:

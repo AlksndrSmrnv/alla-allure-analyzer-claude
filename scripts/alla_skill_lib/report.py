@@ -31,7 +31,7 @@ from alla_skill_lib.agent_rules import EXECUTOR_RULES, SUMMARY_FORMAT_REF, refer
 from alla_skill_lib.analysis_format import ClusterAnalysis, first_sentence
 from alla_skill_lib.cluster_task import UNTRUSTED_NOTE
 from alla_skill_lib.confirmed import FEEDBACK_SOURCE
-from alla_skill_lib.history import format_date
+from alla_skill_lib.history import format_date, format_short_date, is_fetch_complete
 from alla_skill_lib.known_issues import KnownIssue, KnownIssues, KnownRecord
 from alla_skill_lib.proposals import Proposal, weakening_warnings
 from alla_skill_lib.related import Related, RelatedGroup
@@ -60,6 +60,7 @@ BRIEF_NOTE_CHARS = 300
 MAX_REPORT_TESTS = 5
 # Подробности в report.md: список тестов проблемы целиком, но не бесконечный.
 MAX_DETAIL_TESTS = 200
+MAX_REPORT_RESOLVED = 30
 # Общий анализ: подробный разбор — у самых больших проблем, у следующих — одна строка,
 # остальные — одной сводной строкой по причинам, чтобы задание не росло с числом проблем.
 MAX_SUMMARY_DETAILED = 10
@@ -108,6 +109,9 @@ SUMMARY_TASK = """\
 Проблема со строкой «СОГЛАСОВАННОСТЬ: разные проблемы» — не одна проблема: в её тестах,
 похоже, разные сбои. Так и скажи, назови их причины из этой строки и не выдавай одну из них
 за причину всей проблемы.
+Если в данных есть блок «Сравнение с прогоном #…», коротко упомяни динамику (сколько проблем
+новых, повторяются или ушли; начни с новых проблем, если они есть) — бери только числа и
+номера проблем из этого блока.
 Полный список проблем строит отчёт — не перечисляй все проблемы и не пересказывай
 каждую."""
 
@@ -225,6 +229,16 @@ class _Problem:
     flaky_marked: list[str] = field(default_factory=list)
     # Разбор написал скрипт по точной записи базы знаний, без модели (``KnownIssues.auto``).
     kb_auto: bool = False
+    # Сравнение проблемы с базовым прогоном из локальной истории (``history.launch_delta``).
+    delta: Mapping[str, Any] | None = None
+
+    @property
+    def delta_status(self) -> str | None:
+        return str(self.delta["status"]) if self.delta and self.delta.get("status") else None
+
+    @property
+    def is_new(self) -> bool:
+        return self.delta_status == "new"
 
     @property
     def applied(self) -> bool:
@@ -302,6 +316,7 @@ def build_summary_data(
     related: Related | None = None,
     separate: set[str] | None = None,
     confirmed: dict[str, dict[str, Any]] | None = None,
+    delta: Mapping[str, Any] | None = None,
 ) -> str:
     """Общий блок данных для задания сводки и проверки её актуальности.
 
@@ -344,15 +359,76 @@ def build_summary_data(
     if totals:
         header, sep, body = user_prompt.partition("\n\n--- ")
         user_prompt = f"{header}\n{totals}{sep}{body}" if sep else f"{user_prompt}\n{totals}"
+    effective_delta = run.get("delta") if delta is None else delta
+    is_merged = (
+        related is not None and merged_count(run, related, separate or set()) < len(run["clusters"])
+    )
     rest = largest[MAX_SUMMARY_LISTED:]
     return "\n".join([
         user_prompt,
         *(["", _summary_rest(rest, analyses, flagged, rejected, known.auto if known else set(),
                              confirmed or {})]
           if rest else []),
+        *(["", *_summary_delta(effective_delta, merged=is_merged)] if effective_delta else []),
         *(["", *_summary_known(known)] if known and known.groups else []),
         *(["", *_summary_related(related, run, separate or set())] if related and related.groups else []),
     ])
+
+
+def _summary_delta(delta: Mapping[str, Any], *, merged: bool = False) -> list[str]:
+    """Объективные факты сравнения с базовым прогоном для сводки (без прошлых выводов модели)."""
+    if delta.get("baseline_launch_id") is None:
+        return []
+    prev = delta["baseline_launch_id"]
+    short_date = format_short_date(delta.get("baseline_date"))
+    when = f" ({short_date})" if short_date else ""
+    counts = delta.get("counts") or {}
+    new_count = int(counts.get("new", 0))
+    rec_count = int(counts.get("recurring", 0))
+    grown_count = int(counts.get("grown", 0))
+    res_count = int(counts.get("resolved", 0))
+    scope_note = " (до объединения похожих)" if merged else ""
+    lines = [f"--- Сравнение с прогоном #{prev}{when} ---"]
+    if delta.get("baseline_green"):
+        lines.append(
+            f"Прогон #{prev} был зелёным (0 активных падений). "
+            f"Новых проблем: {new_count}{scope_note}."
+        )
+    else:
+        summary = f"Новых проблем: {new_count}, повторяются: {rec_count}"
+        if grown_count:
+            summary += f" (выросли по числу тестов: {grown_count})"
+        summary += f", ушли: {res_count}{scope_note}."
+        lines.append(summary)
+    clusters = delta.get("clusters") or {}
+    new_ids = sorted(
+        (file_id for file_id, info in clusters.items() if info.get("status") == "new"),
+        key=int,
+    )
+    if new_ids:
+        lines.append(
+            "Новые проблемы: " + _numbers_phrase(new_ids, MAX_SUMMARY_GROUP_NUMBERS) + "."
+            if len(new_ids) > 1
+            else f"Новая проблема: проблема {int(new_ids[0])}."
+        )
+    grown_items = sorted(
+        (
+            (int(file_id), info)
+            for file_id, info in clusters.items()
+            if info.get("status") == "recurring" and info.get("grown")
+        ),
+        key=lambda pair: pair[0],
+    )
+    if grown_items:
+        shown = [
+            f"проблема {num} ({info['prev_members']} → {info['members']} "
+            f"{_plural(int(info['members']), 'тест', 'теста', 'тестов')})"
+            for num, info in grown_items[:MAX_SUMMARY_GROUP_NUMBERS]
+        ]
+        if len(grown_items) > MAX_SUMMARY_GROUP_NUMBERS:
+            shown.append(f"и ещё {len(grown_items) - MAX_SUMMARY_GROUP_NUMBERS}")
+        lines.append("Выросли по числу тестов: " + ", ".join(shown) + ".")
+    return lines
 
 
 def _problem_category(
@@ -423,10 +499,11 @@ def build_summary_task(
     *,
     data: str | None = None,
     known: KnownIssues | None = None,
+    delta: Mapping[str, Any] | None = None,
 ) -> str:
     """Данные сводки с правилами, путями и заданием для агента."""
     if data is None:
-        data = build_summary_data(run, analyses, flagged, known)
+        data = build_summary_data(run, analyses, flagged, known, delta=delta)
     return "\n".join([
         f"# Общий анализ прогона #{run['launch_id']}",
         "",
@@ -685,6 +762,7 @@ def render_report(
     confirmed: dict[str, dict[str, Any]] | None = None,
     rerun: RerunView | None = None,
     flaky_marked: dict[str, list[str]] | None = None,
+    delta: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Вернуть (краткий текст для консоли, полный текст report.md).
 
@@ -698,10 +776,13 @@ def render_report(
     ``confirmed`` — выводы расширений, подтверждённые пользователем (``confirmed.py``): их
     категория важнее разбора модели; ``rerun`` — итог перезапуска тестов локально (``rerun.py``):
     строка в шапке, метка у проблемы и раздел в report.md. В данные сводки он не входит;
-    ``flaky_marked`` — тесты проблемы, отмеченные нестабильными в базе знаний (``flaky.py``).
+    ``flaky_marked`` — тесты проблемы, отмеченные нестабильными в базе знаний (``flaky.py``);
+    ``delta`` — сравнение с базовым прогоном из локальной истории (``history.launch_delta``).
     """
     proposals = proposals or {}
     apply_states = apply_states or {}
+    effective_delta = run.get("delta") if delta is None else delta
+    delta_clusters = (effective_delta or {}).get("clusters") or {}
     tests = _Tests.of(run)
     problems = [
         _problem(entry, analyses[entry["file_id"]], flagged, proposals, apply_states, known,
@@ -717,6 +798,7 @@ def render_report(
             problem.rerun_summary = rerun.summary_of(problem.entry["file_id"])
     for problem in problems:
         problem.flaky_marked = (flaky_marked or {}).get(problem.entry["file_id"], [])
+        problem.delta = delta_clusters.get(problem.entry["file_id"])
     reasons = not_proposed or {}
     link = _report_link(paths)
 
@@ -726,7 +808,7 @@ def render_report(
     ]
     groups = [(bucket, title, units) for bucket, title, units in groups if units]
     count = sum(len(units) for _, _, units in groups)
-    brief = _brief_header(run, count, rerun)
+    brief = _brief_header(run, count, rerun, effective_delta)
     kb_auto = sum(1 for problem in problems if problem.kb_auto)
     folded = [(bucket, title, _brief_units(bucket, units)) for bucket, title, units in groups]
     compact = sum(len(folds) for _, _, folds in folded) > MAX_DETAILED_BRIEF_CARDS
@@ -756,7 +838,7 @@ def render_report(
         brief += ["", "### Замечания", *_brief_lines(notes, "- ", "замечаний")]
     brief += ["", "---", "", FEEDBACK_INVITATION, "", link]
 
-    full = _header(run, count, rerun)
+    full = _header(run, count, rerun, effective_delta)
     if kb_auto:
         full.insert(4, _kb_auto_header(kb_auto) + ".")  # после строки «В разборе: …»
     full += ["", "### Коротко", summary]
@@ -765,6 +847,7 @@ def render_report(
     hints = {bucket: hint for bucket, _, hint in SECTIONS}
     for bucket, title, units in groups:
         full += ["", *_section(title, hints[bucket], units, tests, reasons)]
+    full += _resolved_section(effective_delta)
     full += _passed_after_retry_section(run)
     if rerun is not None:
         full += ["", f"### Перезапуск локально ({len(rerun.tests)})", *rerun.lines()[1:]]
@@ -792,16 +875,25 @@ def _report_link(paths: RunPaths) -> str:
     return f"Полный разбор: [{report.name}]({report.as_uri()})"
 
 
-def render_green_report(run: dict[str, Any], paths: RunPaths) -> tuple[str, str]:
+def render_green_report(
+    run: dict[str, Any],
+    paths: RunPaths,
+    delta: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
     """Отчёт для прогона без активных падений."""
+    effective_delta = (
+        None if not is_fetch_complete(run)
+        else (run.get("delta") if delta is None else delta)
+    )
     muted = run["counts"].get("muted_failures", 0)
     if muted:
         message = f"Упавших тестов нет, кроме отключённых (muted): {muted} — разбирать нечего."
     else:
         message = "Упавших тестов нет — разбирать нечего."
-    lines = [*_header(run), "", message, *_passed_after_retry_section(run)]
-    console = "\n".join([*lines, "", _report_link(paths)])
-    return console, "\n".join(lines) + "\n"
+    common = [*_header(run, delta=effective_delta), "", message, *_passed_after_retry_section(run)]
+    console = "\n".join([*common, "", _report_link(paths)])
+    full = "\n".join([*common, *_resolved_section(effective_delta)]) + "\n"
+    return console, full
 
 
 def _problem(
@@ -865,12 +957,12 @@ def _problem(
                     confirmed=confirmed)
 
 
-def _sort_key(problem: _Problem) -> tuple[int, int, int]:
-    """Внутри раздела: сначала ошибки приложения, затем большие проблемы."""
+def _sort_key(problem: _Problem) -> tuple[int, int, int, int]:
+    """Внутри раздела: сначала новые проблемы, затем ошибки приложения, затем большие проблемы."""
     category = (problem.confirmed["category"] if problem.confirmed is not None
                 else None if problem.flagged else problem.analysis.category)
     likely_bug = problem.bucket == ATTENTION and category == "приложение"
-    return (0 if likely_bug else 1, -problem.size, problem.number)
+    return (0 if problem.is_new else 1, 0 if likely_bug else 1, -problem.size, problem.number)
 
 
 def _units(bucket: str, group: list[_Problem]) -> list[list[_Problem]]:
@@ -891,7 +983,10 @@ def _units(bucket: str, group: list[_Problem]) -> list[list[_Problem]]:
         if key is not None:
             placed[key] = unit
     return sorted(units, key=lambda unit: (
-        min(_sort_key(p)[0] for p in unit), -_size(unit), min(p.number for p in unit),
+        min(_sort_key(p)[0] for p in unit),
+        min(_sort_key(p)[1] for p in unit),
+        -_size(unit),
+        min(p.number for p in unit),
     ))
 
 
@@ -914,7 +1009,40 @@ def _merged_scope(run: dict[str, Any], count: int | None) -> str:
     return text
 
 
-def _header(run: dict[str, Any], count: int | None = None, rerun: RerunView | None = None) -> list[str]:
+def _delta_header_line(
+    delta: Mapping[str, Any] | None, *, merged: bool = False
+) -> str | None:
+    """Короткая строка динамики по сравнению с базовым прогоном из истории."""
+    if not delta or delta.get("baseline_launch_id") is None:
+        return None
+    prev = delta["baseline_launch_id"]
+    short_date = format_short_date(delta.get("baseline_date"))
+    when = f" ({short_date})" if short_date else ""
+    counts = delta.get("counts") or {}
+    new_count = int(counts.get("new", 0))
+    rec_count = int(counts.get("recurring", 0))
+    grown_count = int(counts.get("grown", 0))
+    res_count = int(counts.get("resolved", 0))
+    scope_note = " (до объединения похожих)" if merged else ""
+    if delta.get("baseline_green"):
+        if new_count == 0 and rec_count == 0:
+            return f"По сравнению с #{prev}{when}: прошлый прогон тоже был зелёным"
+        return (
+            f"По сравнению с #{prev}{when} (прошлый прогон был зелёным): "
+            f"новых {new_count}{scope_note}"
+        )
+    recurring = f"повторяются {rec_count}"
+    if grown_count:
+        recurring += f" (выросли: {grown_count})"
+    return f"По сравнению с #{prev}{when}: новых {new_count}, {recurring}, ушли {res_count}{scope_note}"
+
+
+def _header(
+    run: dict[str, Any],
+    count: int | None = None,
+    rerun: RerunView | None = None,
+    delta: Mapping[str, Any] | None = None,
+) -> list[str]:
     counts = run["counts"]
     title = f"## Разбор прогона #{run['launch_id']}"
     if run.get("launch_name"):
@@ -934,6 +1062,9 @@ def _header(run: dict[str, Any], count: int | None = None, rerun: RerunView | No
             f" → {_merged_scope(run, count)}"
         )
         lines.append(scope + _muted_note(counts) + ".")
+    merged = count is not None and count < len(run["clusters"])
+    if delta_line := _delta_header_line(delta, merged=merged):
+        lines.append(delta_line + ".")
     if passed := len(passed_after_retry(run)):
         lines.append(f"Прошли после повтора: {passed} — в разбор не входят, список ниже.")
     if rerun is not None:
@@ -998,8 +1129,9 @@ def _merged_item(unit: list[_Problem], tests: _Tests, not_proposed: dict[str, st
     analysis = largest.analysis
     size = _size(unit)
     numbers = [p.entry["file_id"] for p in sorted(unit, key=lambda p: p.number)]
+    delta_tags = "".join(f" · {tag}" for tag in _unit_report_delta_tags(unit))
     lines = [
-        f"**{_merged_title(numbers)}** — {size} {_plural(size, 'тест', 'теста', 'тестов')} · {MERGED_TAG}",
+        f"**{_merged_title(numbers)}** — {size} {_plural(size, 'тест', 'теста', 'тестов')} · {MERGED_TAG}{delta_tags}",
         f"- Общая причина: {largest.label} — {_one_line(group.cause)}",
     ]
     # Текст — из разбора одной проблемы: подпись говорит, из какой (её тестов меньше, чем в пункте).
@@ -1157,6 +1289,7 @@ def _brief_header(
     run: dict[str, Any],
     count: int,
     rerun: RerunView | None = None,
+    delta: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Шапка краткого разбора: полоска прошедших тестов и счётчики."""
     counts = run["counts"]
@@ -1185,6 +1318,9 @@ def _brief_header(
             f" -> {_merged_scope(run, count)}"
         )
         lines.append(scope + _muted_note(counts))
+    merged = count < len(run["clusters"])
+    if delta_line := _delta_header_line(delta, merged=merged):
+        lines.append(delta_line)
     lines.append(f"TestOps: {run['launch_url']}")
     return lines + _brief_lines(run.get("warnings", []), "(!) ", "предупреждений")
 
@@ -1281,7 +1417,8 @@ def _brief_known(unit: list[_Problem], tests: _Tests, compact: bool) -> list[str
     lines = [
         (f"**{numbers}** · {size} {_plural(size, 'тест', 'теста', 'тестов')} "
          f"· [известная проблема: {record.id}]"
-         + "".join(f" · [{tag}]" for tag in [*([KB_AUTO_TAG] if all(p.kb_auto for p in unit) else []),
+         + "".join(f" · [{tag}]" for tag in [*_unit_brief_delta_tags(unit),
+                                              *([KB_AUTO_TAG] if all(p.kb_auto for p in unit) else []),
                                               *_flaky_tags(unit)])),
     ]
     _brief_symptom(lines, f"Одна известная проблема: «{_plain_line(_one_line(record.title))}»", compact)
@@ -1338,8 +1475,20 @@ def _merged_tags(unit: list[_Problem], *, compact: bool = False) -> list[str]:
     нестабильность — суммой по участникам (одинаковые метки не схлопываются в одну)."""
     tags = [tag for p in unit for tag in _brief_tags(p, related=False, history=False, flaky=False,
                                                      compact=compact)]
-    repeated = max(unit, key=lambda p: (p.entry.get("history") or {}).get("launches", 0))
-    return list(dict.fromkeys([*tags, *_history_tags(repeated, compact=compact), *_flaky_tags(unit)]))
+    repeated = max(
+        unit,
+        key=lambda p: (
+            (p.entry.get("history") or {}).get("launches", 0),
+            (p.delta or {}).get("launches", 0),
+        ),
+    )
+    return list(dict.fromkeys([
+        *tags,
+        *_unit_brief_delta_tags(unit, include_growth=False),
+        *_history_tags(repeated, compact=compact),
+        *_unit_growth_tags(unit),
+        *_flaky_tags(unit),
+    ]))
 
 
 def _flaky_tags(unit: list[_Problem]) -> list[str]:
@@ -1574,17 +1723,102 @@ def _evidence_lines(analysis: ClusterAnalysis, title: str, missing_title: str) -
     return lines
 
 
+def _growth_tag(delta: Mapping[str, Any] | None) -> str | None:
+    if not delta or delta.get("status") != "recurring" or not delta.get("grown"):
+        return None
+    return f"выросла: {delta['prev_members']} → {delta['members']}"
+
+
+def _unit_growth_tags(unit: list[_Problem]) -> list[str]:
+    grown = [p for p in unit if p.delta_status == "recurring" and p.delta and p.delta.get("grown")]
+    if not grown:
+        return []
+    if len(unit) == 1:
+        tag = _growth_tag(unit[0].delta)
+        return [tag] if tag else []
+    if all(p.delta_status == "recurring" and p.delta and p.delta.get("prev_members") for p in unit):
+        prev = sum(int(p.delta["prev_members"]) for p in unit if p.delta)
+        cur = sum(p.size for p in unit)
+        return [f"выросла: {prev} → {cur}"] if cur > prev else []
+    if len(grown) == 1:
+        tag = _growth_tag(grown[0].delta)
+        return [tag] if tag else []
+    return [f"выросла: {len(grown)} из {len(unit)}"]
+
+
+def _unit_brief_delta_tags(unit: list[_Problem], *, include_growth: bool = True) -> list[str]:
+    statuses = [p.delta_status for p in unit if p.delta_status is not None]
+    tags: list[str] = []
+    if statuses:
+        if all(status == "new" for status in statuses):
+            tags.append("новая")
+        elif any(status == "new" for status in statuses):
+            tags.append("есть новая")
+    if include_growth:
+        tags += _unit_growth_tags(unit)
+    return tags
+
+
+def _report_delta_tags(problem: _Problem) -> list[str]:
+    """Краткие метки динамики в заголовке проблемы в report.md."""
+    if problem.delta is None:
+        return []
+    if problem.is_new:
+        return ["новая"]
+    if problem.delta_status == "recurring":
+        launches = int(
+            problem.delta.get("launches")
+            or (problem.entry.get("history") or {}).get("launches")
+            or 1
+        )
+        tags = [f"повторяется · {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}"]
+        if growth := _growth_tag(problem.delta):
+            tags.append(growth)
+        return tags
+    return []
+
+
+def _unit_report_delta_tags(unit: list[_Problem]) -> list[str]:
+    statuses = [p.delta_status for p in unit if p.delta_status is not None]
+    if not statuses:
+        return []
+    tags: list[str] = []
+    if all(status == "new" for status in statuses):
+        tags.append("новая")
+    elif any(status == "new" for status in statuses):
+        tags.append("есть новая")
+    elif any(status == "recurring" for status in statuses):
+        launches = max(
+            (
+                int(
+                    (p.delta or {}).get("launches")
+                    or (p.entry.get("history") or {}).get("launches")
+                    or 1
+                )
+                for p in unit
+                if p.delta_status == "recurring"
+            ),
+            default=1,
+        )
+        tags.append(f"повторяется · {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}")
+    tags += _unit_growth_tags(unit)
+    return tags
+
+
 def _history_tags(problem: _Problem, *, compact: bool = False) -> list[str]:
     history = problem.entry.get("history")
-    if not history:
-        return []
-    launches = history["launches"]
-    if compact:
-        return [f"повторяется: {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}"]
-    return [
-        f"повторяется: уже была в {launches} "
-        f"{_plural(launches, 'другом прогоне', 'других прогонах', 'других прогонах')}"
-    ]
+    if history:
+        launches = history["launches"]
+        if compact:
+            return [f"повторяется: {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}"]
+        return [
+            f"повторяется: уже была в {launches} "
+            f"{_plural(launches, 'другом прогоне', 'других прогонах', 'других прогонах')}"
+        ]
+    if problem.delta_status == "recurring" and problem.delta:
+        launches = int(problem.delta.get("launches") or 1)
+        return [f"повторяется · {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}"]
+    return []
 
 
 def _brief_tags(
@@ -1597,7 +1831,11 @@ def _brief_tags(
     if not problem.flagged and problem.analysis.consistency_kind == "different":
         tags.append("несколько проблем в группе" if compact else MIXED_GROUP_NOTE)
     if history:
+        if problem.is_new:
+            tags.append("новая")
         tags += _history_tags(problem, compact=compact)
+        if growth := _growth_tag(problem.delta):
+            tags.append(growth)
     if problem.known is not None:
         tags.append(f"известная проблема: {problem.known.id}")
     if problem.kb_auto:
@@ -1620,10 +1858,11 @@ def _others(group: RelatedGroup, number: int) -> list[str]:
 
 def _item_title(problem: _Problem) -> str:
     size = f"{problem.size} {_plural(problem.size, 'тест', 'теста', 'тестов')}"
+    tags = "".join(f" · {tag}" for tag in _report_delta_tags(problem))
     if problem.bucket == AGENT and problem.proposal is not None:
         proposal = problem.proposal
-        return f"**Проблема {problem.number}** — `{proposal.location}` · {size}"
-    return f"**Проблема {problem.number}** — {size}"
+        return f"**Проблема {problem.number}** — `{proposal.location}` · {size}{tags}"
+    return f"**Проблема {problem.number}** — {size}{tags}"
 
 
 def _not_fixed_reason(problem: _Problem, not_proposed: dict[str, str]) -> str:
@@ -1669,14 +1908,23 @@ def _test_link(test: dict[str, Any]) -> str:
 def _history_lines(problem: _Problem, *, bold: bool = False) -> list[str]:
     lines: list[str] = []
     history = problem.entry.get("history")
+    growth = _growth_tag(problem.delta)
     if history:
         launches = history["launches"]
         where = _plural(launches, "другом прогоне", "других прогонах", "других прогонах")
         title = "**Повторяется:**" if bold else "Повторяется:"
+        suffix = f" ({growth})" if growth else ""
         lines.append(
             f"- {title} уже была в {launches} {where}, "
-            f"впервые {format_date(history['first_date'])}"
+            f"впервые {format_date(history['first_date'])}{suffix}"
         )
+    elif problem.delta_status == "recurring" and problem.delta:
+        launches = int(problem.delta.get("launches") or 1)
+        where = _plural(launches, "другом прогоне", "других прогонах", "других прогонах")
+        title = "**Повторяется:**" if bold else "Повторяется:"
+        first = f", впервые {format_date(problem.delta['first_date'])}" if problem.delta.get("first_date") else ""
+        suffix = f" ({growth})" if growth else ""
+        lines.append(f"- {title} уже была в {launches} {where}{first}{suffix}")
     lines += _known_lines(problem, bold=bold)
     if problem.related is not None:
         others = _others(problem.related, problem.number)
@@ -1789,6 +2037,38 @@ def _details(
         if problem.size > len(members[:MAX_DETAIL_TESTS]):
             hidden = problem.size - len(members[:MAX_DETAIL_TESTS])
             lines.append(f"   - и ещё {hidden} — полный список в TestOps: {launch_url}")
+    return lines
+
+
+def _resolved_section(delta: Mapping[str, Any] | None) -> list[str]:
+    """«Ушли с прогона #<PREV>» — только в report.md, не в терминальном брифе."""
+    if not delta or delta.get("baseline_launch_id") is None:
+        return []
+    resolved = delta.get("resolved") or []
+    if not resolved:
+        return []
+    prev = delta["baseline_launch_id"]
+    lines = [
+        "",
+        f"### Ушли с прогона #{prev} ({len(resolved)})",
+        "Эти проблемы были в прошлом прогоне, но в текущем не воспроизвелись.",
+    ]
+    for item in resolved[:MAX_REPORT_RESOLVED]:
+        label = _plain_line(_one_line(str(item.get("label") or ""))) or "без описания"
+        parts: list[str] = []
+        members = int(item.get("members") or 0)
+        if members > 0:
+            parts.append(f"было {members} {_plural(members, 'тест', 'теста', 'тестов')}")
+        category = item.get("category")
+        if category in CATEGORY_LABELS:
+            parts.append(CATEGORY_LABELS[category])
+        kb_entry = item.get("kb_entry")
+        if kb_entry:
+            parts.append(f"база знаний: {kb_entry}")
+        meta = f" ({'; '.join(parts)})" if parts else ""
+        lines.append(f"- {label}{meta}")
+    if len(resolved) > MAX_REPORT_RESOLVED:
+        lines.append(f"- … и ещё {len(resolved) - MAX_REPORT_RESOLVED}")
     return lines
 
 
