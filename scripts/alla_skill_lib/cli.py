@@ -233,9 +233,10 @@ PROPOSAL_RULES = """\
 - правка меняет только код автотестов.
 Нельзя: ослаблять или удалять проверки, отключать тест, глушить исключения,
 добавлять sleep или увеличивать таймауты. Сомневаешься — «не трогать».
-Одно предложение — одна правка: один файл и один блок БЫЛО/СТАЛО. Места рядом в
-одном файле объедини в один блок; если исправлять нужно несколько файлов или
-далёкие места, частичную правку не предлагай — «не трогать» и все места в ПОЧЕМУ.
+Одно предложение — один файл: один ФАЙЛ и один или несколько блоков БЫЛО/СТАЛО
+в нём (например, добавить import вверху и поправить метод теста; при нескольких
+блоках можно указать строку: БЫЛО (строка N):). Если исправлять нужно несколько
+файлов, частичную правку не предлагай — «не трогать» и все места в ПОЧЕМУ.
 Файлы проекта сейчас НЕ меняй: правку применит команда apply после согласия
 пользователя."""
 LAST_ATTEMPT_ANALYSIS = (
@@ -1204,12 +1205,23 @@ def _write_run(
                 ),
             })
 
-            full_names = list(islice(_member_full_names(cluster, tests_by_id), 5))
+            shown = shown_tests(cluster, tests_by_id, log_snippet)
+            full_names = list(dict.fromkeys(
+                name for name in (
+                    *(test.full_name or "" for test in shown),
+                    *islice(_member_full_names(cluster, tests_by_id), 5),
+                ) if name
+            ))
             frames = project_frames(full_trace)
+            hint_frames = list(dict.fromkeys([
+                *frames,
+                *(frame for test in shown if test.status_trace and test.status_trace != full_trace
+                  for frame in project_frames(test.status_trace)),
+            ]))
             staged = {test_id: data.images[test_id] for test_id in cluster.member_test_ids
                       if test_id in data.images}
             placed = place_images(staged, paths.images(file_id))
-            hints = hints_for_cluster(index, [name for name in full_names if name], frames)
+            hints = hints_for_cluster(index, full_names, hint_frames)
             task_images = {test_id: TaskImage(
                 test_result_id=test_id,
                 path=placed[test_id],

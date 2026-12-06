@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 
 SOURCE_EXTENSIONS = frozenset({
     ".java", ".kt", ".kts", ".groovy", ".scala",
@@ -29,10 +30,40 @@ SKIP_DIRS = frozenset({
 })
 # Не ``.kts``: это ещё и скрипты сборки (``build.gradle.kts``), а не тесты.
 JVM_EXTENSIONS = frozenset({".java", ".kt", ".groovy", ".scala"})
+_JS_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 MAX_INDEXED_FILES = 50_000
 MAX_SCANNED_BYTES = 1_000_000
+DEFAULT_HINTS_LIMIT = 6
 
-_JAVA_FRAME_RE = re.compile(r"^\s*at\s+(?:[\w.$-]+/)?([\w.$<>]+)\((\w[\w$-]*\.\w+):(\d+)\)")
+# Java 9+ StackTraceElement: «[classloader/][module[@version]/]pkg.Class$Inner.method(File.java:42)»,
+# включая двойной слеш («app//...»), версии модулей («mod@1.0/...») и Kotlin-имена методов с пробелами.
+_JAVA_FRAME_RE = re.compile(
+    r"^\s*at\s+(?:[\w.$-]*(?:@[\w.+-]+)?/)*([\w.$<>]+(?:\.[^.()]+)?)\((\w[\w$-]*\.\w+):(\d+)\)"
+)
+_EXTERNAL_JVM_PREFIXES = (
+    "java.", "javax.", "jakarta.", "jdk.", "sun.", "com.sun.",
+    "kotlin.", "kotlinx.", "scala.", "groovy.", "org.codehaus.groovy.",
+    "org.junit.", "junit.", "org.testng.", "org.opentest4j.",
+    "org.assertj.", "org.hamcrest.", "io.qameta.", "org.aspectj.",
+    "org.apache.", "org.springframework.", "io.restassured.", "com.codeborne.",
+    "org.openqa.", "io.github.bonigarcia.", "net.bytebuddy.", "org.mockito.",
+    "com.fasterxml.", "io.netty.", "reactor.", "okhttp3.", "retrofit2.", "feign.",
+    "org.gradle.", "worker.org.gradle.", "org.slf4j.", "ch.qos.",
+    "org.awaitility.", "io.cucumber.", "cucumber.", "com.google.", "org.jboss.",
+    "io.micrometer.", "org.jetbrains.", "lombok.", "javafx.",
+)
+_JVM_IMPORT_RE = re.compile(
+    r"^\s*import\s+(?:static\s+)?([\w.]+(?:\.\*)?)(?:\s+as\s+\w+)?\s*;?\s*$"
+)
+_PASCAL_IDENT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,})\b")
+_PY_FROM_IMPORT_RE = re.compile(
+    r"^\s*from\s+(\.*[\w.]*)\s+import\s+(.+?)\s*$"
+)
+_PY_IMPORT_RE = re.compile(r"^\s*import\s+(.+?)\s*$")
+_JS_IMPORT_RE = re.compile(
+    r"""(?:\b(?:import|export)\s+(?:(?:\{[^}'";]{0,500}\}|[^'"\n;]{0,200})\s+from\s+)?"""
+    r"""|\brequire\s*\(\s*)["'](\.\.?/[^"'?#\n]+)["']"""
+)
 _PATH_FRAME_RE = re.compile(
     r"""(?:File\s+"(?P<py>[^"]+)",\s+line\s+(?P<pyline>\d+))"""
     r"""|(?:\bin\s+(?P<cs>(?:[A-Za-z]:)?[^\r\n:]+?\.\w+):line\s+(?P<csline>\d+))"""
@@ -72,8 +103,30 @@ class ProjectIndex:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._root_resolved = root.resolve()
         self._by_stem: dict[str, list[PurePath]] | None = None
         self._lines_cache: dict[PurePath, list[str] | None] = {}
+        self._safe_cache: dict[PurePath, bool] = {}
+
+    def is_safe_path(self, rel: PurePath) -> bool:
+        """Канонический путь файла лежит внутри корня проекта и вне ``SKIP_DIRS``."""
+        cached = self._safe_cache.get(rel)
+        if cached is not None:
+            return cached
+        try:
+            resolved = (self.root / rel).resolve()
+            safe = (
+                self._root_resolved in resolved.parents
+                and resolved.is_file()
+                and not any(
+                    part in SKIP_DIRS
+                    for part in resolved.relative_to(self._root_resolved).parts
+                )
+            )
+        except (OSError, ValueError):
+            safe = False
+        self._safe_cache[rel] = safe
+        return safe
 
     def _build(self) -> dict[str, list[PurePath]]:
         index: dict[str, list[PurePath]] = {}
@@ -139,6 +192,9 @@ class ProjectIndex:
 
     def _file_lines(self, rel: PurePath) -> list[str] | None:
         if rel not in self._lines_cache:
+            if not self.is_safe_path(rel):
+                self._lines_cache[rel] = None
+                return None
             path = self.root / rel
             try:
                 if path.stat().st_size > MAX_SCANNED_BYTES:
@@ -150,16 +206,43 @@ class ProjectIndex:
                 self._lines_cache[rel] = None
         return self._lines_cache[rel]
 
-    def find_line(self, rel: PurePath, symbol: str) -> int | None:
-        """Первая строка, где ``symbol`` встречается как вызов/объявление."""
+    def find_line(self, rel: PurePath, symbol: str, *, within: str | None = None) -> int | None:
+        """Первая строка, где ``symbol`` встречается как вызов/объявление или Kotlin/DisplayName."""
         lines = self._file_lines(rel)
         if lines is None:
             return None
-        pattern = re.compile(rf"\b{re.escape(symbol)}\b\s*[(:=]")
-        for number, line in enumerate(lines, start=1):
-            if pattern.search(line):
-                return number
-        return None
+        clean = symbol.strip().strip("`").strip()
+        if not clean:
+            return None
+        patterns: list[re.Pattern[str]] = [
+            re.compile(rf"`{re.escape(clean)}`\s*[(:=]"),
+        ]
+        if " " not in clean:
+            patterns.append(re.compile(rf"\b{re.escape(clean)}\b\s*[(:=]"))
+            patterns.append(re.compile(rf"""@DisplayName\s*\(\s*["']{re.escape(clean)}["']\s*\)"""))
+        else:
+            patterns.append(re.compile(rf"""["']{re.escape(clean)}["']"""))
+
+        start_idx = 0
+        if within:
+            class_re = re.compile(rf"\b(?:class|object)\s+{re.escape(within)}\b")
+            for idx, line in enumerate(lines):
+                if class_re.search(line):
+                    start_idx = idx
+                    break
+
+        def _scan(from_idx: int, to_idx: int) -> int | None:
+            for pattern in patterns:
+                for idx in range(from_idx, to_idx):
+                    if pattern.search(lines[idx]):
+                        return idx + 1
+            return None
+
+        if start_idx > 0:
+            hit = _scan(start_idx, len(lines))
+            if hit is not None:
+                return hit
+        return _scan(0, len(lines))
 
 
 def hints_for_cluster(
@@ -167,22 +250,36 @@ def hints_for_cluster(
     full_names: list[str],
     frames: list[str],
     *,
-    limit: int = 3,
+    limit: int = DEFAULT_HINTS_LIMIT,
 ) -> list[CodeHint]:
-    """До ``limit`` подсказок: сам тест по ``full_name``, затем кадры стека."""
+    """До ``limit`` подсказок: тест по ``full_name``, кадры стека, 1-hop хелперы/шаги/DTO."""
     hints: list[CodeHint] = []
     seen: set[str] = set()
 
-    def add(hint: CodeHint | None) -> None:
+    def add(hint: CodeHint | None) -> bool:
         if hint is not None and hint.path not in seen and len(hints) < limit:
             seen.add(hint.path)
             hints.append(hint)
+            return True
+        return False
 
     if full_names:
         add(_hint_from_full_name(index, full_names[0]))
     for frame in frames:
         add(_hint_from_frame(index, frame))
-    for full_name in full_names[1:]:
+    for full_name in full_names[1:3]:
+        add(_hint_from_full_name(index, full_name))
+    # 1-hop локальные хелперы/шаги/DTO, импортированные или используемые найденным тестом
+    # (строго внутри проиндексированных исходников проекта — сохраняет listed_code_only).
+    base_hints = list(hints)
+    for base in base_hints:
+        if len(hints) >= limit:
+            break
+        for helper_hint in _one_hop_hints(index, base):
+            add(helper_hint)
+            if len(hints) >= limit:
+                break
+    for full_name in full_names[3:]:
         add(_hint_from_full_name(index, full_name))
     return hints
 
@@ -241,18 +338,34 @@ def _match_by_package(index: ProjectIndex, full_name: str) -> _FullNameMatch:
     компилятору (и Maven) папки не важны, а по одному имени файла класс неоднозначен.
     """
     dotted, _, method = full_name.strip().partition("#")
-    parts = [p for p in _PARAMS_RE.sub("", dotted).split(".") if p]
-    symbol = _PARAMS_RE.sub("", method)
-    class_parts = parts if symbol else parts[:-1]
-    symbol = symbol or (parts[-1] if parts else "")
-    if not class_parts or not symbol:
-        return _FullNameMatch([])
-    package = ".".join(class_parts[:-1])
-    matches = [path for path in index.candidates(class_parts[-1])
-               if path.suffix in JVM_EXTENSIONS and _package_of(index.root / path) == package]
-    if len(matches) != 1:
-        return _FullNameMatch(matches if len(matches) > 1 else [])
-    return _FullNameMatch(matches, tuple(class_parts), symbol, True)
+    cleaned_dotted = _PARAMS_RE.sub("", dotted).strip()
+    cleaned_method = _PARAMS_RE.sub("", method).strip()
+    parts = [p for p in cleaned_dotted.split(".") if p]
+    max_end = len(parts) if cleaned_method else len(parts) - 1
+    for end in range(max_end, 1, -1):
+        class_parts = parts[:end]
+        if any(" " in part for part in class_parts):
+            continue
+        outer, _, inner = class_parts[-1].partition("$")
+        if not outer:
+            continue
+        package = ".".join(class_parts[:-1])
+        matches = [
+            path for path in index.candidates(outer)
+            if path.suffix in JVM_EXTENSIONS and _package_of(index.root / path) == package
+        ]
+        if not matches:
+            continue
+        if len(matches) != 1:
+            return _FullNameMatch(matches)
+        symbol, method_is_last = _extract_symbol(parts, end, cleaned_dotted, cleaned_method)
+        if not symbol:
+            return _FullNameMatch([])
+        nested = inner.split("$")[-1] if inner else None
+        return _FullNameMatch(
+            matches, tuple(class_parts), symbol, method_is_last, nested_class=nested
+        )
+    return _FullNameMatch([])
 
 
 def _package_of(path: Path) -> str:
@@ -278,6 +391,29 @@ class _FullNameMatch:
     symbol: str | None = None
     method_is_last: bool = False
     line: int | None = None
+    nested_class: str | None = None
+
+
+def _extract_symbol(
+    parts: list[str],
+    end: int,
+    cleaned_dotted: str,
+    cleaned_method: str,
+) -> tuple[str | None, bool]:
+    """Имя метода (включая Kotlin backtick / display names с пробелами) после ``parts[:end]``."""
+    if cleaned_method:
+        return cleaned_method, end == len(parts)
+    if end >= len(parts):
+        return None, False
+    tail = parts[end:]
+    if len(tail) == 1:
+        return tail[0], True
+    if " " in tail[0]:
+        prefix = ".".join(parts[:end]) + "."
+        if cleaned_dotted.startswith(prefix):
+            return cleaned_dotted[len(prefix):], True
+        return ".".join(tail), True
+    return tail[-1], False
 
 
 def _match_file_full_name(index: ProjectIndex, full_name: str) -> _FullNameMatch | None:
@@ -317,35 +453,43 @@ def _match_full_name(index: ProjectIndex, full_name: str) -> _FullNameMatch:
     file_match = _match_file_full_name(index, full_name)
     if file_match is not None:
         return file_match
-    # ru.x.y.TestClass#method, ru.x.y.TestClass.method, tests.test_x.TestC.test_m
+    # ru.x.y.TestClass#method, ru.x.y.TestClass$Nested.method,
+    # ru.x.y.TestClass.create order returns 201, tests.test_x.TestC.test_m
     dotted, _, method = full_name.partition("#")
     cleaned_dotted = _PARAMS_RE.sub("", dotted).strip()
     cleaned_method = _PARAMS_RE.sub("", method).strip()
-    if " " in cleaned_dotted or " " in cleaned_method:
-        return _FullNameMatch([])
     parts = [p for p in cleaned_dotted.split(".") if p]
     symbol = cleaned_method or None
-    method_is_last = symbol is not None
     for end in range(len(parts), 0, -1):
-        matches = index.best_matches(tuple(parts[:end]), need_suffix=min(2, end))
+        class_parts = parts[:end]
+        if any(" " in part for part in class_parts):
+            continue
+        outer, _, inner = class_parts[-1].partition("$")
+        if not outer:
+            continue
+        lookup = (*class_parts[:-1], outer)
+        matches = index.best_matches(lookup, need_suffix=min(2, end))
         if matches:
-            if symbol:
-                method_is_last = end == len(parts)
-            elif end < len(parts):
-                method_is_last = end == len(parts) - 1
-                symbol = parts[end] if method_is_last else parts[-1]
-            return _FullNameMatch(matches, tuple(parts[:end]), symbol, method_is_last)
+            found_symbol, method_is_last = _extract_symbol(parts, end, cleaned_dotted, cleaned_method)
+            nested = inner.split("$")[-1] if inner else None
+            return _FullNameMatch(
+                matches, tuple(class_parts), found_symbol, method_is_last, nested_class=nested
+            )
     return _FullNameMatch([], symbol=symbol)
 
 
 def _hint_from_full_name(index: ProjectIndex, full_name: str) -> CodeHint | None:
     found = _match_full_name(index, full_name)
     if not found.paths:
+        found = _match_by_package(index, full_name)
+    if not found.paths:
         return None
     match = found.paths[0]
     line = found.line
     if line is None and found.symbol:
-        line = index.find_line(match, found.symbol)
+        line = index.find_line(match, found.symbol, within=found.nested_class)
+    if line is None and found.nested_class:
+        line = index.find_line(match, found.nested_class)
     return CodeHint(match.as_posix(), line, "код теста (по full_name)")
 
 
@@ -355,6 +499,14 @@ def _hint_from_frame(index: ProjectIndex, frame: str) -> CodeHint | None:
         qualified, filename, line = java.groups()
         package = qualified.split(".")[:-2]
         match = index.best_match((*package, filename), need_suffix=1)
+        if match is None and package and PurePath(filename).suffix in JVM_EXTENSIONS:
+            pkg_str = ".".join(package)
+            pkg_matches = [
+                path for path in index.candidates(PurePath(filename).stem)
+                if path.name == filename and _package_of(index.root / path) == pkg_str
+            ]
+            if len(pkg_matches) == 1:
+                match = pkg_matches[0]
         if match is None:
             return None
         return CodeHint(match.as_posix(), int(line), "кадр стека")
@@ -381,6 +533,299 @@ def _hint_from_frame(index: ProjectIndex, frame: str) -> CodeHint | None:
     if match is None:
         return None
     return CodeHint(match.as_posix(), int(line_str) if line_str else None, "кадр стека")
+
+
+def _one_hop_hints(index: ProjectIndex, source: CodeHint) -> list[CodeHint]:
+    """1-hop локальные хелперы/шаги/DTO, импортированные или используемые файлом ``source``."""
+    rel = PurePath(source.path)
+    lines = index._file_lines(rel)
+    if not lines:
+        return []
+    if rel.suffix in JVM_EXTENSIONS:
+        raw = _jvm_local_refs(index, rel, lines)
+    elif rel.suffix == ".py":
+        raw = _py_local_refs(index, rel, lines)
+    elif rel.suffix in _JS_EXTENSIONS:
+        raw = _js_local_refs(index, rel, lines)
+    else:
+        return []
+    if not raw:
+        return []
+    near_text = ""
+    if source.line is not None:
+        lo = max(0, source.line - 15)
+        hi = min(len(lines), source.line + 30)
+        near_text = "\n".join(lines[lo:hi])
+    ranked = sorted(
+        enumerate(raw),
+        key=lambda item: (
+            0 if (near_text and re.search(rf"\b{re.escape(item[1][1])}\b", near_text)) else 1,
+            item[0],
+        ),
+    )
+    origin = rel.name
+    seen: set[PurePath] = {rel}
+    result: list[CodeHint] = []
+    for _, (target, _token, verb) in ranked:
+        if target in seen or not index.is_safe_path(target):
+            continue
+        seen.add(target)
+        result.append(CodeHint(target.as_posix(), None, f"{verb} из {origin}"))
+    return result
+
+
+def _jvm_local_refs(
+    index: ProjectIndex, rel: PurePath, lines: list[str]
+) -> list[tuple[PurePath, str, str]]:
+    """Локальные импорты и прямые ссылки того же пакета / wildcard-импортов в JVM-файле."""
+    refs: list[tuple[PurePath, str, str]] = []
+    seen: set[PurePath] = {rel}
+    own_package = ""
+    wildcard_packages: list[str] = []
+    body_lines: list[str] = []
+
+    for line in lines:
+        pkg = _PACKAGE_RE.match(line)
+        if pkg and not own_package:
+            own_package = pkg.group(1)
+            continue
+        imp = _JVM_IMPORT_RE.match(line)
+        if imp:
+            target_name = imp.group(1)
+            if target_name.startswith(_EXTERNAL_JVM_PREFIXES):
+                continue
+            if target_name.endswith(".*"):
+                wildcard_packages.append(target_name[:-2])
+                continue
+            resolved = _resolve_jvm_import(index, target_name)
+            if resolved is not None and resolved not in seen:
+                seen.add(resolved)
+                refs.append((resolved, resolved.stem, "импорт"))
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        body_lines.append(line)
+
+    search_packages = list(dict.fromkeys(p for p in (own_package, *wildcard_packages) if p))
+    seen_idents: set[str] = {rel.stem}
+    for line in body_lines:
+        code_part = line.split("//", 1)[0]
+        for ident in _PASCAL_IDENT_RE.findall(code_part):
+            if ident in seen_idents:
+                continue
+            seen_idents.add(ident)
+            candidates = [
+                path for path in index.candidates(ident)
+                if path.suffix in JVM_EXTENSIONS and path not in seen
+            ]
+            if not candidates:
+                continue
+            matched = [
+                path for path in candidates
+                if path.parent == rel.parent
+                or any(_jvm_path_in_package(index, path, pkg, ident) for pkg in search_packages)
+            ]
+            if len(matched) == 1:
+                seen.add(matched[0])
+                refs.append((matched[0], ident, "используется"))
+    return refs
+
+
+def _resolve_jvm_import(index: ProjectIndex, qualified: str) -> PurePath | None:
+    """Найти локальный JVM-файл по полному имени импорта (полный пакет или ``package`` файла)."""
+    parts = tuple(p for p in qualified.split(".") if p)
+    if not parts:
+        return None
+    for candidate_parts in (parts, parts[:-1]) if len(parts) >= 2 else (parts,):
+        full_matches = [
+            path for path in index.best_matches(candidate_parts, need_suffix=len(candidate_parts))
+            if path.suffix in JVM_EXTENSIONS and index.is_safe_path(path)
+        ]
+        if len(full_matches) == 1:
+            return full_matches[0]
+        if len(candidate_parts) >= 2:
+            package = ".".join(candidate_parts[:-1])
+            stem = candidate_parts[-1]
+            pkg_matches = [
+                path for path in index.candidates(stem)
+                if path.suffix in JVM_EXTENSIONS
+                and index.is_safe_path(path)
+                and _package_of(index.root / path) == package
+            ]
+            if len(pkg_matches) == 1:
+                return pkg_matches[0]
+    return None
+
+
+def _jvm_path_in_package(index: ProjectIndex, path: PurePath, package: str, stem: str) -> bool:
+    if not index.is_safe_path(path):
+        return False
+    pkg_parts = tuple(package.split("."))
+    if _common_tail(path.with_suffix("").parts, (*pkg_parts, stem)) >= len(pkg_parts) + 1:
+        return True
+    return _package_of(index.root / path) == package
+
+
+def _py_local_refs(
+    index: ProjectIndex, rel: PurePath, lines: list[str]
+) -> list[tuple[PurePath, str, str]]:
+    """Локальные ``import`` / ``from ... import ...`` внутри индекса проекта."""
+    refs: list[tuple[PurePath, str, str]] = []
+    seen: set[PurePath] = {rel}
+    stdlib = sys.stdlib_module_names
+
+    def add_path(path: PurePath | None, token: str) -> bool:
+        if path is not None and path.suffix == ".py" and path not in seen and index.is_safe_path(path):
+            seen.add(path)
+            refs.append((path, token, "импорт"))
+            return True
+        return False
+
+    for line in lines:
+        code_part = line.split("#", 1)[0]
+        from_match = _PY_FROM_IMPORT_RE.match(code_part)
+        if from_match:
+            module, raw_names = from_match.groups()
+            names = [
+                item.strip().split(" as ", 1)[0].strip()
+                for item in raw_names.strip("()").split(",")
+                if item.strip() and item.strip() != "*"
+            ]
+            if module.startswith("."):
+                dots = len(module) - len(module.lstrip("."))
+                sub = [p for p in module[dots:].split(".") if p]
+                base = _ascend_relative(rel.parent, dots - 1)
+                if base is None:
+                    continue
+                if sub:
+                    target = _find_indexed_py(index, base.joinpath(*sub))
+                    if target is not None and target.name != "__init__.py":
+                        add_path(target, sub[-1])
+                        continue
+                    # Если ``sub`` — пакет (``__init__.py``) или namespace-папка, сначала ищем
+                    # названные подмодули ``from .helpers import builder`` → ``helpers/builder.py``.
+                    added_sub = False
+                    for name in names:
+                        if add_path(_find_indexed_py(index, base.joinpath(*sub, name)), name):
+                            added_sub = True
+                    if not added_sub and target is not None:
+                        add_path(target, sub[-1])
+                else:
+                    for name in names:
+                        add_path(_find_indexed_py(index, base / name), name)
+            else:
+                parts = tuple(p for p in module.split(".") if p)
+                if not parts or parts[0] in stdlib:
+                    continue
+                target = _resolve_py_absolute(index, rel, parts)
+                if target is not None and target.name != "__init__.py":
+                    add_path(target, parts[-1])
+                else:
+                    added_sub = False
+                    for name in names:
+                        if add_path(_resolve_py_absolute(index, rel, (*parts, name)), name):
+                            added_sub = True
+                    if not added_sub and target is not None:
+                        add_path(target, parts[-1])
+            continue
+        imp_match = _PY_IMPORT_RE.match(code_part)
+        if imp_match:
+            for item in imp_match.group(1).split(","):
+                mod = item.strip().split(" as ", 1)[0].strip()
+                parts = tuple(p for p in mod.split(".") if p)
+                if not parts or parts[0] in stdlib:
+                    continue
+                add_path(_resolve_py_absolute(index, rel, parts), parts[-1])
+    return refs
+
+
+def _ascend_relative(base: PurePath, up: int) -> PurePath | None:
+    current = base
+    for _ in range(up):
+        if current == PurePath("."):
+            return None
+        current = current.parent
+    return current
+
+
+def _find_indexed_py(index: ProjectIndex, target_no_ext: PurePath) -> PurePath | None:
+    direct = target_no_ext.with_suffix(".py")
+    for candidate in index.candidates(direct.stem):
+        if candidate == direct:
+            return candidate
+    init = target_no_ext / "__init__.py"
+    for candidate in index.candidates("__init__"):
+        if candidate == init:
+            return candidate
+    return None
+
+
+def _resolve_py_absolute(
+    index: ProjectIndex, rel: PurePath, parts: tuple[str, ...]
+) -> PurePath | None:
+    if len(parts) == 1:
+        sibling = _find_indexed_py(index, rel.parent / parts[0])
+        if sibling is not None:
+            return sibling
+    matches = [
+        path for path in index.best_matches(parts, need_suffix=min(2, len(parts)))
+        if path.suffix == ".py"
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _js_local_refs(
+    index: ProjectIndex, rel: PurePath, lines: list[str]
+) -> list[tuple[PurePath, str, str]]:
+    """Относительные ``import`` / ``require`` (``./...``, ``../...``) в JS/TS-файлах."""
+    refs: list[tuple[PurePath, str, str]] = []
+    seen: set[PurePath] = {rel}
+    text = "\n".join(lines)
+    for spec in _JS_IMPORT_RE.findall(text):
+        normalized = _normalize_rel_posix(rel.parent, spec)
+        if normalized is None:
+            continue
+        resolved = _find_indexed_js(index, normalized)
+        if resolved is not None and resolved not in seen:
+            seen.add(resolved)
+            refs.append((resolved, resolved.stem, "импорт"))
+    return refs
+
+
+def _normalize_rel_posix(base: PurePath, spec: str) -> PurePath | None:
+    parts = list(PurePosixPath(base.as_posix()).parts)
+    if parts == ["."]:
+        parts = []
+    for piece in PurePosixPath(spec).parts:
+        if piece in ("", "."):
+            continue
+        if piece == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(piece)
+    return PurePath(*parts) if parts else None
+
+
+def _find_indexed_js(index: ProjectIndex, target: PurePath) -> PurePath | None:
+    if target.suffix in _JS_EXTENSIONS:
+        for candidate in index.candidates(target.stem):
+            if candidate == target:
+                return candidate
+        return None
+    for ext in _JS_EXTENSIONS:
+        direct = PurePath(f"{target.as_posix()}{ext}")
+        for candidate in index.candidates(direct.stem):
+            if candidate == direct:
+                return candidate
+    for ext in _JS_EXTENSIONS:
+        idx_file = target / f"index{ext}"
+        for candidate in index.candidates("index"):
+            if candidate == idx_file:
+                return candidate
+    return None
 
 
 def _strip_suffix(parts: tuple[str, ...]) -> tuple[str, ...]:

@@ -37,6 +37,12 @@ _DENIED_FILE_NAMES = frozenset({
     "setup.py", "noxfile.py", "conanfile.py", "jenkinsfile.groovy",
     "gulpfile.js", "gulpfile.mjs", "gulpfile.ts", "gruntfile.js",
 })
+_SLASH_COMMENT_EXTS = frozenset({
+    ".java", ".kt", ".kts", ".groovy", ".scala",
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".cs", ".go", ".rs",
+})
+_HASH_COMMENT_EXTS = frozenset({".py", ".rb", ".feature"})
 _CONFIG_FILE_RE = re.compile(
     r"(?:(?:playwright|cypress|jest|vitest|vite|webpack|rollup|babel|eslint|postcss|"
     r"tailwind|next|nuxt|svelte)\.config|(?:wdio|karma)\.conf)"
@@ -44,7 +50,13 @@ _CONFIG_FILE_RE = re.compile(
 )
 
 # Оформление между названием и «:» (``**БЫЛО**:``, «`БЫЛО`:») заголовок не ломает.
-_HEADER_RE = re.compile(r"^(решение|файл|было|стало|почему)[*_`]*\s*:\s*(.*)$", re.IGNORECASE)
+# Для «БЫЛО» допускается необязательный номер строки: «БЫЛО (строка 42):» / «БЫЛО (42):».
+_HEADER_RE = re.compile(
+    r"^(?:(?P<name>решение|файл|стало|почему)"
+    r"|(?P<before>было)(?:\s*\(\s*(?:строка\s+)?(?P<line>\d+)\s*\))?)"
+    r"[*_`]*\s*:\s*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
 # Что допустимо перед названием заголовка: пробелы, «#», «>», разметка и маркеры списка.
 # Один набор на распознавание заголовка и на разбор строки заголовка — иначе они расходятся.
 _PREFIX_CHARS = "\\s#>*_`+•-"
@@ -54,12 +66,14 @@ _DECOR_RE = re.compile(rf"^[{_PREFIX_CHARS}]+")
 _LIST_MARKER_RE = re.compile(r"^[\s#>]*[-*+•](?=\s)")
 # Заголовок БЫЛО/СТАЛО как есть: оформление до названия, до «:» и остаток строки после него.
 _CODE_HEADER_RE = re.compile(
-    rf"^(?P<pre>[{_PREFIX_CHARS}]*)(?:было|стало)(?P<mid>[*_`]*)\s*:(?P<rest>.*)$", re.IGNORECASE
+    rf"^(?P<pre>[{_PREFIX_CHARS}]*)(?:было(?:\s*\(\s*(?:строка\s+)?\d+\s*\))?|стало)"
+    rf"(?P<mid>[*_`]*)\s*:(?P<rest>.*)$",
+    re.IGNORECASE,
 )
 # После заголовка: пробелы и одиночная разметка (``** ``), отделённая от кода пробелом.
 # «*p = 1;» — код, а не разметка, поэтому звёздочки без пробела за ними остаются.
 _AFTER_HEADER_RE = re.compile(r"^\s*(?:[*_]+(?=\s|$))?[ \t]?")
-_FENCE_RE = re.compile(r"^\s*```")
+_OPEN_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _FILE_LINE_RE = re.compile(
     r"^(?P<path>.+?\.[A-Za-z0-9]{1,8})(?::(?P<line>\d+))?(?:\s+[—–-]\s.*|\s*\(.*\))?\s*$"
 )
@@ -71,6 +85,40 @@ _ASSERT_RE = re.compile(
     r"|(?m:^\s*assert\b)"
     r"|\.statusCode\s*\("
     r"|(?m:^\s*Then\b)",
+    re.IGNORECASE,
+)
+# Тривиальные (всегда истинные) проверки: обход подсчёта assert через assertTrue(true).
+_TAUTOLOGY_ASSERT_RE = re.compile(
+    r"""\bassertTrue\s*\(\s*(?:(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')\s*,\s*)?true\s*(?:,|\))"""
+    r"""|\bassertFalse\s*\(\s*(?:(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')\s*,\s*)?false\s*(?:,|\))"""
+    r"|\bassertThat\s*\(\s*true\s*\)\s*\.isTrue\s*\(\s*\)"
+    r"|\bassertThat\s*\(\s*false\s*\)\s*\.isFalse\s*\(\s*\)"
+    r"|(?m:^\s*assert\s+(?:True|not\s+False)\b(?:\s*,|\s*$))"
+    r"|\bexpect\s*\(\s*true\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*true\s*\)"
+    r"|\bexpect\s*\(\s*true\s*\)\s*\.toBeTruthy\s*\(\s*\)"
+    r"|\bexpect\s*\(\s*false\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*false\s*\)"
+    r"|\bexpect\s*\(\s*false\s*\)\s*\.toBeFalsy\s*\(\s*\)",
+    re.IGNORECASE,
+)
+# Проверки конкретного значения vs проверки только на не-null / существование:
+# замена assertEquals/isEqualTo на assertNotNull/isNotNull — ослабление, хотя число assert то же.
+_VALUE_ASSERT_RE = re.compile(
+    r"\b(?:assertEquals|assertNotEquals|assertSame|assertNotSame|assertArrayEquals"
+    r"|assertIterableEquals|assertLinesMatch|assertEqual|assertNotEqual|assertIn"
+    r"|assertDictEqual|assertListEqual|assertSetEqual)\s*\("
+    r"|\.(?:isEqualTo|isNotEqualTo|isSameAs|isEqualByComparingTo|contains|containsExactly"
+    r"|containsOnly|containsKey|hasSize|hasFieldOrPropertyWithValue|matches"
+    r"|toBe|toEqual|toStrictEqual|toContain|toMatch|toHaveText|toHaveValue|toHaveLength"
+    r"|statusCode|shouldHave)\s*\("
+    r"|(?m:^\s*assert\b[^\n]*(?:==|!=|<=|>=|<|>|\bin\b))",
+    re.IGNORECASE,
+)
+_EXISTENCE_ASSERT_RE = re.compile(
+    r"\b(?:assertNotNull|assertIsNotNone|assertDoesNotThrow)\s*\("
+    r"|\bassertTrue\s*\(\s*[^,)\n]+!=\s*null\s*(?:,|\))"
+    r"|\.(?:isNotNull|isPresent|isNotEmpty|toBeDefined|toBeTruthy)\s*\("
+    r"|\.not\.toBe(?:Null|Undefined)\s*\("
+    r"|(?m:^\s*assert\b[^\n]*\bis\s+not\s+None\b)",
     re.IGNORECASE,
 )
 _SKIP_RE = re.compile(
@@ -122,6 +170,15 @@ class SourceEncodingError(Exception):
     """Файл не в UTF-8: скилл не берётся его править."""
 
 
+@dataclass(frozen=True)
+class ProposalHunk:
+    """Один блок БЫЛО/СТАЛО в предложении правки."""
+
+    before: list[str]
+    after: list[str]
+    line: int | None = None
+
+
 @dataclass
 class Proposal:
     decision: str  # fix | skip | ?
@@ -130,12 +187,24 @@ class Proposal:
     before: list[str]
     after: list[str]
     why: str
-    # Заголовки ФАЙЛ/БЫЛО/СТАЛО, встреченные больше одного раза: в файле не одна правка.
+    # Повторный заголовок ФАЙЛ: одно предложение правит ровно один файл.
     repeated: tuple[str, ...] = ()
+    # Все блоки БЫЛО/СТАЛО по порядку (для одного блока — один элемент).
+    hunks: tuple[ProposalHunk, ...] = ()
+    # Структурная ошибка пар БЫЛО/СТАЛО (непарный БЫЛО или СТАЛО).
+    structure_error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.hunks and (self.before or self.after):
+            self.hunks = (ProposalHunk(self.before, self.after, self.line),)
 
     @property
     def is_fix(self) -> bool:
         return self.decision == "fix"
+
+    @property
+    def is_multi_hunk(self) -> bool:
+        return len(self.hunks) > 1
 
     @property
     def location(self) -> str:
@@ -167,29 +236,135 @@ class ApplyResult:
 # ---------------------------------------------------------------------------
 
 
+def _match_open_fence(text: str) -> tuple[str, int] | None:
+    """Открытие fenced-блока (```` ``` ```` или ``~~~``); инлайн-код на той же строке — не ограда."""
+    match = _OPEN_FENCE_RE.match(text)
+    if not match:
+        return None
+    fence, info = match.group(1), match.group(2)
+    if fence[0] == "`" and "`" in info:
+        return None
+    return fence[0], len(fence)
+
+
+def _is_close_fence(text: str, fence: tuple[str, int]) -> bool:
+    char, length = fence
+    stripped = text.strip()
+    return len(stripped) >= length and all(c == char for c in stripped)
+
+
+def _flatten_hunks(hunks: tuple[ProposalHunk, ...], attr: str) -> list[str]:
+    if not hunks:
+        return []
+    if len(hunks) == 1:
+        return list(getattr(hunks[0], attr))
+    result: list[str] = []
+    for index, hunk in enumerate(hunks):
+        block: list[str] = getattr(hunk, attr)
+        if not block:
+            continue
+        if index > 0 and result:
+            result.append("")
+        result.extend(block)
+    return result
+
+
 def parse_proposal(text: str) -> Proposal:
-    buckets: dict[str, list[str]] = {"решение": [], "файл": [], "было": [], "стало": [], "почему": []}
-    headers: Counter[str] = Counter()
+    decision_lines: list[str] = []
+    file_lines: list[str] = []
+    why_lines: list[str] = []
+    # Каждый элемент: [hunk_line, before_lines, after_lines, has_after]
+    hunks_raw: list[tuple[int | None, list[str], list[str], bool]] = []
+    file_count = 0
     current: str | None = None
-    for raw in text.lstrip("﻿").splitlines():
+    in_fence: tuple[str, int] | None = None
+    structure_error: str | None = None
+
+    def set_structure_error(message: str) -> None:
+        nonlocal structure_error
+        if structure_error is None:
+            structure_error = message
+
+    def append_line(line: str) -> None:
+        if current == "решение":
+            decision_lines.append(line)
+        elif current == "файл":
+            file_lines.append(line)
+        elif current == "почему":
+            why_lines.append(line)
+        elif current == "было" and hunks_raw:
+            hunks_raw[-1][1].append(line)
+        elif current == "стало" and hunks_raw:
+            hunks_raw[-1][2].append(line)
+
+    for raw in text.lstrip("\ufeff").splitlines():
+        if in_fence is not None:
+            if _is_close_fence(raw, in_fence):
+                in_fence = None
+            elif current is not None:
+                append_line(raw.rstrip())
+            continue
+
+        if current is not None:
+            opened = _match_open_fence(raw)
+            if opened is not None:
+                in_fence = opened
+                continue
+
         cleaned = _DECOR_RE.sub("", raw.replace("**", "")).strip()
         header = _HEADER_RE.match(cleaned)
         if header:
-            current = header.group(1).lower()
-            headers[current] += 1
-            if current in ("было", "стало"):
-                # Код со строки заголовка берётся из исходной строки: в очищенной
-                # убраны ``**`` и «`», которые бывают в самом коде.
-                text_after = _inline_code(raw)
-                if text_after.strip():
-                    buckets[current].append(text_after.rstrip())
-            elif header.group(2).strip():
-                buckets[current].append(header.group(2).strip())
+            section = (header.group("name") or header.group("before")).lower()
+            current = section
+            if section == "файл":
+                file_count += 1
+                if header.group("rest").strip():
+                    file_lines.append(header.group("rest").strip())
+            elif section == "было":
+                if hunks_raw and not hunks_raw[-1][3]:
+                    set_structure_error(
+                        "заголовок «БЫЛО:» идёт дважды подряд без «СТАЛО:» между ними — "
+                        "каждый блок правки должен состоять из пары «БЫЛО:» и «СТАЛО:»"
+                    )
+                hunk_line = int(header.group("line")) if header.group("line") else None
+                hunks_raw.append((hunk_line, [], [], False))
+                text_after, opened = _inline_code_or_fence(raw)
+                if opened is not None:
+                    in_fence = opened
+                elif text_after.strip():
+                    hunks_raw[-1][1].append(text_after.rstrip())
+            elif section == "стало":
+                if not hunks_raw or hunks_raw[-1][3]:
+                    set_structure_error(
+                        "заголовок «СТАЛО:» без предшествующего «БЫЛО:» — каждый блок правки "
+                        "должен начинаться с «БЫЛО:» и заканчиваться «СТАЛО:». Если это строка "
+                        "«ПОЧЕМУ:», которая начинается со слова «Было:» или «Стало:», — перефразируй её"
+                    )
+                    if not hunks_raw:
+                        hunks_raw.append((None, [], [], True))
+                else:
+                    ln, b_lines, a_lines, _ = hunks_raw[-1]
+                    hunks_raw[-1] = (ln, b_lines, a_lines, True)
+                text_after, opened = _inline_code_or_fence(raw)
+                if opened is not None:
+                    in_fence = opened
+                elif text_after.strip():
+                    hunks_raw[-1][2].append(text_after.rstrip())
+            elif header.group("rest").strip():
+                append_line(header.group("rest").strip())
             continue
-        if current is not None and not _FENCE_RE.match(raw):
-            buckets[current].append(raw.rstrip())
 
-    decision_text = " ".join(buckets["решение"]).lower()
+        if current is not None:
+            append_line(raw.rstrip())
+
+    if any(not has_after for _, _, _, has_after in hunks_raw):
+        set_structure_error(
+            "у блока «БЫЛО:» нет парного «СТАЛО:» — каждый блок правки должен состоять из пары "
+            "«БЫЛО:» и «СТАЛО:». Если это строка «ПОЧЕМУ:», которая начинается со слова «Было:» "
+            "или «Стало:», — перефразируй её"
+        )
+
+    decision_text = " ".join(decision_lines).lower()
     if "|" in decision_text:
         # шаблон «исправить | не трогать», скопированный дословно, — выбора нет
         decision = "?"
@@ -199,40 +374,48 @@ def parse_proposal(text: str) -> Proposal:
         decision = "fix"
     else:
         decision = "?"
-    file_path, line = _parse_file(" ".join(buckets["файл"]))
+    file_path, file_line = _parse_file(" ".join(file_lines))
+    hunks = tuple(
+        ProposalHunk(before=_trim(b_lines), after=_trim(a_lines), line=h_line)
+        for h_line, b_lines, a_lines, _ in hunks_raw
+    )
+    effective_line = file_line
+    if effective_line is None and hunks and hunks[0].line is not None:
+        effective_line = hunks[0].line
+    if len(hunks) == 1 and hunks[0].line is None and effective_line is not None:
+        hunks = (ProposalHunk(before=hunks[0].before, after=hunks[0].after, line=effective_line),)
     return Proposal(
         decision=decision,
         file=file_path,
-        line=line,
-        before=_trim(buckets["было"]),
-        after=_trim(buckets["стало"]),
-        why=" ".join(line.strip() for line in buckets["почему"] if line.strip()),
-        repeated=tuple(
-            name.upper() for name in ("файл", "было", "стало") if headers[name] > 1
-        ),
+        line=effective_line,
+        before=_flatten_hunks(hunks, "before"),
+        after=_flatten_hunks(hunks, "after"),
+        why=" ".join(line.strip() for line in why_lines if line.strip()),
+        repeated=("ФАЙЛ",) if file_count > 1 else (),
+        hunks=hunks,
+        structure_error=structure_error,
     )
 
 
-def _inline_code(raw: str) -> str:
-    """Код на строке заголовка «БЫЛО: …»; оформление заголовка от кода отделяется.
-
-    Закрывающая разметка после двоеточия зеркальна открывающей перед названием:
-    для «**`БЫЛО:`** код» это «`**», а для «БЫЛО: `код`» её нет — апострофы после
-    двоеточия принадлежат коду и снимаются в :func:`_strip_inline_ticks`.
-    """
+def _inline_code_or_fence(raw: str) -> tuple[str, tuple[str, int] | None]:
+    """Код или открытие ограды ```` ``` ```` на строке заголовка «БЫЛО: …» / «СТАЛО: …»."""
     match = _CODE_HEADER_RE.match(raw)
     if match is None:
-        return ""
+        return "", None
     pre = _LIST_MARKER_RE.sub("", match.group("pre"), count=1)
     opening = "".join(char for char in pre if char in "*_`")
     closing = opening[::-1][len(match.group("mid")):]
     rest = match.group("rest")
     if closing and rest.startswith(closing):
         rest = rest[len(closing):]
-    text = _strip_inline_ticks(_AFTER_HEADER_RE.sub("", rest, count=1))
-    if text.lstrip().startswith("```") or not text.strip(" \t`*_"):
-        return ""  # «БЫЛО: ```java» — открытие блока кода; кода на строке нет
-    return text
+    after_header = _AFTER_HEADER_RE.sub("", rest, count=1)
+    opened = _match_open_fence(after_header)
+    if opened is not None:
+        return "", opened  # «БЫЛО: ```java» — открытие блока кода; кода на строке нет
+    text = _strip_inline_ticks(after_header)
+    if not text.strip(" \t`*_"):
+        return "", None
+    return text, None
 
 
 def _strip_inline_ticks(text: str) -> str:
@@ -261,7 +444,9 @@ def validate_proposal(proposal: Proposal, project_root: Path) -> list[str]:
     if not proposal.is_fix:
         return []
     if proposal.repeated:
-        return [_several_edits_error(proposal.repeated)]
+        return [_multiple_files_error(proposal.repeated)]
+    if proposal.structure_error:
+        return [proposal.structure_error]
 
     errors: list[str] = []
     target = _resolve(proposal, project_root, errors)
@@ -270,69 +455,136 @@ def validate_proposal(proposal: Proposal, project_root: Path) -> list[str]:
     errors.extend(_eligibility_errors(target, project_root.resolve(), proposal.file))
     if errors:
         return errors
-    if not proposal.before:
-        errors.append("нет «БЫЛО:» — скопируй строки из файла дословно")
-    if not proposal.after:
-        errors.append("нет «СТАЛО:» — напиши строки после правки")
+    if not proposal.hunks:
+        if not proposal.before:
+            errors.append("нет «БЫЛО:» — скопируй строки из файла дословно")
+        if not proposal.after:
+            errors.append("нет «СТАЛО:» — напиши строки после правки")
+        return errors
+
+    multi = len(proposal.hunks) > 1
+    for idx, hunk in enumerate(proposal.hunks, start=1):
+        prefix = f"блок {idx}: " if multi else ""
+        if not hunk.before:
+            errors.append(f"{prefix}нет «БЫЛО:» — скопируй строки из файла дословно")
+        if not hunk.after:
+            errors.append(f"{prefix}нет «СТАЛО:» — напиши строки после правки")
     if errors:
         return errors
-    if [line.rstrip() for line in proposal.before] == [line.rstrip() for line in proposal.after]:
-        return ["«СТАЛО:» совпадает с «БЫЛО:» — правки нет"]
+
+    for idx, hunk in enumerate(proposal.hunks, start=1):
+        if [line.rstrip() for line in hunk.before] == [line.rstrip() for line in hunk.after]:
+            prefix = f"блок {idx}: " if multi else ""
+            return [f"{prefix}«СТАЛО:» совпадает с «БЫЛО:» — правки нет"]
 
     try:
         text = _read_source(target)
     except SourceEncodingError as exc:
         return [str(exc)]
     lines = _normalize(text).split("\n")
-    location = _locate(lines, proposal)
-    where = f" рядом со строкой {proposal.line}" if proposal.line else ""
-    if location.state == "missing":
+    located = _locate_all(lines, proposal)
+    if located.state == "overlap" and located.overlap is not None:
+        first_idx, second_idx = located.overlap
         errors.append(
-            f"строки «БЫЛО:» не найдены в {proposal.file}{where} — скопируй их из файла "
-            "дословно, с отступами. Фрагмент файла:\n" + _excerpt(lines, proposal.line)
+            f"блоки «БЫЛО:»/«СТАЛО:» перекрываются в файле {proposal.file} "
+            f"(блоки {first_idx} и {second_idx}) — объедини перекрывающиеся места в один блок"
         )
-    elif location.state == "ambiguous":
+    elif located.state == "partial":
+        applied_nums = [
+            str(i) for i, loc in enumerate(located.hunk_locations, start=1) if loc.state == "applied"
+        ]
+        pending_nums = [
+            str(i) for i, loc in enumerate(located.hunk_locations, start=1) if loc.state == "pending"
+        ]
         errors.append(
-            f"в {proposal.file}{where} несколько одинаковых мест для «БЫЛО:» — добавь в БЫЛО "
-            "и СТАЛО соседнюю строку, чтобы место было однозначным. Фрагмент файла:\n"
-            + _excerpt(lines, proposal.line)
+            f"в {proposal.file} часть блоков уже применена ({', '.join(applied_nums)}), "
+            f"а часть — нет ({', '.join(pending_nums)}): оставь только ещё не применённые правки"
         )
-    errors.extend(weakening_errors(proposal.before, proposal.after))
+    elif located.state in ("missing", "ambiguous"):
+        for idx, (hunk, loc) in enumerate(zip(proposal.hunks, located.hunk_locations), start=1):
+            label = f" (блок {idx})" if multi else ""
+            hint_line = hunk.line if hunk.line is not None else (None if multi else proposal.line)
+            where = f" рядом со строкой {hint_line}" if hint_line else ""
+            if loc.state == "missing":
+                errors.append(
+                    f"строки «БЫЛО:»{label} не найдены в {proposal.file}{where} — скопируй их из "
+                    "файла дословно, с отступами. Фрагмент файла:\n"
+                    + _excerpt(lines, hint_line or proposal.line)
+                )
+            elif loc.state == "ambiguous":
+                extra = " или укажи строку в «БЫЛО (строка N):»" if multi else ""
+                errors.append(
+                    f"в {proposal.file}{where} несколько одинаковых мест для «БЫЛО:»{label} — "
+                    f"добавь в БЫЛО и СТАЛО соседнюю строку{extra}, чтобы место было однозначным. "
+                    "Фрагмент файла:\n" + _excerpt(lines, hint_line or proposal.line)
+                )
+        if not errors and located.state == "ambiguous":
+            errors.append(
+                f"в {proposal.file} блоки «БЫЛО:»/«СТАЛО:» указывают на одно и то же место — "
+                "объедини их в один блок или уточни строки в «БЫЛО (строка N):»"
+            )
+    for idx, hunk in enumerate(proposal.hunks, start=1):
+        prefix = f"блок {idx}: " if multi else ""
+        for err in weakening_errors(hunk.before, hunk.after, file_path=proposal.file):
+            errors.append(f"{prefix}{err}")
     return errors
 
 
-def _several_edits_error(repeated: tuple[str, ...]) -> str:
+def _multiple_files_error(repeated: tuple[str, ...]) -> str:
     return (
-        f"в предложении больше одной правки (повторяется: {', '.join(repeated)}) — одно "
-        "предложение описывает одно место: один файл и один блок «БЫЛО:»/«СТАЛО:». Места рядом "
-        "в одном файле объедини в один блок, захватив строки между ними. Места в разных файлах "
-        "или далеко друг от друга одним предложением не исправить, а частичную правку не "
-        "предлагай: напиши «РЕШЕНИЕ: не трогать» и перечисли все места в «ПОЧЕМУ:». Если это не "
-        "вторая правка, а строка «ПОЧЕМУ:», которая начинается со слова «Было:» или «Стало:», — "
-        "перефразируй её"
+        f"в предложении больше одного файла (повторяется: {', '.join(repeated)}) — одно "
+        "предложение правит ровно один файл: один заголовок «ФАЙЛ:» и один или несколько блоков "
+        "«БЫЛО:»/«СТАЛО:» в нём. Если правки нужны в нескольких файлах, частичную правку не "
+        "предлагай: напиши «РЕШЕНИЕ: не трогать» и перечисли все файлы и места в «ПОЧЕМУ:»"
     )
 
 
-def weakening_errors(before: list[str], after: list[str]) -> list[str]:
+def weakening_errors(
+    before: list[str],
+    after: list[str],
+    *,
+    file_path: str | None = None,
+) -> list[str]:
     """Явные признаки того, что правка ослабляет тест, а не чинит его."""
-    old, new = "\n".join(before), "\n".join(after)
+    old_clean = _strip_comments("\n".join(before), file_path=file_path)
+    new_clean = _strip_comments("\n".join(after), file_path=file_path)
     errors: list[str] = []
-    # Закомментированная проверка — тоже удалённая проверка.
-    if len(_ASSERT_RE.findall(_strip_comments(new))) < len(_ASSERT_RE.findall(_strip_comments(old))):
+    # Комментарии срезаются перед всеми проверками с учётом языка исходника:
+    # закомментированный assert считается удалённым, «// avoid sleep(...)» в комментарии
+    # не вызывает ложный отказ, а JS-приватное поле «this.#clock.sleep()» не режется как комментарий.
+    if len(_ASSERT_RE.findall(new_clean)) < len(_ASSERT_RE.findall(old_clean)):
         errors.append("правка убирает проверки (assert/verify/expect/should) — так нельзя")
-    if len(_SKIP_RE.findall(new)) > len(_SKIP_RE.findall(old)):
+    if len(_TAUTOLOGY_ASSERT_RE.findall(new_clean)) > len(_TAUTOLOGY_ASSERT_RE.findall(old_clean)):
+        errors.append("правка добавляет тривиальную (всегда истинную) проверку — так нельзя")
+    if (
+        len(_VALUE_ASSERT_RE.findall(new_clean)) < len(_VALUE_ASSERT_RE.findall(old_clean))
+        and len(_EXISTENCE_ASSERT_RE.findall(new_clean)) > len(_EXISTENCE_ASSERT_RE.findall(old_clean))
+    ):
+        errors.append(
+            "правка ослабляет проверку значения (assertEquals/isEqualTo → assertNotNull/isNotNull) "
+            "— так нельзя"
+        )
+    if len(_SKIP_RE.findall(new_clean)) > len(_SKIP_RE.findall(old_clean)):
         errors.append("правка отключает тест или добавляет повторы вместо исправления — так нельзя")
-    if len(_EMPTY_CATCH_RE.findall(new)) > len(_EMPTY_CATCH_RE.findall(old)):
+    if len(_EMPTY_CATCH_RE.findall(new_clean)) > len(_EMPTY_CATCH_RE.findall(old_clean)):
         errors.append("правка глушит исключение пустым catch/except — так нельзя")
-    if len(_SLEEP_RE.findall(new)) > len(_SLEEP_RE.findall(old)):
+    if len(_SLEEP_RE.findall(new_clean)) > len(_SLEEP_RE.findall(old_clean)):
         errors.append("правка добавляет sleep — используй явное ожидание условия")
     return errors
 
 
-def weakening_warnings(before: list[str], after: list[str]) -> list[str]:
+def weakening_warnings(
+    before: list[str],
+    after: list[str],
+    *,
+    file_path: str | None = None,
+) -> list[str]:
     """Что человеку стоит проверить в diff: это не отказ, а повод посмотреть внимательнее."""
     warnings: list[str] = []
-    expected = _assertion_literals(before), _assertion_literals(after)
+    expected = (
+        _assertion_literals(before, file_path=file_path),
+        _assertion_literals(after, file_path=file_path),
+    )
     removed, added = expected[0] - expected[1], expected[1] - expected[0]
     if removed and added:
         warnings.append(
@@ -340,7 +592,7 @@ def weakening_warnings(before: list[str], after: list[str]) -> list[str]:
             + ", ".join(sorted(removed.elements())) + " → " + ", ".join(sorted(added.elements()))
             + "): убедись, что новое поведение приложения задумано, а не регрессия"
         )
-    if _timeouts_increased(before, after):
+    if _timeouts_increased(before, after, file_path=file_path):
         warnings.append(
             "увеличено значение ожидания или таймаута: это лечит симптом, если тест ждёт "
             "не то условие"
@@ -348,15 +600,15 @@ def weakening_warnings(before: list[str], after: list[str]) -> list[str]:
     return warnings
 
 
-def _assertion_literals(lines: list[str]) -> Counter[str]:
+def _assertion_literals(lines: list[str], *, file_path: str | None = None) -> Counter[str]:
     found: Counter[str] = Counter()
-    for line in _strip_comments("\n".join(lines)).splitlines():
+    for line in _strip_comments("\n".join(lines), file_path=file_path).splitlines():
         if _ASSERT_RE.search(line):
             found.update(_LITERAL_RE.findall(line))
     return found
 
 
-def _durations(lines: list[str]) -> list[tuple[str, float]]:
+def _durations(lines: list[str], *, file_path: str | None = None) -> list[tuple[str, float]]:
     """Ожидания в порядке появления: (ключ, значение).
 
     Ключ — группа единиц (``ms`` — пересчитано в миллисекунды, ``raw`` — число
@@ -366,7 +618,7 @@ def _durations(lines: list[str]) -> list[tuple[str, float]]:
     переноса значения из одного вызова в другой.
     """
     found: list[tuple[int, int, str, float]] = []  # (строка, позиция, ключ, значение)
-    for number, line in enumerate(lines):
+    for number, line in enumerate(_strip_comments("\n".join(lines), file_path=file_path).splitlines()):
         rest = line
         for pattern, number_group, unit_group in _DURATION_PATTERNS:
             for match in pattern.finditer(rest):
@@ -399,12 +651,22 @@ def _owner(prefix: str) -> str:
     return assigned.group(1).lower() if assigned else ""
 
 
-def timeouts_increased(before: list[str], after: list[str]) -> bool:
+def timeouts_increased(
+    before: list[str],
+    after: list[str],
+    *,
+    file_path: str | None = None,
+) -> bool:
     """Правка увеличивает ожидание или таймаут (повод «Проверь:»)."""
-    return _timeouts_increased(before, after)
+    return _timeouts_increased(before, after, file_path=file_path)
 
 
-def _timeouts_increased(before: list[str], after: list[str]) -> bool:
+def _timeouts_increased(
+    before: list[str],
+    after: list[str],
+    *,
+    file_path: str | None = None,
+) -> bool:
     """Какое-то ожидание заменено большим (с учётом единиц).
 
     Ожидания сопоставляются по одному внутри своего ключа (см.
@@ -417,9 +679,9 @@ def _timeouts_increased(before: list[str], after: list[str]) -> bool:
     """
     old_by_key: dict[str, list[float]] = {}
     new_by_key: dict[str, list[float]] = {}
-    for key, value in _durations(before):
+    for key, value in _durations(before, file_path=file_path):
         old_by_key.setdefault(key, []).append(value)
-    for key, value in _durations(after):
+    for key, value in _durations(after, file_path=file_path):
         new_by_key.setdefault(key, []).append(value)
 
     unpaired_old: dict[str, list[float]] = {}
@@ -461,7 +723,22 @@ def find_block(lines: list[str], block: list[str]) -> list[int]:
     return [i for i in range(len(stripped) - size + 1) if stripped[i:i + size] == wanted]
 
 
-def _locate(lines: list[str], proposal: Proposal) -> _Location:
+@dataclass(frozen=True)
+class _LocatedProposal:
+    """Результат поиска всех блоков БЫЛО/СТАЛО в файле."""
+
+    state: str  # pending | applied | missing | ambiguous | overlap | partial
+    positions: tuple[int, ...] = ()
+    hunk_locations: tuple[_Location, ...] = ()
+    overlap: tuple[int, int] | None = None
+
+
+def _locate_block(
+    lines: list[str],
+    before: list[str],
+    after: list[str],
+    line: int | None,
+) -> _Location:
     """Одно место правки — общее для проверки, замены и отметки «применено».
 
     Кандидаты — ещё не исправленные вхождения БЫЛО и уже вставленные блоки
@@ -472,22 +749,21 @@ def _locate(lines: list[str], proposal: Proposal) -> _Location:
     — часть готовой правки, а не новое место; СТАЛО внутри ещё целого БЫЛО
     (``click(); click()`` → ``click()``) — исходный код, а не признак применения.
     """
-    after_positions = find_block(lines, proposal.after)
+    after_positions = find_block(lines, after)
     covered = {
         start + offset
         for start in after_positions
-        for offset in find_block(proposal.after, proposal.before)
+        for offset in find_block(after, before)
     }
-    pending = [p for p in find_block(lines, proposal.before) if p not in covered]
+    pending = [p for p in find_block(lines, before) if p not in covered]
     inside_pending = {
         start + offset
         for start in pending
-        for offset in find_block(proposal.before, proposal.after)
+        for offset in find_block(before, after)
     }
     candidates = [(p, "pending") for p in pending]
     candidates += [(p, "applied") for p in after_positions if p not in inside_pending]
-    if proposal.line is not None:
-        line = proposal.line
+    if line is not None:
         candidates = [c for c in candidates if abs(c[0] + 1 - line) <= LINE_WINDOW]
         if candidates:
             best = min(abs(position + 1 - line) for position, _ in candidates)
@@ -502,16 +778,72 @@ def _locate(lines: list[str], proposal: Proposal) -> _Location:
     return _Location("ambiguous")
 
 
+def _locate_all(lines: list[str], proposal: Proposal) -> _LocatedProposal:
+    """Найти все блоки БЫЛО/СТАЛО в одном файле, проверив однозначность и отсутствие перекрытий."""
+    hunks = proposal.hunks
+    if not hunks:
+        return _LocatedProposal("missing")
+    if len(hunks) == 1:
+        hunk = hunks[0]
+        target_line = hunk.line if hunk.line is not None else proposal.line
+        loc = _locate_block(lines, hunk.before, hunk.after, target_line)
+        single_pos: tuple[int, ...] = (loc.position,) if loc.position is not None else ()
+        return _LocatedProposal(loc.state, single_pos, (loc,))
+
+    locations: list[_Location] = []
+    for hunk in hunks:
+        if hunk.line is not None:
+            loc = _locate_block(lines, hunk.before, hunk.after, hunk.line)
+        else:
+            loc = _locate_block(lines, hunk.before, hunk.after, None)
+            if loc.state == "ambiguous" and proposal.line is not None:
+                near = _locate_block(lines, hunk.before, hunk.after, proposal.line)
+                if near.state in ("pending", "applied"):
+                    loc = near
+        locations.append(loc)
+
+    hunk_locs = tuple(locations)
+    states = {loc.state for loc in hunk_locs}
+    if "missing" in states:
+        return _LocatedProposal("missing", hunk_locations=hunk_locs)
+    if "ambiguous" in states:
+        return _LocatedProposal("ambiguous", hunk_locations=hunk_locs)
+    if states == {"pending"}:
+        spans = sorted(
+            (loc.position, loc.position + len(hunk.before), idx)
+            for idx, (hunk, loc) in enumerate(zip(hunks, hunk_locs), start=1)
+            if loc.position is not None
+        )
+        for prev, curr in zip(spans, spans[1:]):
+            if curr[0] < prev[1]:
+                pair = (min(prev[2], curr[2]), max(prev[2], curr[2]))
+                return _LocatedProposal("overlap", hunk_locations=hunk_locs, overlap=pair)
+        positions = tuple(loc.position for loc in hunk_locs if loc.position is not None)
+        return _LocatedProposal("pending", positions, hunk_locs)
+    if states == {"applied"}:
+        spans = sorted(
+            (loc.position, loc.position + len(hunk.after), idx)
+            for idx, (hunk, loc) in enumerate(zip(hunks, hunk_locs), start=1)
+            if loc.position is not None
+        )
+        for prev, curr in zip(spans, spans[1:]):
+            if curr[0] < prev[1]:
+                return _LocatedProposal("ambiguous", hunk_locations=hunk_locs)
+        positions = tuple(loc.position for loc in hunk_locs if loc.position is not None)
+        return _LocatedProposal("applied", positions, hunk_locs)
+    return _LocatedProposal("partial", hunk_locations=hunk_locs)
+
+
 def location_state(proposal: Proposal, project_root: Path) -> str:
     """Где правка в текущем файле: ``pending`` (стоит БЫЛО), ``applied`` (стоит СТАЛО),
-    ``missing`` (файла или места нет), ``ambiguous`` (несколько мест или не UTF-8),
+    ``missing`` (файла или места нет), ``ambiguous`` (несколько мест, перекрытие или не UTF-8),
     ``unreadable`` (файл не прочитался — временный сбой, о месте ничего не известно).
 
-    То же правило места, что у ``apply`` (``_locate``): по нему факт проверенной правки
+    То же правило места, что у ``apply`` (``_locate_all``): по нему факт проверенной правки
     (``fix_facts``) решает, есть ли она уже в коде этой копии проекта.
     """
     target = _resolve(proposal, project_root, [])
-    if target is None or not proposal.before or not proposal.after:
+    if target is None or not proposal.hunks or any(not h.before or not h.after for h in proposal.hunks):
         return "missing"
     try:
         lines = _normalize(_read_source(target)).split("\n")
@@ -519,7 +851,8 @@ def location_state(proposal: Proposal, project_root: Path) -> str:
         return "ambiguous"
     except OSError:
         return "unreadable"
-    return _locate(lines, proposal).state
+    state = _locate_all(lines, proposal).state
+    return "ambiguous" if state in ("overlap", "partial") else state
 
 
 def _resolve(proposal: Proposal, project_root: Path, errors: list[str]) -> Path | None:
@@ -624,13 +957,16 @@ def apply_proposal(
     original = target.read_bytes()
     text = _read_source(target)
     lines = _normalize(text).split("\n")
-    location = _locate(lines, proposal)
-    if location.state == "applied":
+    located = _locate_all(lines, proposal)
+    if located.state == "applied":
         return ApplyResult("applied", f"Правка уже применена: {proposal.file}")
-    if location.state != "pending" or location.position is None:
+    if located.state != "pending" or len(located.positions) != len(proposal.hunks):
         return ApplyResult("error", "Место правки не определено однозначно — правка не применена.")
-    start = location.position
-    updated_text = _splice(text, start, len(proposal.before), proposal.after)
+    edits = [
+        (start, len(hunk.before), hunk.after)
+        for start, hunk in zip(located.positions, proposal.hunks)
+    ]
+    updated_text = _splice_all(text, edits)
     updated_lines = _normalize(updated_text).split("\n")
     diff = "".join(difflib.unified_diff(
         [line + "\n" for line in lines],
@@ -650,7 +986,7 @@ def apply_proposal(
                 "Хэш --diff не совпал с текущим diff (или не указан): файл или предложение "
                 "изменились с момента показа. Покажи пользователю diff ниже заново.\n"
             )
-        warnings = weakening_warnings(proposal.before, proposal.after)
+        warnings = weakening_warnings(proposal.before, proposal.after, file_path=proposal.file)
         if state == "unknown":
             warnings.insert(0, (
                 "правка уже применялась, файл потом менялся, и скрипт не смог установить, стоит ли она "
@@ -667,14 +1003,20 @@ def apply_proposal(
     updated = updated_text.encode(encoding)
     ws.write_atomic_bytes(target, updated, mode_from=target)
     if files is not None:
-        ws.write_atomic_bytes(files.record, (json.dumps({
+        record_data: dict[str, object] = {
             "proposal": _proposal_hash(proposal),
             "file": proposal.file,
-            "line": start + 1,
+            "line": located.positions[0] + 1,
             "sha_before": hashlib.sha256(original).hexdigest(),
             "sha_after": hashlib.sha256(updated).hexdigest(),
             "backup": files.backup.name,
-        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        }
+        if len(located.positions) > 1:
+            record_data["lines"] = [pos + 1 for pos in located.positions]
+        ws.write_atomic_bytes(
+            files.record,
+            (json.dumps(record_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        )
     return ApplyResult("applied", f"Правка применена: {proposal.file}\n{diff}", changed=True)
 
 
@@ -743,7 +1085,7 @@ def applied_state(
     изменён иначе, чем это вернул бы откат: по файлу нельзя сказать, стоит ли
     правка. Это не разрешение применять её снова.
     """
-    if not proposal.is_fix or not proposal.after:
+    if not proposal.is_fix or not proposal.hunks or any(not h.after for h in proposal.hunks):
         return "not_applied"
     target = _resolve(proposal, project_root, [])
     if target is None:
@@ -756,7 +1098,7 @@ def applied_state(
         lines = _normalize(_read_source(target)).split("\n")
     except SourceEncodingError:
         return "not_applied"
-    return "applied" if _locate(lines, proposal).state == "applied" else "not_applied"
+    return "applied" if _locate_all(lines, proposal).state == "applied" else "not_applied"
 
 
 def is_applied(
@@ -773,10 +1115,21 @@ def proposal_hash(proposal: Proposal) -> str:
 
 
 def _proposal_hash(proposal: Proposal) -> str:
-    material = "\n".join([
-        proposal.decision, str(proposal.file), str(proposal.line),
-        *proposal.before, "␞", *proposal.after,
-    ])
+    if len(proposal.hunks) <= 1:
+        effective_line = (
+            proposal.hunks[0].line
+            if proposal.hunks and proposal.hunks[0].line is not None
+            else proposal.line
+        )
+        material = "\n".join([
+            proposal.decision, str(proposal.file), str(effective_line),
+            *proposal.before, "␞", *proposal.after,
+        ])
+    else:
+        parts = [proposal.decision, str(proposal.file), str(proposal.line)]
+        for hunk in proposal.hunks:
+            parts.extend(["␝", str(hunk.line), *hunk.before, "␞", *hunk.after])
+        material = "\n".join(parts)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -794,6 +1147,46 @@ def _load_record(record: Path) -> dict[str, object] | None:
     return data
 
 
+def _record_starts(proposal: Proposal, data: dict[str, object]) -> list[int] | None:
+    """0-based стартовые строки всех блоков до ``apply`` из отметки."""
+    if not proposal.hunks:
+        return None
+    if len(proposal.hunks) == 1:
+        try:
+            start = int(data["line"]) - 1  # type: ignore[call-overload]
+        except (KeyError, TypeError, ValueError):
+            return None
+        return [start] if start >= 0 else None
+    raw = data.get("lines")
+    if not isinstance(raw, list) or len(raw) != len(proposal.hunks):
+        return None
+    try:
+        starts = [int(value) - 1 for value in raw]
+    except (TypeError, ValueError):
+        return None
+    return starts if all(start >= 0 for start in starts) else None
+
+
+def _post_apply_spans(
+    hunks: tuple[ProposalHunk, ...],
+    starts: list[int],
+) -> list[tuple[int, int, ProposalHunk]] | None:
+    """Диапазоны ``[start, end)`` каждого блока в файле сразу после ``apply`` (по возрастанию)."""
+    ordered = sorted(zip(starts, hunks), key=lambda item: item[0])
+    spans: list[tuple[int, int, ProposalHunk]] = []
+    prev_end = 0
+    delta = 0
+    for start, hunk in ordered:
+        if start < prev_end:
+            return None
+        prev_end = start + len(hunk.before)
+        after_start = start + delta
+        after_end = after_start + len(hunk.after)
+        delta += len(hunk.after) - len(hunk.before)
+        spans.append((after_start, after_end, hunk))
+    return spans
+
+
 def _record_state(proposal: Proposal, target: Path, files: ProposalFiles) -> str | None:
     """Состояние правки по записи применения: None — записи (этого предложения) нет.
 
@@ -807,9 +1200,9 @@ def _record_state(proposal: Proposal, target: Path, files: ProposalFiles) -> str
     * хэш файла == ``sha_after`` — ``applied``; == ``sha_before`` — ``not_applied``
       (файл побайтно исходный);
     * файл менялся: ``applied`` только при строгом доказательстве (см.
-      :func:`_untouched`): все изменения лежат по одну сторону от строк правки,
-      и исходный файл этому условию не удовлетворяет (иначе оно ничего не
-      доказывает — так у правки-удаления);
+      :func:`_untouched`): для каждого блока правки все отличия лежат по одну
+      сторону от его строк, и исходный файл этому условию не удовлетворяет
+      (иначе оно ничего не доказывает — так у правки-удаления);
     * иначе ``unknown``: повтор возможен лишь по явной просьбе пользователя
       (``apply --repeat``). Откат вручную вместе с другими правками сюда тоже
       относится: отличить его от чужой правки по файлу нельзя.
@@ -827,17 +1220,30 @@ def _record_state(proposal: Proposal, target: Path, files: ProposalFiles) -> str
         return "not_applied"
     try:
         current_lines = _normalize(_read_source(target)).split("\n")
-        start = int(data["line"]) - 1  # type: ignore[call-overload]
-    except (KeyError, TypeError, ValueError, SourceEncodingError):
+    except (OSError, SourceEncodingError):
         return "unknown"
-    versions = _known_versions(proposal, data, files, start)
+    starts = _record_starts(proposal, data)
+    if starts is None:
+        return "unknown"
+    spans = _post_apply_spans(proposal.hunks, starts)
+    if spans is None:
+        return "unknown"
+    versions = _known_versions(proposal, data, files, starts)
     if versions is None:
-        # Надёжной копии нет (удалена, повреждена): верим только СТАЛО ровно на записанной строке.
-        return "applied" if start in find_block(current_lines, proposal.after) else "unknown"
-    original_lines, applied_lines = versions
-    end = start + len(proposal.after)
-    if _untouched(applied_lines, current_lines, start, end) and not _untouched(
-        applied_lines, original_lines, start, end
+        # Надёжной копии нет (удалена, повреждена): верим только СТАЛО ровно на записанных строках.
+        return (
+            "applied"
+            if all(after_start in find_block(current_lines, hunk.after) for after_start, _, hunk in spans)
+            else "unknown"
+        )
+    applied_lines, without_each = versions
+    # Каждый блок проверяется независимо против версии, где откатили ТОЛЬКО этот блок:
+    # иначе другой оставшийся блок сломал бы суффикс/префикс исходного файла и скрыл бы
+    # частичный ручной откат блока-удаления (ревью Codex).
+    if all(
+        _untouched(applied_lines, current_lines, start, end)
+        and not _untouched(applied_lines, without_k, start, end)
+        for (start, end, _), without_k in zip(spans, without_each)
     ):
         return "applied"
     return "unknown"
@@ -847,21 +1253,40 @@ def _known_versions(
     proposal: Proposal,
     data: dict[str, object],
     files: ProposalFiles,
-    start: int,
-) -> tuple[list[str], list[str]] | None:
-    """(файл до apply, файл сразу после apply) построчно; None — восстановить нельзя."""
+    starts: list[int],
+) -> tuple[list[str], list[list[str]]] | None:
+    """(файл сразу после apply, [версия без блока k для каждого блока по возрастанию строк])."""
     if not files.backup.is_file():
         return None
-    original = files.backup.read_bytes()
+    try:
+        original = files.backup.read_bytes()
+    except OSError:
+        return None
     try:
         text = original.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None
-    rebuilt = _splice(text, start, len(proposal.before), proposal.after)
+    original_lines = _normalize(text).split("\n")
+    ordered = sorted(zip(starts, proposal.hunks), key=lambda item: item[0])
+    prev_end = 0
+    for start, hunk in ordered:
+        if start < prev_end or start + len(hunk.before) > len(original_lines):
+            return None
+        prev_end = start + len(hunk.before)
+    edits = [(start, len(hunk.before), hunk.after) for start, hunk in ordered]
+    rebuilt = _splice_all(text, edits)
     encoding = "utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8"
     if hashlib.sha256(rebuilt.encode(encoding)).hexdigest() != data["sha_after"]:
         return None  # копия не та, что была при apply
-    return _normalize(text).split("\n"), _normalize(rebuilt).split("\n")
+    applied_lines = _normalize(rebuilt).split("\n")
+    if len(edits) == 1:
+        without_each = [original_lines]
+    else:
+        without_each = [
+            _normalize(_splice_all(text, [*edits[:idx], *edits[idx + 1:]])).split("\n")
+            for idx in range(len(edits))
+        ]
+    return applied_lines, without_each
 
 
 def _untouched(base: list[str], current: list[str], start: int, end: int) -> bool:
@@ -926,6 +1351,14 @@ def _splice(text: str, start: int, count: int, after: list[str]) -> str:
     return "".join(line + ending for line, ending in zip(lines, endings))
 
 
+def _splice_all(text: str, edits: list[tuple[int, int, list[str]]]) -> str:
+    """Применить набор неперекрывающихся замен снизу вверх, не сдвигая верхние индексы."""
+    updated = text
+    for start, count, after in sorted(edits, key=lambda item: item[0], reverse=True):
+        updated = _splice(updated, start, count, after)
+    return updated
+
+
 def _archive_backup(backup: Path) -> None:
     """Прежняя резервная копия уходит в ``NN.orig.1``, ``.2``, … — существующие версии не затираются.
 
@@ -947,8 +1380,11 @@ def _excerpt(lines: list[str], line: int | None) -> str:
     return "\n".join(f"{number + 1:>5}: {lines[number]}" for number in range(start, end))
 
 
-def _strip_comments(code: str) -> str:
-    """Код без комментариев ``//``, ``#`` и ``/* */``; в строках (``"#total"``, URL) ничего не режется."""
+def _strip_comments(code: str, *, file_path: str | None = None) -> str:
+    """Код без комментариев с учётом языка файла; в строках (``"#total"``, URL) ничего не режется."""
+    suffix = Path(file_path).suffix.lower() if file_path else ""
+    allow_slash = suffix not in _HASH_COMMENT_EXTS
+    allow_hash = suffix not in _SLASH_COMMENT_EXTS
     out: list[str] = []
     quote = ""
     index, size = 0, len(code)
@@ -965,11 +1401,13 @@ def _strip_comments(code: str) -> str:
         elif char in "\"'`":
             quote = char
             out.append(char)
-        elif pair == "/*":
+        elif allow_slash and pair == "/*":
             end = code.find("*/", index + 2)
             index = size if end == -1 else end + 1
             out.append(" ")
-        elif pair == "//" or char == "#":
+        elif (allow_slash and pair == "//") or (
+            allow_hash and char == "#" and not (index > 0 and code[index - 1] == ".")
+        ):
             end = code.find("\n", index)
             index = size if end == -1 else end - 1
         else:

@@ -1025,17 +1025,17 @@ TWO_EDITS = (
 
 
 def test_second_edit_in_one_proposal_is_rejected_not_glued_to_the_first(java_project: Path) -> None:
-    """Раньше второй блок молча склеивался с первым: путь файла становился «A:4 B», а БЫЛО — мусором."""
+    """Второй заголовок ФАЙЛ отклоняется, а несколько блоков БЫЛО/СТАЛО в одном файле поддерживаются."""
     proposal = parse_proposal(TWO_EDITS)
-    assert proposal.repeated == ("ФАЙЛ", "БЫЛО", "СТАЛО")
+    assert proposal.repeated == ("ФАЙЛ",)
     errors = validate_proposal(proposal, java_project)
     assert len(errors) == 1
-    assert "больше одной правки (повторяется: ФАЙЛ, БЫЛО, СТАЛО)" in errors[0]
+    assert "больше одного файла (повторяется: ФАЙЛ)" in errors[0]
     assert "РЕШЕНИЕ: не трогать" in errors[0] and "в «ПОЧЕМУ:»" in errors[0]
 
     same_file = parse_proposal(TWO_EDITS.replace("ФАЙЛ: src/OrderTest.java:5\n", ""))
-    assert same_file.repeated == ("БЫЛО", "СТАЛО")  # второй ФАЙЛ не обязателен: места в одном файле
-    assert "больше одной правки" in validate_proposal(same_file, java_project)[0]
+    assert same_file.repeated == () and len(same_file.hunks) == 2
+    assert validate_proposal(same_file, java_project) == []
 
 
 def test_repeated_headers_do_not_matter_when_the_agent_declines_to_edit(java_project: Path) -> None:

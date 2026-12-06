@@ -208,16 +208,16 @@ def test_proposal_reference_keeps_the_unconditional_ban_on_longer_timeouts() -> 
 
 
 def test_one_edit_per_proposal_is_stated_everywhere_the_agent_reads_about_proposals() -> None:
-    """Ограничение «одно предложение — одна правка» было нигде не записано — агент пробовал две."""
+    """Ограничение «одно предложение — один файл» описано везде, где агент читает про правки."""
     from alla_skill_lib.cli import PROPOSAL_RULES
 
-    assert "Одно предложение — одна правка" in " ".join(PROPOSAL_RULES.split())
+    assert "Одно предложение — один файл" in " ".join(PROPOSAL_RULES.split())
     for document in (
         REFERENCES / "proposal-format.md",
         REFERENCES / "protocol.md",
         SKILL_MD,
     ):
-        assert "одно предложение — одна правка" in " ".join(_read(document).split()).lower(), document
+        assert "одно предложение — один файл" in " ".join(_read(document).split()).lower(), document
 
 
 def test_protocol_lists_every_status_the_code_prints() -> None:
@@ -319,9 +319,11 @@ def test_analysis_examples_that_are_wrong_give_the_documented_error(project) -> 
 
 
 def test_proposal_examples_pass_and_fail_as_documented(project) -> None:
-    (_, fix_text), = _examples("proposal-format.md", "proposal-fix")
-    fix = parse_proposal(fix_text)
-    assert fix.is_fix and validate_proposal(fix, project) == []
+    fix_examples = _examples("proposal-format.md", "proposal-fix")
+    assert len(fix_examples) >= 2
+    for _, fix_text in fix_examples:
+        fix = parse_proposal(fix_text)
+        assert fix.is_fix and validate_proposal(fix, project) == [], fix_text
     (_, skip_text), = _examples("proposal-format.md", "proposal-skip")
     skip = parse_proposal(skip_text)
     assert skip.decision == "skip" and validate_proposal(skip, project) == []
