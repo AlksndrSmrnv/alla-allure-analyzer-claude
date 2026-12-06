@@ -79,6 +79,9 @@ def _mixed_launch() -> LaunchFixture:
     fixture.contents = {
         att_id: raw.replace(
             b"java.lang.NullPointerException", b"ru.company.OrderProcessingException"
+        ).replace(
+            b'Cannot invoke "Discount.percent()" because "discount" is null',
+            b"HikariPool-1 - Connection is not available, request timed out after 30000ms",
         )
         for att_id, raw in fixture.contents.items()
     }
