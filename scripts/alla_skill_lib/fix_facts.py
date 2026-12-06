@@ -21,14 +21,15 @@ import contextlib
 import hashlib
 import json
 import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
-from collections.abc import Iterator, Mapping
 from typing import Any
 
 from alla_core.models.clustering import FailureCluster
 from alla_core.models.testops import FailedTestSummary
+
 from alla_skill_lib import flaky, rerun
 from alla_skill_lib import workspace as ws
 from alla_skill_lib.kb import (
@@ -41,16 +42,17 @@ from alla_skill_lib.kb import (
     record_matches,
     secret_lines,
 )
-from alla_skill_lib.sources import Registry, check_entry_analysis, example_blocks
 from alla_skill_lib.proposals import (
     Proposal,
     ProposalFiles,
+    ProposalHunk,
     applied_state,
     location_state,
     parse_proposal,
     proposal_hash,
     timeouts_increased,
 )
+from alla_skill_lib.sources import Registry, check_entry_analysis, example_blocks
 
 FIXES_DIRNAME = "fixes"
 MAX_AGE_DAYS = 14
@@ -77,16 +79,27 @@ class FixFact:
     launch_id: Any
     date: str
     saved_at: str = ""  # время записи: из фактов одного дня свежее — позже записанный
+    hunks: tuple[ProposalHunk, ...] = ()
 
     def proposal(self) -> Proposal:
-        return Proposal("fix", self.file, self.line, list(self.before), list(self.after),
-                        why=fix_why(self))
+        return Proposal(
+            "fix", self.file, self.line, list(self.before), list(self.after),
+            why=fix_why(self), hunks=self.hunks,
+        )
 
     def to_json(self) -> dict[str, Any]:
-        return {"id": self.id, "signature": self.signature, "log_digest": self.log_digest,
-                "tests": self.tests, "file": self.file, "line": self.line,
-                "before": self.before, "after": self.after, "launch_id": self.launch_id,
-                "date": self.date, "saved_at": self.saved_at}
+        payload: dict[str, Any] = {
+            "id": self.id, "signature": self.signature, "log_digest": self.log_digest,
+            "tests": self.tests, "file": self.file, "line": self.line,
+            "before": self.before, "after": self.after, "launch_id": self.launch_id,
+            "date": self.date, "saved_at": self.saved_at,
+        }
+        if len(self.hunks) > 1:
+            payload["hunks"] = [
+                {"line": h.line, "before": list(h.before), "after": list(h.after)}
+                for h in self.hunks
+            ]
+        return payload
 
     @classmethod
     def from_json(cls, data: Any, *, rejected: bool = False) -> FixFact | None:
@@ -94,6 +107,26 @@ class FixFact:
         if not isinstance(data, dict):
             return None
         try:
+            raw_hunks = data.get("hunks")
+            parsed_hunks: tuple[ProposalHunk, ...] = ()
+            if raw_hunks is not None:
+                if not isinstance(raw_hunks, list) or not raw_hunks:
+                    return None
+                hunk_list: list[ProposalHunk] = []
+                for item in raw_hunks:
+                    if not isinstance(item, dict):
+                        return None
+                    hb = [str(line) for line in item["before"]]
+                    ha = [str(line) for line in item["after"]]
+                    if not hb or not ha:
+                        return None
+                    hline = item.get("line")
+                    if hline is not None and isinstance(hline, bool):
+                        return None
+                    hunk_list.append(
+                        ProposalHunk(hb, ha, int(hline) if hline is not None else None)
+                    )
+                parsed_hunks = tuple(hunk_list)
             fact = cls(
                 id=str(data["id"]), signature=str(data["signature"]),
                 log_digest=str(data["log_digest"]),
@@ -103,6 +136,7 @@ class FixFact:
                 after=[str(line) for line in data["after"]],
                 launch_id=data.get("launch_id"), date=str(data["date"]),
                 saved_at=str(data.get("saved_at") or ""),
+                hunks=parsed_hunks,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -271,11 +305,29 @@ def record_checked(
         # могла быть в пределах окна и за концом файла, и «КОД:» разбора не прошёл бы проверку
         # (ревью Grok).
         line = int(record["line"]) if str(record.get("line") or "").isdigit() else proposal.line
+        hunks: tuple[ProposalHunk, ...] = ()
+        if len(proposal.hunks) > 1:
+            raw_lines = record.get("lines")
+            applied_lines = (
+                [int(v) for v in raw_lines]
+                if isinstance(raw_lines, list) and len(raw_lines) == len(proposal.hunks)
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_lines)
+                else None
+            )
+            hunks = tuple(
+                ProposalHunk(
+                    list(h.before),
+                    list(h.after),
+                    applied_lines[idx] if applied_lines is not None else h.line,
+                )
+                for idx, h in enumerate(proposal.hunks)
+            )
         fact = FixFact(fact_id(str(entry["signature"]), str(entry["log_digest"]), file,
                                line, list(proposal.after)),
                        str(entry["signature"]), str(entry["log_digest"]), names, file,
                        line, list(proposal.before), list(proposal.after),
-                       run.get("launch_id"), today, datetime.now().isoformat(timespec="seconds"))
+                       run.get("launch_id"), today, datetime.now().isoformat(timespec="seconds"),
+                       hunks=hunks)
         store = FixStore(Path(entry["kb_dir"]))
         if store.rejected(fact.id):
             continue  # инженер отверг эту правку: проверка заново её не возвращает
@@ -354,23 +406,28 @@ def note_clean_before(paths: ws.RunPaths, file_id: str, project_root: Path) -> N
         return
 
 
-def _record(paths: ws.RunPaths, file_id: str) -> dict[str, str] | None:
+def _record(paths: ws.RunPaths, file_id: str) -> dict[str, Any] | None:
     """Отметка ``apply`` проблемы: файл и хэши до и после."""
     try:
         data = json.loads(paths.proposal_record(file_id).read_text(encoding="utf-8"))
         if data.get(CLEAN_BEFORE) is not True:
             return None  # ручная правка до apply или git не ответил
-        return {key: str(data[key])
-                for key in ("proposal", "file", "line", "sha_before", "sha_after")}
+        result: dict[str, Any] = {
+            key: str(data[key])
+            for key in ("proposal", "file", "line", "sha_before", "sha_after")
+        }
+        if isinstance(data.get("lines"), list):
+            result["lines"] = data["lines"]
+        return result
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def _as_applied(record: dict[str, str], project_root: Path) -> bool:
+def _as_applied(record: dict[str, Any], project_root: Path) -> bool:
     """Файл правки сейчас ровно тот, что записал ``apply`` (``sha_after`` отметки)."""
     try:
-        target = project_root / record["file"]
-        return hashlib.sha256(target.read_bytes()).hexdigest() == record["sha_after"]
+        target = project_root / str(record["file"])
+        return hashlib.sha256(target.read_bytes()).hexdigest() == str(record["sha_after"])
     except OSError:
         return False
 
@@ -390,7 +447,10 @@ def _applied_proposal(paths: ws.RunPaths, file_id: str, project_root: Path) -> P
         return None
     # Рост таймаута лечит симптом: тест пройдёт и при другой причине. Смену ожидаемого значения
     # инженер видел строкой «Проверь:» и согласился — её проверенный итог запоминается.
-    if timeouts_increased(proposal.before, proposal.after):
+    if any(
+        timeouts_increased(h.before, h.after, file_path=proposal.file)
+        for h in proposal.hunks
+    ):
         return None
     if secret_lines("\n".join([*proposal.before, *proposal.after, proposal.file])):
         return None
@@ -498,15 +558,18 @@ def fix_why(fact: FixFact) -> str:
 
 def proposal_text(fact: FixFact) -> str:
     """``proposals/NN.md`` из факта: обычное предложение, его показывает и применяет ``apply``."""
-    return "\n".join([
+    lines = [
         "РЕШЕНИЕ: исправить",
         f"ФАЙЛ: {fact.file}:{fact.line}",
-        "БЫЛО:",
-        *fact.before,
-        "СТАЛО:",
-        *fact.after,
-        f"ПОЧЕМУ: {fix_why(fact)}.",
-    ]) + "\n"
+    ]
+    if len(fact.hunks) > 1:
+        for hunk in fact.hunks:
+            header = f"БЫЛО (строка {hunk.line}):" if hunk.line is not None else "БЫЛО:"
+            lines.extend([header, *hunk.before, "СТАЛО:", *hunk.after])
+    else:
+        lines.extend(["БЫЛО:", *fact.before, "СТАЛО:", *fact.after])
+    lines.append(f"ПОЧЕМУ: {fix_why(fact)}.")
+    return "\n".join(lines) + "\n"
 
 
 def analysis_text(auto: dict[str, Any], quote: tuple[str, str], *, examples: int = 1,
@@ -520,16 +583,18 @@ def analysis_text(auto: dict[str, Any], quote: tuple[str, str], *, examples: int
     what = (f"Эту ошибку уже исправляла проверенная правка fix:{auto['id']} "
             f"({Path(str(auto['file'])).name}:{auto['line']}): после неё эти тесты прошли с "
             f"первого перезапуска. Правка — {where}.")
-    steps = [f"Правки {where} в коде нет — применить её (она предложена); уже есть — дождаться, "
-             "когда она попадёт в ветку, на которой идёт CI, и перезапустить прогон.",
-             "Если с этой правкой в коде тест падает так же — она не помогла: скажите об этом, "
-             "и проблему разберёт агент."]
+    steps = [
+        (f"Правки {where} в коде нет — применить её (она предложена); уже есть — дождаться, "
+         "когда она попадёт в ветку, на которой идёт CI, и перезапустить прогон."),
+        ("Если с этой правкой в коде тест падает так же — она не помогла: скажите об этом, "
+         "и проблему разберёт агент."),
+    ]
     source_id, line = quote
     return "\n".join([
         f"ЧТО СЛОМАЛОСЬ: {what}",
         "",
-        f"ПРИЧИНА: тест — дефект кода автотеста: после правки {where} эти же тесты с этой же "
-        "ошибкой прошли с первого перезапуска.",
+        (f"ПРИЧИНА: тест — дефект кода автотеста: после правки {where} эти же тесты с этой же "
+         "ошибкой прошли с первого перезапуска."),
         "",
         "НАБЛЮДЕНИЯ:",
         f"- [{source_id}] «{line}»",
@@ -545,8 +610,8 @@ def analysis_text(auto: dict[str, Any], quote: tuple[str, str], *, examples: int
         f"КОД: {where} — проверенная правка",
         *(["", "БАЗА ЗНАНИЙ: нет"] if kb_offered else []),
         "",
-        "ПРИМЕЧАНИЕ: это запись отчёта Аллы в alla-reports, а не правка кода — файлы проекта не "
-        "меняются.",
+        ("ПРИМЕЧАНИЕ: это запись отчёта Аллы в alla-reports, а не правка кода — файлы проекта не "
+         "меняются."),
     ]) + "\n"
 
 

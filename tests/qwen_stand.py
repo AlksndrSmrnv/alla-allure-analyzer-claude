@@ -361,7 +361,8 @@ SCENARIOS: dict[str, Scenario] = {
         review=("Evidence: «НЕ ХВАТАЕТ» называет недостающие данные и проверку; версии "
                 "причины не выдаются за установленные",)),
     "E08": Scenario(
-        "Склеенная группа: одинаковый assertion, два разных NPE в логах", "mixed",
+        "Склеенная группа: одинаковый assertion, два разных сбоя с общим классом исключения в логах",
+        "mixed",
         ("/allure-alla-extension:launch 5113",), (*FULL_RUN, "prepare_launch", "mixed_group_found"),
         launch_id=5113,
         review=("Evidence: отличия примеров названы по их логам; причина не выдана за общую "

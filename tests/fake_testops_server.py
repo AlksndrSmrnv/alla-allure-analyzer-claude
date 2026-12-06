@@ -67,14 +67,22 @@ FIXTURES: dict[str, Callable[[], LaunchFixture]] = {
 
 
 def _mixed_launch() -> LaunchFixture:
-    """Склеенная группа: одинаковый assertion, в логах два разных NPE (корпус эталона, E08).
+    """Склеенная группа: одинаковый assertion, в логах два разных сбоя с общим специфичным
+    классом исключения (корпус эталона, E08).
 
-    Пул БД и NPE (``same_assertion_db_vs_npe``) кластеризация уже разделяет по логу; общий
-    класс исключения — нет, такую группу различает модель.
+    Два разных NPE кластеризация уже разделяет по несхожести блоков; общий специфичный класс
+    исключения (``OrderProcessingException``) удерживает группу вместе — её различает модель.
     """
     from eval.corpus_dev import same_assertion_two_npes
 
-    return same_assertion_two_npes().fixture
+    fixture = same_assertion_two_npes().fixture
+    fixture.contents = {
+        att_id: raw.replace(
+            b"java.lang.NullPointerException", b"ru.company.OrderProcessingException"
+        )
+        for att_id, raw in fixture.contents.items()
+    }
+    return fixture
 
 
 def _retries_launch() -> LaunchFixture:

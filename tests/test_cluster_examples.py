@@ -40,6 +40,13 @@ def test_same_assertion_with_different_server_errors_gets_both_shown(tmp_path, m
     from eval.corpus_dev import same_assertion_two_npes
 
     case = same_assertion_two_npes()
+    # Общий специфичный класс исключения (не generic NPE) держит два разных сбоя в одном
+    # кластере — отличие показывают примеры.
+    fixture = case.fixture
+    fixture.contents = {
+        att_id: raw.replace(b"java.lang.NullPointerException", b"ru.company.OrderProcessingException")
+        for att_id, raw in fixture.contents.items()
+    }
     group = {test: g["id"] for g in case.labels["groups"] for test in g["tests"]}
     from skill_fixtures import allow_testops, use_memory_keyring
 
@@ -48,10 +55,9 @@ def test_same_assertion_with_different_server_errors_gets_both_shown(tmp_path, m
         project_root=allow_testops(tmp_path, "https://testops.example", endpoint="https://testops.example"),
         environ={"ALLURE_PROJECT_ID": "5"},
     )
-    with replay(case.fixture):
-        data = asyncio.run(collect_launch(case.fixture.launch["id"], settings))
+    with replay(fixture):
+        data = asyncio.run(collect_launch(fixture.launch["id"], settings))
     assert data.clustering is not None
-    # Общий корневой класс (NPE) не даёт логу разделить группы — отличие показывают примеры.
     cluster, = data.clustering.clusters
 
     assert [example.role for example in cluster.examples] == ["typical", "different"]

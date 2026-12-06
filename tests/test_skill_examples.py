@@ -91,12 +91,22 @@ def test_task_asks_for_consistency_only_with_several_examples() -> None:
         assert phrase in text
 
 
+def _merged_two_errors_fixture():
+    """Две разные ошибки сервиса с общим специфичным классом исключения (удерживаются в 1 кластере)."""
+    fixture = same_assertion_two_npes().fixture
+    fixture.contents = {
+        att_id: raw.replace(b"java.lang.NullPointerException", b"ru.company.OrderProcessingException")
+        for att_id, raw in fixture.contents.items()
+    }
+    return fixture
+
+
 def test_merged_cluster_shows_both_server_errors_and_needs_consistency(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    case = same_assertion_two_npes()
-    with replay(case.fixture):
-        run_dir, run, _ = _prepare(project, capsys, launch_id=case.fixture.launch["id"])
+    fixture = _merged_two_errors_fixture()
+    with replay(fixture):
+        run_dir, run, _ = _prepare(project, capsys, launch_id=fixture.launch["id"])
     entry, = run["clusters"]
     assert entry["example_blocks"] == 2
     assert [example["role"] for example in entry["examples"]] == ["typical", "different"]
@@ -356,9 +366,9 @@ def test_prepare_preserves_long_messages_and_limits_them_only_when_configured(
 
 def _mixed_run(project: Path, capsys: pytest.CaptureFixture[str], consistency: str,
                category: str = "тест") -> tuple[Path, str]:
-    case = same_assertion_two_npes()
-    with replay(case.fixture):
-        run_dir, _run, _ = _prepare(project, capsys, launch_id=case.fixture.launch["id"])
+    fixture = _merged_two_errors_fixture()
+    with replay(fixture):
+        run_dir, _run, _ = _prepare(project, capsys, launch_id=fixture.launch["id"])
     sources = json.loads((run_dir / "evidence" / "01.sources.json").read_text("utf-8"))
     log_id = next(key for key, record in sources.items() if record["kind"] == "log")
     quote = sources[log_id]["text"].splitlines()[1][:60]

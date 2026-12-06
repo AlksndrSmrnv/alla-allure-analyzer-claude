@@ -6,16 +6,19 @@ import json
 from pathlib import Path
 
 import pytest
-from skill_fixtures import project_fixture  # noqa: F401  # добавляет scripts/ в sys.path и фикстуру project
+from skill_fixtures import (
+    project_fixture,  # noqa: F401  # добавляет scripts/ в sys.path и фикстуру project
+)
 
+# isort: split
 from alla_core.models.clustering import ClusterExample, ClusterSignature, FailureCluster
 from alla_core.models.testops import FailedTestSummary
 from alla_skill_lib import cli, session_rules
 from alla_skill_lib.code_hints import DEFAULT_HINTS_LIMIT, ProjectIndex, hints_for_cluster
 from alla_skill_lib.proposals import (
     ProposalFiles,
-    apply_proposal,
     applied_state,
+    apply_proposal,
     is_applied,
     location_state,
     parse_proposal,
@@ -81,19 +84,19 @@ def test_junit5_nested_classes_find_outer_file_and_nested_method_line(tmp_path: 
     _write(
         tmp_path,
         "src/test/java/ru/company/OrderTest.java",
-        "\n".join([
-            "package ru.company;",
-            "class OrderTest {",
-            "    @Nested",
-            "    class CancelFlow {",
-            "        void test() {}",
-            "    }",
-            "    @Nested",
-            "    class CreateFlow {",
-            "        void test() {}",
-            "    }",
-            "}",
-        ]) + "\n",
+        (
+            "package ru.company;\n"
+            "class OrderTest {\n"
+            "    @Nested\n"
+            "    class CancelFlow {\n"
+            "        void test() {}\n"
+            "    }\n"
+            "    @Nested\n"
+            "    class CreateFlow {\n"
+            "        void test() {}\n"
+            "    }\n"
+            "}\n"
+        ),
     )
     index = ProjectIndex(tmp_path)
     create_hints = hints_for_cluster(index, ["ru.company.OrderTest$CreateFlow.test"], [])
@@ -110,19 +113,19 @@ def test_kotlin_backtick_and_display_name_methods_resolve(tmp_path: Path) -> Non
     _write(
         tmp_path,
         "src/test/kotlin/ru/company/OrderTest.kt",
-        "\n".join([
-            "package ru.company",
-            "",
-            "class OrderTest {",
-            "    @Test",
-            "    fun `create order returns 201`() {",
-            "        assertEquals(201, 201)",
-            "    }",
-            "",
-            '    @DisplayName("returns 201 for v1.5 order")',
-            "    fun returnsV15() {}",
-            "}",
-        ]) + "\n",
+        (
+            "package ru.company\n"
+            "\n"
+            "class OrderTest {\n"
+            "    @Test\n"
+            "    fun `create order returns 201`() {\n"
+            "        assertEquals(201, 201)\n"
+            "    }\n"
+            "\n"
+            '    @DisplayName("returns 201 for v1.5 order")\n'
+            "    fun returnsV15() {}\n"
+            "}\n"
+        ),
     )
     index = ProjectIndex(tmp_path)
     for full_name, expected_line in [
@@ -143,15 +146,15 @@ def test_flat_kotlin_package_dir_fallback_in_hints(tmp_path: Path) -> None:
     _write(
         tmp_path,
         "src/test/kotlin/OrderTest.kt",
-        "\n".join([
-            "package ru.company.orders",
-            "",
-            "class OrderTest {",
-            "    inner class CreateFlow {",
-            "        fun `create order returns 201`() {}",
-            "    }",
-            "}",
-        ]) + "\n",
+        (
+            "package ru.company.orders\n"
+            "\n"
+            "class OrderTest {\n"
+            "    inner class CreateFlow {\n"
+            "        fun `create order returns 201`() {}\n"
+            "    }\n"
+            "}\n"
+        ),
     )
     _write(
         tmp_path,
@@ -183,23 +186,23 @@ def test_one_hop_jvm_helpers_imports_same_package_and_skip_externals(tmp_path: P
     _write(
         tmp_path,
         "src/test/java/ru/company/orders/OrderTest.java",
-        "\n".join([
-            "package ru.company.orders;",
-            "import java.util.List;",
-            "import org.junit.jupiter.api.Test;",
-            "import ru.company.orders.steps.OrderSteps;",
-            "import static ru.company.orders.dto.OrderFactory.sampleOrder;",
-            "import ru.company.orders.wild.*;",
-            "",
-            "class OrderTest {",
-            "    @Test",
-            "    void createOrder() {",
-            "        OrderDto dto = sampleOrder();",
-            "        WildHelper.check(dto);",
-            "        OrderSteps.submit(dto);",
-            "    }",
-            "}",
-        ]) + "\n",
+        (
+            "package ru.company.orders;\n"
+            "import java.util.List;\n"
+            "import org.junit.jupiter.api.Test;\n"
+            "import ru.company.orders.steps.OrderSteps;\n"
+            "import static ru.company.orders.dto.OrderFactory.sampleOrder;\n"
+            "import ru.company.orders.wild.*;\n"
+            "\n"
+            "class OrderTest {\n"
+            "    @Test\n"
+            "    void createOrder() {\n"
+            "        OrderDto dto = sampleOrder();\n"
+            "        WildHelper.check(dto);\n"
+            "        OrderSteps.submit(dto);\n"
+            "    }\n"
+            "}\n"
+        ),
     )
     # 1-hop imported step (which itself imports a 2-hop file that must NOT be pulled)
     _write(
@@ -854,4 +857,83 @@ def test_js_import_scanner_handles_multiline_imports_and_many_exports_fast(tmp_p
     elapsed = time.monotonic() - started
     assert [h.path for h in hints] == ["e2e/big.spec.ts", "e2e/pages/orderPage.ts"]
     assert elapsed < 0.5
+
+
+def test_report_renders_multi_hunk_proposal_blocks_separately() -> None:
+    from alla_skill_lib import report as report_mod
+    from alla_skill_lib.analysis_format import parse_analysis
+
+    proposal = parse_proposal(
+        "РЕШЕНИЕ: исправить\n"
+        "ФАЙЛ: src/test/java/OrderTest.java:1\n"
+        "БЫЛО:\n"
+        "package ru.company;\n"
+        "СТАЛО:\n"
+        "package ru.company;\n"
+        "import java.time.Duration;\n"
+        "БЫЛО (строка 8):\n"
+        "        assertEquals(200, status);\n"
+        "СТАЛО:\n"
+        "        assertEquals(201, status);\n"
+        "ПОЧЕМУ: Контракт возвращает 201.\n"
+    )
+    analysis = parse_analysis(
+        "ЧТО СЛОМАЛОСЬ: Статус 201 вместо 200.\n"
+        "ПРИЧИНА: тест — устарело ожидание.\n"
+        "КАК ИСПРАВИТЬ:\n1. Ждать 201.\n"
+        "КОД: src/test/java/OrderTest.java:8\n"
+    )
+    problem = report_mod._Problem(
+        entry={"file_id": "01", "label": "expected 200", "member_count": 1},
+        analysis=analysis,
+        flagged=False,
+        proposal=proposal,
+        state="not_applied",
+        bucket=report_mod.AGENT,
+    )
+    rendered = "\n".join(report_mod._proposal_details([problem], {"01": proposal}))
+    assert "**Блок 1 — Было:**" in rendered
+    assert "**Блок 1 — Стало:**" in rendered
+    assert "**Блок 2 (строка 8) — Было:**" in rendered
+    assert "**Блок 2 — Стало:**" in rendered
+    assert "**Проверьте:**" in rendered
+
+
+def test_fix_fact_multi_hunk_round_trip(tmp_path: Path) -> None:
+    from alla_skill_lib.fix_facts import FixFact, FixStore, fact_id, proposal_text
+    from alla_skill_lib.proposals import ProposalHunk
+
+    hunks = (
+        ProposalHunk(["package ru.company;"], ["package ru.company;", "import java.time.Duration;"], 1),
+        ProposalHunk(["assertEquals(200, status);"], ["assertEquals(201, status);"], 8),
+    )
+    before = ["package ru.company;", "", "assertEquals(200, status);"]
+    after = ["package ru.company;", "import java.time.Duration;", "", "assertEquals(201, status);"]
+    fid = fact_id("v13:abc", "log:123", "src/test/java/OrderTest.java", 1, after)
+    fact = FixFact(
+        id=fid,
+        signature="v13:abc",
+        log_digest="log:123",
+        tests=["ru.company.OrderTest.create"],
+        file="src/test/java/OrderTest.java",
+        line=1,
+        before=before,
+        after=after,
+        launch_id=777,
+        date="2026-12-06",
+        hunks=hunks,
+    )
+    store = FixStore(tmp_path / "alla-kb")
+    store.save(fact)
+    loaded = store.get(fid)
+    assert loaded is not None
+    assert loaded.hunks == hunks
+    reparsed = parse_proposal(proposal_text(loaded))
+    assert reparsed.is_fix
+    assert len(reparsed.hunks) == 2
+    assert reparsed.hunks[0].line == 1
+    assert reparsed.hunks[1].line == 8
+    assert reparsed.hunks[1].before == ["assertEquals(200, status);"]
+    assert reparsed.hunks[1].after == ["assertEquals(201, status);"]
+
 

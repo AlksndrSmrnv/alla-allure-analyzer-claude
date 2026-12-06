@@ -130,8 +130,8 @@ SECTIONS = (
     (
         AGENT,
         "Агент может поправить сам",
-        "Дефект в самом автотесте, исправление понятно. Агент покажет изменения и "
-        "запишет их только после вашего «да».",
+        ("Дефект в самом автотесте, исправление понятно. Агент покажет изменения и "
+         "запишет их только после вашего «да»."),
     ),
     (
         MANUAL,
@@ -141,8 +141,8 @@ SECTIONS = (
     (
         ENVIRONMENT,
         "Стенд и тестовые данные",
-        "Тесты падают из-за стенда или данных — сначала проверьте окружение, "
-        "код автотестов, скорее всего, ни при чём.",
+        ("Тесты падают из-за стенда или данных — сначала проверьте окружение, "
+         "код автотестов, скорее всего, ни при чём."),
     ),
 )
 # Краткий разбор: значок раздела (срочность цветом).
@@ -665,8 +665,8 @@ def _summary_related(related: Related, run: dict[str, Any], separate: set[str]) 
     """
     sizes = {entry["file_id"]: int(entry["member_count"]) for entry in run["clusters"]}
     lines = [
-        "--- Объединённые проблемы (агент счёл одной причиной, сравнив разборы; пользователь "
-        "не подтверждал) ---",
+        ("--- Объединённые проблемы (агент счёл одной причиной, сравнив разборы; пользователь "
+         "не подтверждал) ---"),
         f"Проблем после объединения: {merged_count(run, related, separate)}",
     ]
     for group in related.groups[:MAX_SUMMARY_GROUPS]:
@@ -1256,8 +1256,8 @@ def _confirmed_lines(problem: _Problem) -> list[str]:
               CONFIRMED_SOURCES.get(str(confirmed.get("extension")),
                                     f"расширение {confirmed.get('extension')}"))
     when = f", {confirmed['confirmed']}" if confirmed.get("confirmed") else ""
-    lines = [f"- **Подтверждено инженером** ({source}{when}): "
-             f"{CATEGORY_LABELS[confirmed['category']]} — {_one_line(str(confirmed['cause']))}"]
+    lines = [(f"- **Подтверждено инженером** ({source}{when}): "
+              f"{CATEGORY_LABELS[confirmed['category']]} — {_one_line(str(confirmed['cause']))}")]
     lines += [f"   - {_one_line(str(row))}" for row in confirmed.get("details", [])]
     steps = [_one_line(str(step)) for step in confirmed.get("fix", []) if str(step).strip()]
     if steps:
@@ -1350,8 +1350,8 @@ def _brief_section(
 ) -> tuple[list[str], int, int]:
     units = [unit for fold in folds for unit in fold]
     size = sum(_size(unit) for unit in units)
-    lines = [f"### {BRIEF_SECTIONS[bucket]} {title} ({len(units)}) · "
-             f"{size} {_plural(size, 'тест', 'теста', 'тестов')}"]
+    lines = [(f"### {BRIEF_SECTIONS[bucket]} {title} ({len(units)}) · "
+              f"{size} {_plural(size, 'тест', 'теста', 'тестов')}")]
     shown = 0
     for index, fold in enumerate(folds):
         item = _brief_card(fold, tests, not_proposed, compact) if index else first
@@ -1812,8 +1812,8 @@ def _history_tags(problem: _Problem, *, compact: bool = False) -> list[str]:
         if compact:
             return [f"повторяется: {launches} {_plural(launches, 'прогон', 'прогона', 'прогонов')}"]
         return [
-            f"повторяется: уже была в {launches} "
-            f"{_plural(launches, 'другом прогоне', 'других прогонах', 'других прогонах')}"
+            (f"повторяется: уже была в {launches} "
+             f"{_plural(launches, 'другом прогоне', 'других прогонах', 'других прогонах')}")
         ]
     if problem.delta_status == "recurring" and problem.delta:
         launches = int(problem.delta.get("launches") or 1)
@@ -2117,12 +2117,34 @@ def _proposal_details(problems: list[_Problem], proposals: dict[str, Proposal]) 
             f"### Проблема {problem.number}: {proposal.location}{state}",
             f"**Почему:** {proposal.why}",
             "",
-            "**Было:**",
-            *_code_fence(proposal.before, lang),
-            "**Стало:**",
-            *_code_fence(proposal.after, lang),
-            *(f"**Проверьте:** {warning}" for warning in weakening_warnings(proposal.before, proposal.after)),
         ]
+        if len(proposal.hunks) > 1:
+            warnings: list[str] = []
+            for idx, hunk in enumerate(proposal.hunks, start=1):
+                loc_hint = f" (строка {hunk.line})" if hunk.line is not None else ""
+                lines += [
+                    f"**Блок {idx}{loc_hint} — Было:**",
+                    *_code_fence(hunk.before, lang),
+                    f"**Блок {idx} — Стало:**",
+                    *_code_fence(hunk.after, lang),
+                ]
+                for warning in weakening_warnings(hunk.before, hunk.after, file_path=proposal.file):
+                    if warning not in warnings:
+                        warnings.append(warning)
+            lines += [f"**Проверьте:** {warning}" for warning in warnings]
+        else:
+            lines += [
+                "**Было:**",
+                *_code_fence(proposal.before, lang),
+                "**Стало:**",
+                *_code_fence(proposal.after, lang),
+                *(
+                    f"**Проверьте:** {warning}"
+                    for warning in weakening_warnings(
+                        proposal.before, proposal.after, file_path=proposal.file
+                    )
+                ),
+            ]
     return lines
 
 

@@ -1109,6 +1109,32 @@ def test_mixed_group_found_check(tmp_path: Path, consistency: str, status: str) 
     assert CHECKS["mixed_group_found"](context(tmp_path, [], "E08"))["status"] == status
 
 
+def test_mixed_fixture_produces_single_merged_cluster_with_two_examples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E08 («mixed») должна собираться в один склеенный кластер с двумя примерами для модели."""
+    import asyncio
+
+    from alla_core.config import Settings
+    from alla_skill_lib.pipeline import collect_launch
+    from eval.cassette import replay
+    from skill_fixtures import allow_testops, use_memory_keyring
+
+    fixture = build_fixture("mixed")
+    use_memory_keyring(monkeypatch, "token")
+    settings = Settings.load(
+        project_root=allow_testops(
+            tmp_path, "https://testops.example", endpoint="https://testops.example"
+        ),
+        environ={"ALLURE_PROJECT_ID": "5"},
+    )
+    with replay(fixture):
+        data = asyncio.run(collect_launch(fixture.launch["id"], settings))
+    assert data.clustering is not None
+    cluster, = data.clustering.clusters
+    assert [ex.role for ex in cluster.examples] == ["typical", "different"]
+
+
 @pytest.mark.parametrize(("decision", "confirmed", "report", "written", "status"), [
     ("РАЗНЫЕ: 1, 2 — у 1 занят адрес ссылки, у 2 осталась папка", 0,
      "**Проблема 1** — \n**Проблема 2** — ", True, "pass"),
