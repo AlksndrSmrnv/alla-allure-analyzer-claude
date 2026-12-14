@@ -1,13 +1,13 @@
 # Опциональные рецепты на Python 3.8+ stdlib (для крупных прогонов и сверки)
 
-Эти короткие рецепты используют **только стандартную библиотеку Python 3.8+** (`base64`, `collections`, `datetime`, `hashlib`, `json`, `os`, `pathlib`, `re`, `sys`). Они **необязательны**: базовый рабочий процесс полностью работает без Python.
+Эти короткие рецепты используют **только стандартную библиотеку Python 3.8+** (`base64`, `collections`, `datetime`, `fnmatch`, `hashlib`, `json`, `os`, `pathlib`, `re`, `sys`). Они **необязательны**: базовый рабочий процесс полностью работает без Python.
 
 ## Правила использования рецептов
 
 - Запускай одноразово через shell, **только если Python 3.8+ доступен и разрешён хостом**.
 - **Никаких сохраняемых скриптов** внутри `alla-skills/` или репозитория автотестов.
 - **Никакой сети, установки пакетов и записи вне `alla-runs/<project>/<launch>/<run-id>/`**.
-- **Никакого `eval`/`exec`** над данными из TestOps; все рецепты проверяют на симлинки **и предков корня, и каждый сегмент пути** до `resolve()` и `mkdir()`, используют `os.path.commonpath` (Python 3.8+) и выполняют key-aware рекурсивное маскирование секретов во всех полях.
+- **Никакого `eval`/`exec`** над данными из TestOps; все рецепты проверяют на симлинки **и предков корня, и каждый сегмент пути** до `resolve()` и `mkdir()`, используют `os.path.commonpath` (Python 3.8+) и `open(..., "xb")` (`O_EXCL`), а также выполняют key-aware рекурсивное маскирование секретов во всех полях. *Граница гарантии:* статические проверки симлинков и `O_EXCL` защищают от предсуществующих симлинков и перезаписи в доверенном, эксклюзивно контролируемом `<run_dir>` (check-then-use; защита от конкурентной подмены директорий другим локальным процессом обеспечивается изоляцией окружения хоста).
 - Если Python недоступен или запрещён — используй **Fallback без Python** под каждым рецептом и честно отмечай `validation.*: "self_checked"`.
 
 ## Навигация по рецептам (читай только нужный раздел!)
@@ -16,559 +16,54 @@
 
 | Раздел | Когда нужен |
 |---|---|
-| Рецепт 1 | Крупный прогон (`>20` результатов) или сброшенные хостом spill-файлы страниц L0: дедупликация, связывание повторов и запись `inventory/summary.json` |
-| Рецепт 2 | Хост сбросил большой ответ MCP во временный spill-файл: безопасное ограниченное извлечение (одиночный результат `<expected_result_id>` или страница списка `--list`) |
+| Рецепт 1 | Крупный прогон (`>20` результатов) или сброшенные хостом spill-файлы страниц L0: дедупликация, связывание повторов, извлечение `launch_metadata`, сохранение очищенных `evidence/raw/<id>-L0.json` и запись `inventory/summary.json` |
+| Рецепт 2 | Хост сбросил большой ответ MCP во временный spill-файл: безопасное ограниченное извлечение (сводка + `evidence/raw/<id>-L1|L2|L3.json` + приоритетное сохранение вложений, `--attachment` drilldown, `--save-attachments` второй проход с манифестом `-saved-pass-N.json` или страница списка `--list`) |
 | Рецепт 3 | Шаг 6 (профили `workspace`/`isolated`): механическая проверка инвариантов `triage-result.json` и соседнего `manifest.json` |
 | Рецепт 4 | Крупный прогон (`>20` активных падений): предварительный бакетинг и стратифицированная выборка для `alla-cluster` |
 
 ---
 
-## Рецепт 1: Дедупликация страниц инвентаря, связывание повторов и детекция дрейфа
+## Рецепт 1: Дедупликация страниц инвентаря, связывание повторов, метаданные запуска и сохранение L0-улик
 
-**Аргументы:** `<run_dir> [full_launch|active_failures] [page_or_spill_file ...]` (по умолчанию `full_launch` и чтение `<run_dir>/inventory/raw-pages/*.json`)
+**Аргументы:** `<run_dir> [full_launch|active_failures] [--launch-id <id>] [--project-id <id>] [page_or_spill_file ...]` (по умолчанию `full_launch` и чтение `<run_dir>/inventory/raw-pages/*.json`; передавай `--launch-id` и `--project-id`, если известны, чтобы проверять идентичность метаданных запуска на L0)
 **Когда полезен:**
-- хост сбросил одну или несколько страниц L0 во временные spill-файлы — передай пути **всех собранных страниц** аргументами после `<scope>` (при явных аргументах `inventory/raw-pages/` не читается автоматически: в смешанном случае spill + inline временно сохрани inline-страницы и передай их вместе со spill-файлами, затем сверь `unique_results` с `pagination_ledger.unique_results` и удали временные копии; поддерживаются и чистый JSON TestOps, и обёртка MCP `{"content": [{"type": "text", "text": "..."}]}` с отказом на `isError: true`);
-- либо в прогоне >20 результатов без spill и сырые страницы MCP временно сохранены в gitignored `<run_dir>/inventory/raw-pages/*.json` (после того как Рецепт 1 записал очищенные `summary.json` и `active.json`, удали или санитизируй `raw-pages/`).
-**Выход:** `<run_dir>/inventory/summary.json`, `<run_dir>/fingerprints/active.json` (не-редактированный SHA-256 ключ для точного связывания повторов + усиленная key-aware рекурсивная редакция секретов на выходе, сравнение `same_as_final` по **всем** попыткам с защитой `errorCode` в JSON/экранированном JSON/XML).
+- хост сбросил одну или несколько страниц L0 во временные spill-файлы — передай пути **всех собранных страниц** аргументами после `<scope>` (при явных аргументах `inventory/raw-pages/` не читается автоматически: в смешанном случае spill + inline временно сохрани inline-страницы и передай их вместе со spill-файлами, затем сверь `unique_results` с `pagination_ledger.unique_results` и `raw_l0_evidence_complete == true` перед удалением временных неочищенных копий; поддерживаются и чистый JSON TestOps, и обёртка MCP `{"content": [{"type": "text", "text": "..."}]}` с отказом на `isError: true`);
+- либо в прогоне >20 результатов без spill и сырые страницы MCP временно сохранены в gitignored `<run_dir>/inventory/raw-pages/*.json` (удалять неочищенные `raw-pages/` разрешено **только** после проверки, что `raw_l0_evidence_complete == true` — нет ошибок записи, усечений L0 `raw_l0_truncated_ids` и неразрешённых конфликтов дублей `raw_l0_conflict_ids` — **и** `unique_results == pagination_ledger.unique_results`!).
+**Выход:** `<run_dir>/inventory/summary.json` (включая `launch_metadata`: `launch_name`, `launch_closed`, `launch_created_at`, `launch_created_at_source`, `earliest_collected_result_at`, `launch_revision`, `launch_revision_source`, `launch_revision_conflict`, `observed_launch_ids`, `observed_project_ids`, `launch_identity_conflict`, `project_identity_mismatch`, а также полные `raw_l0_writes_ok`, `raw_l0_evidence_complete`, `raw_l0_truncated_ids`, `raw_l0_conflict_ids`, `raw_l0_evidence_error_count`, `raw_l0_evidence_errors`), `<run_dir>/fingerprints/active.json` (с fallback `normalized_message` из `trace`, если `message` пуст) и `<run_dir>/evidence/raw/<result_id>-L0.json` для каждого активного падения (очищенные от секретов `message` ≤ 64 КБ и `trace` ≤ 256 КБ с сохранением начала и конца при усечении после редакции, чтобы трассировки `broken`-тестов не терялись после удаления `raw-pages/`).
 
 ```python
 import datetime, hashlib, json, os, pathlib, re, sys
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
-SENSITIVE_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|api[-_]?key|access[-_]?token|auth|credential|private[-_]?key|cookie)")
-SECRET_RES = (
-    (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"(https?://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED]"),
-)
-KV_SECRET_KEY_RE = re.compile(
-    r"(?i)(?:\\*\"|')?\b((?:proxy-)?authorization|(?:set-)?cookie|password|passwd|secret|api[-_]?key|access[-_]?token|token|credential|auth)\b(?:\\*\"|')?\s*[:=]\s*"
-)
-FULL_LINE_KEYS = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
-
-def redact_kv_values(text):
-    out, pos, n = [], 0, len(text)
-    for m in KV_SECRET_KEY_RE.finditer(text):
-        if m.start() < pos:
-            continue
-        key = m.group(1).lower()
-        val_start = m.end()
-        out.append(text[pos:val_start])
-        if val_start >= n:
-            pos = n
-            break
-        ch = text[val_start]
-        if ch == "[":
-            depth, i, in_q, esc = 0, val_start, None, False
-            while i < n and text[i] not in "\r\n":
-                c = text[i]
-                if in_q:
-                    if esc:
-                        esc = False
-                    elif c == "\\":
-                        esc = True
-                    elif c == in_q:
-                        in_q = None
-                else:
-                    if c in ('"', "'"):
-                        in_q = c
-                    elif c == "[":
-                        depth += 1
-                    elif c == "]":
-                        depth -= 1
-                        if depth == 0:
-                            i += 1
-                            break
-                i += 1
-            out.append('["[REDACTED]"]')
-            pos = i
-        elif ch in ("\\", '"'):
-            bs = 0
-            while val_start + bs < n and text[val_start + bs] == "\\":
-                bs += 1
-            if val_start + bs < n and text[val_start + bs] == '"':
-                q_tok = "\\" * bs + '"'
-                i = val_start + bs + 1
-                while i < n and text[i] not in "\r\n":
-                    if text[i] == "\\":
-                        run = 0
-                        while i + run < n and text[i + run] == "\\":
-                            run += 1
-                        if i + run < n and text[i + run] == '"':
-                            if (bs == 0 and run % 2 == 0) or (bs > 0 and run == bs):
-                                i += run + 1
-                                break
-                            i += run + 1
-                            continue
-                        i += run
-                        continue
-                    if text[i] == '"' and bs == 0:
-                        i += 1
-                        break
-                    i += 1
-                out.append(f"{q_tok}[REDACTED]{q_tok}")
-                pos = i
-            else:
-                i = val_start
-                stop = "\r\n" if key in FULL_LINE_KEYS else " \t\r\n\"',;}]"
-                while i < n and text[i] not in stop:
-                    i += 1
-                out.append("[REDACTED]")
-                pos = i
-        elif ch == "'":
-            i = val_start + 1
-            while i < n and text[i] not in "\r\n":
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == "'":
-                    i += 1
-                    break
-                i += 1
-            out.append("'[REDACTED]'")
-            pos = i
-        else:
-            i = val_start
-            stop = "\r\n" if key in FULL_LINE_KEYS else " \t\r\n\"',;}]"
-            while i < n and text[i] not in stop:
-                i += 1
-            out.append("[REDACTED]")
-            pos = i
-    out.append(text[pos:])
-    return "".join(out)
-ERR_CODE_PROTECT_RE = re.compile(
-    r"(?i)("
-    r"(?:\\\"|\")?[a-z_]*(?:error|err|fault)_?code(?:\\\"|\")?\s*[:=]\s*(?:\\\"|\"|')?-?\d+(?:\\\"|\"|')?"
-    r"|<(?:[a-z0-9_.-]+:)?[a-z_]*(?:error|err|fault)_?code>\s*-?\d+\s*</"
-    r"|\b(?:code|status)\s*[:=]\s*(?:\\\"|\"|')?-?\d+(?:\\\"|\"|')?"
-    r"|\b(?:ora-|bea-|amq)\d+[a-z]?"
-    r")"
-)
 MAX_PAGE_BYTES = 20 * 1024 * 1024
-
-def within_root(trusted_root, target):
-    return os.path.commonpath([str(trusted_root), str(target.resolve())]) == str(trusted_root)
-
-def check_ancestors_no_symlink(raw_path):
-    p = pathlib.Path(os.path.abspath(str(raw_path)))
-    for anc in (p, *p.parents):
-        if str(anc) in SYSTEM_SYMLINKS:
-            continue
-        if anc.is_symlink():
-            raise ValueError(f"Symlink ancestor rejected: {anc}")
-    return p
-
-def open_trusted_dir(raw_path):
-    p = check_ancestors_no_symlink(raw_path)
-    if not p.is_dir():
-        raise ValueError(f"Untrusted directory: {raw_path}")
-    return p.resolve()
-
-def ensure_safe_subpath(trusted_root, *parts, create_dirs=False):
-    cur = trusted_root
-    for idx, part in enumerate(parts):
-        if part in ("", ".", "..") or "/" in part or "\\" in part:
-            raise ValueError(f"Unsafe path segment: {part!r}")
-        cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(f"Symlink rejected: {cur}")
-        if not within_root(trusted_root, cur):
-            raise ValueError(f"Path escapes trusted root: {cur}")
-        is_last = idx == len(parts) - 1
-        if create_dirs and not is_last and not cur.exists():
-            cur.mkdir()
-        if cur.exists() and not within_root(trusted_root, cur):
-            raise ValueError(f"Path escapes trusted root: {cur}")
-    if not within_root(trusted_root, cur.parent):
-        raise ValueError(f"Parent escapes trusted root: {cur.parent}")
-    return cur
-
-def redact(text):
-    if not isinstance(text, str):
-        return text
-    text = redact_kv_values(text)
-    for rx, rep in SECRET_RES:
-        text = rx.sub(rep, text)
-    return text
-
-def redact_obj(obj):
-    if isinstance(obj, dict):
-        return {str(k): ("[REDACTED]" if SENSITIVE_KEY_RE.search(str(k)) else redact_obj(v)) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [redact_obj(x) for x in obj]
-    if isinstance(obj, str):
-        return redact(obj)
-    return obj
-
-def safe_id(val):
-    if type(val) is not int and not isinstance(val, str):
-        raise ValueError(f"Unsafe result_id type: {type(val).__name__}")
-    s = str(val)
-    if s in (".", "..") or not SAFE_ID_RE.fullmatch(s):
-        raise ValueError(f"Unsafe result_id: {s!r}")
-    return s
-
-def to_iso(ts):
-    if isinstance(ts, (int, float)) and ts > 0:
-        sec = ts / 1000.0 if ts > 1e11 else float(ts)
-        return datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if isinstance(ts, str) and ts.strip():
-        return ts.strip()
-    return None
-
-def sort_key(r):
-    ts = r.get("createdDate")
-    if isinstance(ts, (int, float)):
-        t_key = (0, float(ts), "")
-    elif isinstance(ts, str):
-        t_key = (1, 0.0, ts)
-    else:
-        t_key = (2, 0.0, "")
-    rid = str(r.get("id", ""))
-    id_key = (0, int(rid), "") if rid.isdigit() else (1, 0, rid)
-    return (t_key, id_key)
-
-def norm_err(r):
-    sd = r.get("statusDetails") if isinstance(r.get("statusDetails"), dict) else {}
-    raw = sd.get("message") or r.get("message") or sd.get("trace") or r.get("trace") or ""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    lines = [ln for ln in raw.splitlines()[:20] if not re.match(r"^\s*(at\s+|File\s+\")", ln)]
-    txt = "\n".join(lines).lower()
-    protected = []
-    def _save(m):
-        protected.append(m.group(0))
-        return f"__errcode_{len(protected) - 1}__"
-    txt = ERR_CODE_PROTECT_RE.sub(_save, txt)
-    txt = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "<uuid>", txt)
-    txt = re.sub(r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?z?", "<ts>", txt)
-    txt = re.sub(r"\b(?:http-nio-\d+-exec-\d+|worker-\d+|thread-\d+|default task-\d+)\b", "<thread>", txt)
-    txt = re.sub(r"\b\d{6,}\b", "<num>", txt)
-    for idx, orig in enumerate(protected):
-        txt = txt.replace(f"__errcode_{idx}__", orig)
-    txt = re.sub(r"\s+", " ", txt).strip()
-    return txt or None
-
-def raw_kv_hash(obj):
-    pairs = []
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            pairs.append((str(k), json.dumps(v, ensure_ascii=False, sort_keys=True)))
-    elif isinstance(obj, list):
-        for entry in obj:
-            if isinstance(entry, dict) and not entry.get("excluded") and entry.get("name") is not None:
-                pairs.append((str(entry["name"]), json.dumps(entry.get("value", ""), ensure_ascii=False, sort_keys=True)))
-    pairs.sort()
-    return hashlib.sha256(json.dumps(pairs, ensure_ascii=False).encode("utf-8")).hexdigest()
-
-def kv_dict_redacted(obj):
-    out = {}
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            ks = str(k)
-            val = "[REDACTED]" if SENSITIVE_KEY_RE.search(ks) else redact_obj(v)
-            out[ks] = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-    elif isinstance(obj, list):
-        for entry in obj:
-            if isinstance(entry, dict) and not entry.get("excluded") and entry.get("name") is not None:
-                ks = str(entry["name"])
-                val = "[REDACTED]" if SENSITIVE_KEY_RE.search(ks) else redact_obj(entry.get("value", ""))
-                out[ks] = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-    return out
-
-def unwrap_mcp_payload(obj):
-    if isinstance(obj, str):
-        try:
-            return unwrap_mcp_payload(json.loads(obj))
-        except Exception as exc:
-            raise ValueError(f"Malformed JSON string payload: {exc}")
-    if isinstance(obj, dict):
-        if obj.get("isError") is True:
-            raise ValueError("MCP tool response has isError=true")
-        if "error" in obj and obj["error"] is not None and "content" not in obj and "items" not in obj and "results" not in obj:
-            raise ValueError(f"MCP JSON-RPC error envelope: {redact(str(obj['error']))[:120]}")
-        if isinstance(obj.get("result"), dict) and "content" not in obj:
-            return unwrap_mcp_payload(obj["result"])
-        if isinstance(obj.get("content"), list) and obj["content"] and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj["content"]):
-            joined = "\n".join(x["text"] for x in obj["content"]).strip()
-            try:
-                return unwrap_mcp_payload(json.loads(joined))
-            except Exception as exc:
-                raise ValueError(f"Malformed MCP text content payload: {exc}")
-    if isinstance(obj, list) and obj and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj):
-        joined = "\n".join(x["text"] for x in obj).strip()
-        try:
-            return unwrap_mcp_payload(json.loads(joined))
-        except Exception as exc:
-            raise ValueError(f"Malformed MCP text list payload: {exc}")
-    return obj
-
-trusted_root = open_trusted_dir(sys.argv[1])
-scope_mode = sys.argv[2] if len(sys.argv) > 2 else "full_launch"
-if scope_mode not in ("full_launch", "active_failures"):
-    raise SystemExit(f"Unsupported scope_mode: {scope_mode}")
-
-if len(sys.argv) > 3:
-    page_files = []
-    for raw_arg in sys.argv[3:]:
-        fp = check_ancestors_no_symlink(raw_arg)
-        if not fp.is_file() or fp.stat().st_size > MAX_PAGE_BYTES:
-            raise SystemExit(f"Unsafe or oversized page/spill file: {raw_arg}")
-        page_files.append(fp)
-else:
-    raw_dir = ensure_safe_subpath(trusted_root, "inventory", "raw-pages", create_dirs=False)
-    if not raw_dir.is_dir():
-        raise SystemExit("inventory/raw-pages directory not found (or pass explicit spill file paths as argv[3:])")
-    page_files = []
-    for p in sorted(raw_dir.glob("*.json")):
-        ensure_safe_subpath(trusted_root, "inventory", "raw-pages", p.name)
-        if not p.is_file() or p.stat().st_size > MAX_PAGE_BYTES:
-            raise SystemExit(f"Unsafe or oversized page file: {p.name}")
-        page_files.append(p)
-
-if not page_files:
-    raise SystemExit("No inventory page files found")
-
-seen, dups, drift_conflicts = {}, 0, []
-for p in page_files:
-    payload = unwrap_mcp_payload(json.loads(p.read_text(encoding="utf-8")))
-    if isinstance(payload, list):
-        items = payload
-    elif isinstance(payload, dict):
-        items = next((payload[k] for k in ("content", "items", "results", "data") if isinstance(payload.get(k), list)), None)
-        if items is None:
-            raise SystemExit(f"Malformed page envelope in {p.name}: no list field found")
-    else:
-        raise SystemExit(f"Malformed page payload in {p.name}")
-    for item in items:
-        if not isinstance(item, dict) or item.get("id") is None:
-            raise SystemExit(f"Malformed result entry in {p.name}")
-        rid = safe_id(item["id"])
-        if rid in seen:
-            dups += 1
-            prev = seen[rid]
-            if (prev.get("status"), bool(prev.get("hidden")), bool(prev.get("muted"))) != (
-                item.get("status"), bool(item.get("hidden")), bool(item.get("muted"))
-            ):
-                drift_conflicts.append(rid)
-                seen[rid] = item
-            continue
-        seen[rid] = item
-
-def attempt_key(r):
-    if r.get("historyId"):
-        return ("historyId", str(r["historyId"]))
-    if r.get("historyKey"):
-        return ("historyKey", str(r["historyKey"]))
-    tc, params, env = r.get("testCaseId"), r.get("parameters"), r.get("environment")
-    if tc is not None and isinstance(params, (list, dict)) and isinstance(env, (list, dict)):
-        return ("testCaseId+parameters+environment", (str(tc), raw_kv_hash(params), raw_kv_hash(env)))
-    return None
-
-finals = [r for r in seen.values() if not r.get("hidden")]
-hiddens = [r for r in seen.values() if r.get("hidden")]
-
-index = {}
-for r in finals:
-    if r.get("historyId"):
-        index.setdefault(("historyId", str(r["historyId"])), []).append(r)
-    if r.get("historyKey"):
-        index.setdefault(("historyKey", str(r["historyKey"])), []).append(r)
-    tc, params, env = r.get("testCaseId"), r.get("parameters"), r.get("environment")
-    if tc is not None and isinstance(params, (list, dict)) and isinstance(env, (list, dict)):
-        k = ("testCaseId+parameters+environment", (str(tc), raw_kv_hash(params), raw_kv_hash(env)))
-        index.setdefault(k, []).append(r)
-
-linked_by_final = {}
-unlinked = {"no_key": 0, "no_final": 0, "ambiguous": 0}
-for h in sorted(hiddens, key=sort_key):
-    k = attempt_key(h)
-    if not k:
-        unlinked["no_key"] += 1
-        continue
-    targets = index.get(k, [])
-    if not targets:
-        unlinked["no_final"] += 1
-    elif len(targets) > 1:
-        unlinked["ambiguous"] += 1
-    else:
-        linked_by_final.setdefault(safe_id(targets[0]["id"]), []).append((k[0], h))
-
-active, muted, passed_after_retry = [], [], []
-counts = {
-    "passed": 0 if scope_mode == "full_launch" else None,
-    "skipped": 0 if scope_mode == "full_launch" else None,
-    "muted": 0,
-    "hidden": len(hiddens) if scope_mode == "full_launch" else None,
-    "passed_after_retry_count": 0 if scope_mode == "full_launch" else None,
-    "active_failures": 0,
-}
-
-for r in sorted(finals, key=sort_key):
-    rid = safe_id(r["id"])
-    st = str(r.get("status") or "").lower()
-    atts = linked_by_final.get(rid, [])
-    failed_atts = [h for _, h in atts if str(h.get("status") or "").lower() in ("failed", "broken")]
-    if st == "passed":
-        if counts["passed"] is not None:
-            counts["passed"] += 1
-        if failed_atts:
-            raw_m = ((failed_atts[-1].get("statusDetails") or {}).get("message") or "")
-            first_ln = (redact(raw_m).splitlines()[0][:240]) if isinstance(raw_m, str) and raw_m.strip() else None
-            passed_after_retry.append({
-                "result_id": rid,
-                "test_case_id": safe_id(r["testCaseId"]) if r.get("testCaseId") is not None else None,
-                "name": redact(str(r.get("name") or rid)),
-                "failed_attempts": len(failed_atts),
-                "sample_error": first_ln,
-            })
-            if counts["passed_after_retry_count"] is not None:
-                counts["passed_after_retry_count"] += 1
-    elif st in ("failed", "broken"):
-        if r.get("muted"):
-            counts["muted"] += 1
-            muted.append({"result_id": rid, "name": redact(str(r.get("name") or rid)), "status": st})
-        else:
-            counts["active_failures"] += 1
-            msg = (r.get("statusDetails") or {}).get("message") or r.get("message")
-            final_norm = norm_err(r)
-            all_comp, diff_errors, recent_attempts = [], [], []
-            total_atts = len(atts)
-            for idx_a, (_, h) in enumerate(atts):
-                h_norm = norm_err(h)
-                same = (h_norm == final_norm) if (h_norm and final_norm) else None
-                all_comp.append(same)
-                h_msg = (h.get("statusDetails") or {}).get("message") or h.get("message") or ""
-                first_ln = (redact(h_msg).splitlines()[0][:240]) if isinstance(h_msg, str) and h_msg.strip() else None
-                if same is False and first_ln and first_ln not in diff_errors:
-                    diff_errors.append(first_ln)
-                if idx_a >= total_atts - 5:
-                    recent_attempts.append({
-                        "result_id": safe_id(h["id"]),
-                        "status": str(h.get("status") or "unknown").lower(),
-                        "created_at": to_iso(h.get("createdDate")),
-                        "message_first_line": first_ln,
-                        "same_as_final": same,
-                    })
-            if any(x is False for x in all_comp):
-                overall_same = False
-            elif all_comp and all(x is True for x in all_comp):
-                overall_same = True
-            else:
-                overall_same = None
-            dur = r.get("duration")
-            active.append({
-                "result_id": rid,
-                "test_case_id": safe_id(r["testCaseId"]) if r.get("testCaseId") is not None else None,
-                "name": redact(str(r.get("name") or rid)),
-                "full_name": redact(r.get("fullName")) if isinstance(r.get("fullName"), str) else None,
-                "status": st,
-                "created_at": to_iso(r.get("createdDate")),
-                "duration_ms": int(dur) if isinstance(dur, int) and dur >= 0 else None,
-                "parameters": kv_dict_redacted(r.get("parameters")),
-                "environment": kv_dict_redacted(r.get("environment")),
-                "phase": "unknown",
-                "normalized_message": redact(msg)[:500] if isinstance(msg, str) else None,
-                "retries": {
-                    "linked_by": atts[-1][0] if atts else None,
-                    "hidden_attempts_count": total_atts,
-                    "attempts_omitted": max(0, total_atts - 5),
-                    "same_as_final": overall_same,
-                    "different_attempt_errors": diff_errors[:5],
-                    "recent_attempts": recent_attempts,
-                },
-                "acquisition_level": "L0",
-                "acquisition_state": "partial",
-                "evidence_ids": [],
-            })
-    else:
-        if counts["skipped"] is not None:
-            counts["skipped"] += 1
-
-fp_file = ensure_safe_subpath(trusted_root, "fingerprints", "active.json", create_dirs=True)
-fp_file.write_text(json.dumps(active, ensure_ascii=False, indent=2), encoding="utf-8")
-summary = {
-    "collection_scope": scope_mode,
-    "unique_results": len(seen),
-    "duplicates_skipped": dups,
-    "conflicting_duplicates": len(drift_conflicts),
-    "drift_conflict_ids": sorted(set(drift_conflicts)),
-    "counts": counts,
-    "unlinked_hidden": unlinked,
-    "active_result_ids": [a["result_id"] for a in active],
-    "passed_after_retry": passed_after_retry,
-    "muted_failures": muted,
-}
-sum_file = ensure_safe_subpath(trusted_root, "inventory", "summary.json", create_dirs=True)
-sum_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-print(json.dumps({"scope": scope_mode, "unique": len(seen), "dups": dups, "conflicting_duplicates": len(drift_conflicts), "counts": counts, "unlinked_hidden": unlinked}, ensure_ascii=False))
-```
-
-**Fallback без Python:** дедуплицируй результаты по `result.id` прямо в леджере пагинации и раскладывай на `active` / `muted` / `hidden` / `passed_after_retry` вручную батчами по 10–20 записей.
-
----
-
-## Рецепт 2: Безопасное извлечение из большого / spilled JSON ответа MCP (одиночный результат, выбранное вложение или страница списка)
-
-**Аргументы:**
-- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json> <run_dir_or_dash> <expected_result_id> [comma_corr_keys]` *(сводка ≤ 8192 байт UTF-8; при передаче `<run_dir>` автоматически сохраняет очищенные от секретов текстовые вложения в `evidence/attachments/<expected_result_id>/` и скриншоты в `evidence/screenshots/<expected_result_id>/`)*
-- Выбранное текстовое вложение (`L3` drilldown, строго read-only — на диск ничего не пишет): `<spill_json> <run_dir_or_dash> <expected_result_id> --attachment <att_id_or_name> [offset_chars] [limit_chars] [search_query]` *(работает по префиксу до 10 МБ UTF-8, выдаёт очищенный от секретов фрагмент или совпадения поиска ≤ 16384 байт UTF-8; в режиме поиска `char_offset` — 0-индекс начала совпавшей строки, выдаётся не более одной записи на совпавшую строку; бинарные вложения, `data:` URI с бинарным base64 и картинки отклоняются с явной ошибкой без дампа base64)*
-- Страница списка (`L0` list-режим): `<spill_json> <run_dir_or_dash> [--list]` *(аргумент 3 опущен или равен `--list` — возвращает компактную очищенную сводку страницы и метаданные пагинации ≤ 4096 байт; для полной сборки `inventory/summary.json` передай этот же spill-файл напрямую в Рецепт 1)*
-*(передай `-` вместо `<run_dir>` в read-only профиле `minimal` — файлы и скриншоты на диск не пишутся!)*
-
-**Безопасность и гарантии:**
-- проверка всех предков (кроме системных `/tmp`, `/var`, `/etc`) и каждого сегмента пути на симлинки **до** `resolve()` и `mkdir()`;
-- уникальные пути скриншотов `evidence/screenshots/<expected_id>/shot-N.<ext>` без перезаписи, проверка магических байтов (`PNG`/`JPEG`/`GIF`/`WEBP`); *ограничение конфиденциальности: бинарные пиксели скриншотов не могут быть отредактированы регулярными выражениями — не шарь `alla-runs/` наружу без ревью, если на экране возможны секреты/ПДн*;
-- редактирование секретов (включая многострочные и оборванные PEM-блоки, многострочные массивы и вложенные объекты под чувствительными ключами, `*_token`/`*_secret`/`*_password`/`api_key`/`private_key` и схемы `token=Bearer ...`) выполняется по **целому** логическому тексту **до** разбиения на строки, поиска, сохранения на диск и вывода;
-- автоматическое сохранение очищенных текстовых вложений в `evidence/attachments/<expected_id>/att-N-<slug>.txt` (без перезаписи и симлинков, до 20 вложений и 25 МБ суммарно, каждый файл строго ≤ 10 МБ UTF-8 **после** редактирования, с флагом `saved_truncated` при обрезке) и каталог `all_attachments` (до 30 записей с `attachment_id`, `name`, `kind`, `size_bytes`, `saved_to`; может урезаться под бюджет 8192 байт с `truncated: true`, не вытесняя приоритетные ошибки); для JSON-массивов `log_extracts` форматирует элементы компактно — дословные цитаты для `evidence/<EID>.json` бери из сохранённого файла или среза `--attachment`;
-- разбор корневого `scenario` + `fixtures` с **независимым** сохранением `failed_step_message` / `failed_step_trace` (даже если есть result-level сообщение!), `failed_step_attachment_ids` и редактированных `secondary_failures`;
-- классификация вложений по байтовому лимиту (10 МБ UTF-8), разделение границ событий для JSON-массивов, запрет 1-hop расширения на неоднозначных многооперационных строках, значения корреляции длиной 1–256 символов, **приоритет отбора и сжатия строк `ERROR`/ненулевой бизнес-`*Code` (`statusCode`, `bankErrorCode`, `resultCode` и т.д.)/непустой `*errorMessage`/`HTTP 4xx–5xx` > `WARN` > `INFO`** (без ложных срабатываний на `statusCode: 200`/`errorCode: 0`/`errorMessage: null`), непустая fallback-выдержка (первые 4 + последние 4 непустые строки с `fallback_excerpt: true`, включая непустой ответ вроде `[]`) для `own_attachment` без явных маркеров ошибки и **центрированное окно 600 символов** вокруг совпадения ошибки/бизнес-кода на длинных строках логов пода;
-- кросс-платформенно (и для LF, и для CRLF) гарантированно **валидный JSON** (включая очистку одиноких UTF-16 суррогатов) в пределах бюджета режима (`≤ 8192` байт для сводки результата, `≤ 16384` байт для `--attachment`, `≤ 4096` байт для `--list`) с логарифмическим усечением списков и точным флагом `truncated` на любую потерю данных.
-
-```python
-import base64, json, os, pathlib, re, sys
-
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
-MAX_SPILL_BYTES = 50 * 1024 * 1024
-MAX_CLASSIFY_BYTES = 10 * 1024 * 1024
-MAX_LIST_STDOUT_BYTES = 4096
-MAX_STDOUT_BYTES = 8192
-MAX_ATT_STDOUT_BYTES = 16384
-MAX_LINE_CHARS = 600
-MAX_LOG_EXTRACTS = 6
-MAX_SAVED_TEXT_ATTS = 20
-MAX_TOTAL_SAVED_TEXT_BYTES = 25 * 1024 * 1024
-MAX_CATALOG_ATTS = 30
-LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+MAX_RAW_MSG_BYTES = 64 * 1024
+MAX_RAW_TRACE_BYTES = 256 * 1024
+MAX_RAW_PRE_REDACT_BYTES = 1024 * 1024
+MAX_TOTAL_RAW_L0_BYTES = 50 * 1024 * 1024
 U_WORD_ESC_RE = re.compile(r"(\\+)u00([2-7][0-9a-fA-F])")
-IMG_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
-IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
-BIN_MIMES = frozenset({
-    "application/pdf", "application/zip", "application/x-zip-compressed", "application/gzip", "application/x-gzip",
-    "application/octet-stream", "application/x-tar",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-})
-BIN_EXTS = (".pdf", ".zip", ".gz", ".tar", ".bin", ".exe", ".dll", ".so", ".mp4", ".webm", ".avi", ".mov", ".mp3", ".wav", ".xlsx", ".docx", ".pptx", ".bmp", ".ico")
-B64_BIN_PREFIXES = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR", "JVBERi0", "UEsDB", "UEsFB", "UEsHC", "H4sI")
-DATA_URI_SVG_RE = re.compile(r"^\s*data:image/svg\+xml\b", re.I)
-DATA_URI_B64_RE = re.compile(r"^\s*data:([^,\r\n]{0,160});base64,([\s\S]*)", re.I)
-BIN_MIME_HINT_RE = re.compile(r"(?:^(?:image|video|audio)/|pdf|zip|gzip|octet-stream|tar|compressed|rar|7z|spreadsheet|wordprocessing|presentation)", re.I)
 JSON_STR_END_RE = re.compile(r'\\*"\s*(?:[}\]]|,\s*(?:\\*"|[\{\[]))')
 JSON_KEY_LINE_RE = re.compile(r'(?:\\*")[^"\r\n]{1,120}(?:\\*")\s*:')
+SENSITIVE_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|api[-_]?key|access[-_]?token|auth|credential|private[-_]?key|cookie)")
+REV_KEY_RE = re.compile(r"^(?:git[._-]?(?:commit|sha|rev(?:ision)?)|commit(?:[._-]?sha)?|vcs[._-]?rev(?:ision)?|build[._-]?rev(?:ision)?|ci[._-]?commit[._-]?sha|revision)$", re.I)
+REV_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{3,63}$")
 SECRET_RES = (
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), "[REDACTED]"),
     (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"(https?://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
+    (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]+\Z"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://[^/\s:@]*:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
+    (re.compile(r"(?i)(https?://[^/\s:@]+:)(?![0-9]{1,5}\Z)[^/\s@]+\Z"), r"\1[REDACTED]"),
 )
 KV_SECRET_KEY_RE = re.compile(
     r"(?i)("
-    r"(?:authorization|cookie|password|passwd|secret|credentials?|private[-_]?key|api[-_]?key|token)"
-    r"|(?<![A-Za-z0-9_-])auth(?:[-_](?:header|value|data|key|secret|token|pass(?:word)?|cred(?:ential)?s?))?"
+    r"(?:authorization|cookie|password|passwd|secret|credentials?|private[-_]?key|api[-_]?key|token)[A-Za-z0-9_-]{0,32}"
+    r"|(?<![A-Za-z0-9])auth(?:[-_]?(?:header|value|data|key|secret|token|pass(?:word)?|cred(?:ential)?s?))?"
     r")(?![A-Za-z0-9_-])(?:\\{0,8}[\"'])?[ \t]*[:=][ \t]*"
 )
+KV_NEXT_PAIR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*(?::|=(?!=).)")
+YAML_KEY_LINE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*:(?:[ \t\r\n]|$)")
+YAML_BLOCK_RE = re.compile(r"^[|>][+-]?\d*[+-]?$")
 FULL_LINE_KEYS = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
 AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "apikey", "api-key", "oauth", "ntlm", "negotiate", "bot", "key", "aws4-hmac-sha256"})
 
@@ -577,48 +72,123 @@ def clean_utf8(text):
         return ""
     return text.encode("utf-8", errors="replace").decode("utf-8")
 
+def cap_utf8_text(s, max_bytes):
+    s = clean_utf8(s)
+    if len(s) <= max_bytes // 4:
+        return s, False
+    b = s.encode("utf-8")
+    if len(b) <= max_bytes:
+        return s, False
+    return b[:max_bytes].decode("utf-8", errors="ignore"), True
+
+def cap_utf8_head_tail(s, max_bytes):
+    s = clean_utf8(s)
+    if len(s) <= max_bytes // 4:
+        return s, False
+    b = s.encode("utf-8")
+    if len(b) <= max_bytes:
+        return s, False
+    marker = b"\n...[TRUNCATED]...\n"
+    if max_bytes <= len(marker) + 32:
+        return b[:max_bytes].decode("utf-8", errors="ignore"), True
+    half = (max_bytes - len(marker)) // 2
+    head = b[:half].decode("utf-8", errors="ignore")
+    tail = b[-half:].decode("utf-8", errors="ignore")
+    return head + "\n...[TRUNCATED]...\n" + tail, True
+
 def _decode_u_word(m):
     ch = chr(int(m.group(2), 16))
     return ch if (ch.isalnum() or ch in "_-") else m.group(0)
 
 def _scan_quoted_val(text, start, n):
     ch = text[start]
+    scan_lim = min(n, start + 65536)
     if ch == "'":
         i = start + 1
-        while i < n and text[i] not in "\r\n":
-            if text[i] == "\\" and i + 1 < n:
+        first_eol = None
+        while i < scan_lim:
+            c = text[i]
+            if c in "\r\n":
+                if first_eol is None:
+                    first_eol = i
+                i += 2 if text[i : i + 2] == "\r\n" else 1
+                k = i
+                while k < scan_lim and text[k] in " \t":
+                    k += 1
+                if k < scan_lim and JSON_KEY_LINE_RE.match(text, k):
+                    return first_eol, "'[REDACTED]'"
+                continue
+            if c == "\\" and i + 1 < scan_lim:
                 i += 2
                 continue
-            if text[i] == "'":
-                i += 1
-                break
+            if c == "'":
+                return i + 1, "'[REDACTED]'"
             i += 1
-        return i, "'[REDACTED]'"
+        return (first_eol if first_eol is not None else i), "'[REDACTED]'"
     bs = 0
     while start + bs < n and text[start + bs] == "\\":
         bs += 1
     if start + bs < n and text[start + bs] == '"':
         q_tok = "\\" * bs + '"'
         i = start + bs + 1
-        while i < n and text[i] not in "\r\n":
-            if text[i] == "\\":
+        first_eol = None
+        while i < scan_lim:
+            c = text[i]
+            if c in "\r\n":
+                if first_eol is None:
+                    first_eol = i
+                i += 2 if text[i : i + 2] == "\r\n" else 1
+                k = i
+                while k < scan_lim and text[k] in " \t":
+                    k += 1
+                if bs == 0 and k < scan_lim and JSON_KEY_LINE_RE.match(text, k):
+                    return first_eol, f"{q_tok}[REDACTED]{q_tok}"
+                continue
+            if c == "\\":
                 run = 0
-                while i + run < n and text[i + run] == "\\":
+                while i + run < scan_lim and text[i + run] == "\\":
                     run += 1
-                if i + run < n and text[i + run] == '"':
+                if i + run < scan_lim and text[i + run] == '"':
                     if (bs == 0 and run % 2 == 0) or (bs > 0 and run == bs):
-                        i += run + 1
-                        break
+                        return i + run + 1, f"{q_tok}[REDACTED]{q_tok}"
                     i += run + 1
                     continue
                 i += run
                 continue
-            if text[i] == '"' and bs == 0:
-                i += 1
-                break
+            if c == '"' and bs == 0:
+                return i + 1, f"{q_tok}[REDACTED]{q_tok}"
             i += 1
-        return i, f"{q_tok}[REDACTED]{q_tok}"
+        return (first_eol if first_eol is not None else i), f"{q_tok}[REDACTED]{q_tok}"
     return None, None
+
+def _consume_indented_block(text, start_pos, n, base_indent, allow_keys=False):
+    last_end = start_pos
+    scan = start_pos
+    while scan < n:
+        if text[scan : scan + 2] == "\r\n":
+            nl_end = scan + 2
+        elif text[scan] in "\r\n":
+            nl_end = scan + 1
+        else:
+            break
+        k = nl_end
+        while k < n and text[k] in " \t":
+            k += 1
+        ind = k - nl_end
+        if k >= n or text[k] in "\r\n":
+            scan = k
+            continue
+        if ind <= base_indent:
+            break
+        if (not allow_keys) and (
+            text[k] in "{}[]" or JSON_KEY_LINE_RE.match(text, k) or YAML_KEY_LINE_RE.match(text, k)
+        ):
+            break
+        while k < n and text[k] not in "\r\n":
+            k += 1
+        last_end = k
+        scan = k
+    return last_end
 
 def redact_kv_values(text):
     out, pos, n = [], 0, len(text)
@@ -628,24 +198,46 @@ def redact_kv_values(text):
             continue
         key = m.group(1).lower()
         val_start = m.end()
+        ls = text.rfind("\n", 0, m.start()) + 1
+        b_ind = 0
+        while ls + b_ind < m.start() and text[ls + b_ind] in " \t":
+            b_ind += 1
+        if text[ls + b_ind : ls + b_ind + 2] == "- ":
+            b_ind += 2
+        from_indented_nl = False
         if val_start < n and text[val_start] in "\r\n":
-            pk = val_start
-            while pk < n and text[pk] in " \t\r\n":
+            nl_end = val_start + 2 if text[val_start : val_start + 2] == "\r\n" else val_start + 1
+            pk = nl_end
+            while pk < n and text[pk] in " \t":
                 pk += 1
-            if pk < n and text[pk] in "[{\"'\\":
+            ind_next = pk - nl_end
+            pk2 = pk
+            while pk2 < n and text[pk2] in " \t\r\n":
+                pk2 += 1
+            if pk2 < n and (
+                text[pk2] in "[{"
+                or (text[pk2] in "\"'\\" and not JSON_KEY_LINE_RE.match(text, pk2))
+                or text[pk2].isdigit()
+                or (text[pk2] == "-" and pk2 + 1 < n and text[pk2 + 1].isdigit())
+            ):
+                val_start = pk2
+            elif (
+                ind_next > b_ind
+                and pk < n
+                and text[pk] not in "\r\n{}[]"
+                and not JSON_KEY_LINE_RE.match(text, pk)
+                and not YAML_KEY_LINE_RE.match(text, pk)
+            ):
                 val_start = pk
+                from_indented_nl = True
         out.append(text[pos:val_start])
         if val_start >= n:
             pos = n
             break
-        is_full = key in FULL_LINE_KEYS or key.endswith(("authorization", "cookie"))
-        if text.startswith("[REDACTED]", val_start):
+        is_full = key in FULL_LINE_KEYS or key.endswith(("authorization", "cookie")) or key.startswith(("authorization", "cookie"))
+        if not is_full and text.startswith("[REDACTED]", val_start):
             after_r = val_start + 10
-            if after_r >= n or text[after_r] in "\r\n\",;}]" or (not is_full and text[after_r] in " \t"):
-                out.append("[REDACTED]")
-                pos = after_r
-                continue
-            if is_full and JSON_STR_END_RE.match(text, after_r):
+            if after_r >= n or text[after_r] in " \t\r\n\",;}]":
                 out.append("[REDACTED]")
                 pos = after_r
                 continue
@@ -759,8 +351,21 @@ def redact_kv_values(text):
             else:
                 while i < n and text[i] not in " \t\r\n\"',;}]":
                     i += 1
-                first_tok = text[val_start:i].lower()
-                if first_tok in AUTH_SCHEMES and i < n:
+                raw_tok = text[val_start:i]
+                first_tok = raw_tok.lower()
+                if YAML_BLOCK_RE.fullmatch(raw_tok):
+                    eol_b = i
+                    while eol_b < n and text[eol_b] in " \t":
+                        eol_b += 1
+                    if eol_b >= n or text[eol_b] in "\r\n#":
+                        while eol_b < n and text[eol_b] not in "\r\n":
+                            eol_b += 1
+                        i = _consume_indented_block(text, eol_b, n, b_ind, allow_keys=True)
+                elif from_indented_nl:
+                    while i < n and text[i] not in "\r\n{}[]":
+                        i += 1
+                    i = _consume_indented_block(text, i, n, b_ind, allow_keys=False)
+                elif first_tok in AUTH_SCHEMES and i < n:
                     j = i
                     if text[j] in " \t":
                         while j < n and text[j] in " \t":
@@ -783,8 +388,1116 @@ def redact_kv_values(text):
                             k = j
                             while k < n and text[k] not in " \t\r\n\"',;}]":
                                 k += 1
-                            if k > j and not (":" in text[j:k] or "=" in text[j:k]):
+                            if k > j and not KV_NEXT_PAIR_RE.match(text[j:k]):
                                 i = k
+                    elif j > i and text.startswith("[REDACTED]", j):
+                        i = j + 10
+            out.append("[REDACTED]")
+            pos = i
+    out.append(text[pos:])
+    return "".join(out)
+
+ERR_CODE_PROTECT_RE = re.compile(
+    r"(?i)("
+    r"(?:\\\"|\")?\b[a-z_]{0,32}(?:error|err|fault|status|result|response)_?code(?:\\\"|\")?\s*[:=]\s*(?:\\\"|\"|')?-?\d+(?:\\\"|\"|')?"
+    r"|<(?:[a-z0-9_.-]{1,32}:)?[a-z_]{0,32}(?:error|err|fault|status|result|response)_?code>\s*-?\d+\s*</"
+    r"|\b(?:code|status)\s*[:=]\s*(?:\\\"|\"|')?-?\d+(?:\\\"|\"|')?"
+    r"|\b(?:ora-|bea-|amq)\d+[a-z]?"
+    r")"
+)
+
+def within_root(trusted_root, target):
+    return os.path.commonpath([str(trusted_root), str(target.resolve())]) == str(trusted_root)
+
+def check_ancestors_no_symlink(raw_path):
+    p = pathlib.Path(os.path.abspath(str(raw_path)))
+    for anc in (p, *p.parents):
+        if str(anc) in SYSTEM_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise ValueError(f"Symlink ancestor rejected: {anc}")
+    return p
+
+def open_trusted_dir(raw_path):
+    p = check_ancestors_no_symlink(raw_path)
+    if not p.is_dir():
+        raise ValueError(f"Untrusted directory: {raw_path}")
+    return p.resolve()
+
+def ensure_safe_subpath(trusted_root, *parts, create_dirs=False):
+    cur = trusted_root
+    for idx, part in enumerate(parts):
+        if part in ("", ".", "..") or "/" in part or "\\" in part:
+            raise ValueError(f"Unsafe path segment: {part!r}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink rejected: {cur}")
+        if not within_root(trusted_root, cur):
+            raise ValueError(f"Path escapes trusted root: {cur}")
+        is_last = idx == len(parts) - 1
+        if create_dirs and not is_last and not cur.exists():
+            cur.mkdir()
+        if cur.exists() and not within_root(trusted_root, cur):
+            raise ValueError(f"Path escapes trusted root: {cur}")
+    if not within_root(trusted_root, cur.parent):
+        raise ValueError(f"Parent escapes trusted root: {cur.parent}")
+    return cur
+
+def redact(text):
+    if not isinstance(text, str):
+        return ""
+    text = clean_utf8(text)
+    if "u00" in text and "\\" in text:
+        text = U_WORD_ESC_RE.sub(_decode_u_word, text)
+    for rx, rep in SECRET_RES:
+        text = rx.sub(rep, text)
+    return redact_kv_values(text)
+
+ORPHAN_PEM_END_RE = re.compile(r"^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+def redact_bounded(s, max_bytes):
+    s = clean_utf8(s)
+    b = s.encode("utf-8")
+    if len(b) <= MAX_RAW_PRE_REDACT_BYTES:
+        red = redact(s)
+        return cap_utf8_head_tail(red, max_bytes)
+    half = MAX_RAW_PRE_REDACT_BYTES // 2
+    head_raw = b[:half].decode("utf-8", errors="ignore")
+    tail_bytes = b[-half:]
+    nl_pos = tail_bytes.find(b"\n")
+    if nl_pos == -1 or nl_pos >= len(tail_bytes) - 1:
+        red_h = redact(head_raw)
+        out, _ = cap_utf8_text(red_h, max_bytes)
+        return out, True
+    tail_raw = tail_bytes[nl_pos + 1 :].decode("utf-8", errors="ignore")
+    if "-----END " in tail_raw and ("-----BEGIN " not in tail_raw or tail_raw.find("-----END ") < tail_raw.find("-----BEGIN ")):
+        tail_raw = ORPHAN_PEM_END_RE.sub("[REDACTED]", tail_raw, count=1)
+    red_h = redact(head_raw)
+    red_t = redact(tail_raw)
+    marker = "\n...[TRUNCATED]...\n"
+    mb = len(marker.encode("utf-8"))
+    out_half = max(64, (max_bytes - mb) // 2)
+    h_part, _ = cap_utf8_text(red_h, out_half)
+    tb = red_t.encode("utf-8")
+    t_part = red_t if len(tb) <= out_half else tb[-out_half:].decode("utf-8", errors="ignore")
+    return h_part + marker + t_part, True
+
+def redact_obj(obj):
+    if isinstance(obj, dict):
+        return {str(k): ("[REDACTED]" if SENSITIVE_KEY_RE.search(str(k)) else redact_obj(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, str):
+        return redact(obj)
+    return obj
+
+def safe_id(val):
+    if type(val) is not int and not isinstance(val, str):
+        raise ValueError(f"Unsafe result_id type: {type(val).__name__}")
+    s = str(val)
+    if s in (".", "..") or not SAFE_ID_RE.fullmatch(s):
+        raise ValueError(f"Unsafe result_id: {s!r}")
+    return s
+
+def to_iso(ts):
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        sec = ts / 1000.0 if ts > 1e11 else float(ts)
+        return datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(ts, str) and ts.strip():
+        s = ts.strip()
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return s
+    return None
+
+def to_utc_comparable(ts):
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        sec = ts / 1000.0 if ts > 1e11 else float(ts)
+        return datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(ts, str) and ts.strip():
+        try:
+            dt = datetime.datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return None
+    return None
+
+def sort_key(r):
+    ts = r.get("createdDate")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        t_key = (0, float(ts), "")
+    elif isinstance(ts, str):
+        t_key = (1, 0.0, ts)
+    else:
+        t_key = (2, 0.0, "")
+    rid = str(r.get("id", ""))
+    id_key = (0, int(rid), "") if rid.isdigit() else (1, 0, rid)
+    return (t_key, id_key)
+
+def norm_err(r):
+    sd = r.get("statusDetails") if isinstance(r.get("statusDetails"), dict) else {}
+    raw = sd.get("message") or r.get("message") or sd.get("trace") or r.get("trace") or ""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    lines = [ln[:4000] for ln in raw.splitlines()[:20] if not re.match(r"^\s*(at\s+|File\s+\")", ln)]
+    txt = "\n".join(lines).lower()
+    protected = []
+    def _save(m):
+        protected.append(m.group(0))
+        return f"__errcode_{len(protected) - 1}__"
+    txt = ERR_CODE_PROTECT_RE.sub(_save, txt)
+    txt = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "<uuid>", txt)
+    txt = re.sub(r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?z?", "<ts>", txt)
+    txt = re.sub(r"\b(?:http-nio-\d+-exec-\d+|worker-\d+|thread-\d+|default task-\d+)\b", "<thread>", txt)
+    txt = re.sub(r"\b\d{6,}\b", "<num>", txt)
+    for idx, orig in enumerate(protected):
+        txt = txt.replace(f"__errcode_{idx}__", orig)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt or None
+
+def raw_kv_hash(obj):
+    pairs = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            pairs.append((str(k), json.dumps(v, ensure_ascii=False, sort_keys=True)))
+    elif isinstance(obj, list):
+        for entry in obj:
+            if isinstance(entry, dict) and not entry.get("excluded") and entry.get("name") is not None:
+                pairs.append((str(entry["name"]), json.dumps(entry.get("value", ""), ensure_ascii=False, sort_keys=True)))
+    pairs.sort()
+    return hashlib.sha256(json.dumps(pairs, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+def kv_dict_redacted(obj):
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            val = "[REDACTED]" if SENSITIVE_KEY_RE.search(ks) else redact_obj(v)
+            out[ks] = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+    elif isinstance(obj, list):
+        for entry in obj:
+            if isinstance(entry, dict) and not entry.get("excluded") and entry.get("name") is not None:
+                ks = str(entry["name"])
+                val = "[REDACTED]" if SENSITIVE_KEY_RE.search(ks) else redact_obj(entry.get("value", ""))
+                out[ks] = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+    return out
+
+def _split_kv_sep(s):
+    c_idx = s.find(":")
+    e_idx = s.find("=")
+    if c_idx == -1:
+        sep = "="
+    elif e_idx == -1:
+        sep = ":"
+    else:
+        sep = ":" if c_idx < e_idx else "="
+    return s.split(sep, 1)
+
+def extract_revision_candidates(obj, out_set):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if REV_KEY_RE.fullmatch(str(k).strip()) and isinstance(v, str):
+                cand = redact(v).strip()
+                if "[REDACTED]" not in cand and REV_VAL_RE.fullmatch(cand):
+                    out_set.add(cand)
+    elif isinstance(obj, list):
+        for entry in obj:
+            if isinstance(entry, dict):
+                k = entry.get("name") or entry.get("key")
+                v = entry.get("value")
+                if isinstance(k, str) and REV_KEY_RE.fullmatch(k.strip()) and isinstance(v, str):
+                    cand = redact(v).strip()
+                    if "[REDACTED]" not in cand and REV_VAL_RE.fullmatch(cand):
+                        out_set.add(cand)
+                elif isinstance(k, str) and (":" in k or "=" in k):
+                    tk, tv = _split_kv_sep(k)
+                    if REV_KEY_RE.fullmatch(tk.strip()):
+                        cand = redact(tv).strip()
+                        if "[REDACTED]" not in cand and REV_VAL_RE.fullmatch(cand):
+                            out_set.add(cand)
+            elif isinstance(entry, str) and (":" in entry or "=" in entry):
+                tk, tv = _split_kv_sep(entry)
+                if REV_KEY_RE.fullmatch(tk.strip()):
+                    cand = redact(tv).strip()
+                    if "[REDACTED]" not in cand and REV_VAL_RE.fullmatch(cand):
+                        out_set.add(cand)
+
+def unwrap_mcp_payload(obj):
+    if isinstance(obj, str):
+        try:
+            return unwrap_mcp_payload(json.loads(obj))
+        except Exception as exc:
+            raise ValueError(f"Malformed JSON string payload: {exc}")
+    if isinstance(obj, dict):
+        if obj.get("isError") is True:
+            raise ValueError("MCP tool response has isError=true")
+        if "error" in obj and obj["error"] is not None and "content" not in obj and "items" not in obj and "results" not in obj:
+            raise ValueError(f"MCP JSON-RPC error envelope: {redact(str(obj['error']))[:120]}")
+        if isinstance(obj.get("result"), dict) and "content" not in obj:
+            return unwrap_mcp_payload(obj["result"])
+        if isinstance(obj.get("content"), list) and obj["content"] and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj["content"]):
+            joined = "\n".join(x["text"] for x in obj["content"]).strip()
+            try:
+                return unwrap_mcp_payload(json.loads(joined))
+            except Exception as exc:
+                raise ValueError(f"Malformed MCP text content payload: {exc}")
+    if isinstance(obj, list) and obj and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj):
+        joined = "\n".join(x["text"] for x in obj).strip()
+        try:
+            return unwrap_mcp_payload(json.loads(joined))
+        except Exception as exc:
+            raise ValueError(f"Malformed MCP text list payload: {exc}")
+    return obj
+
+trusted_root = open_trusted_dir(sys.argv[1])
+scope_mode = sys.argv[2] if len(sys.argv) > 2 else "full_launch"
+if scope_mode not in ("full_launch", "active_failures"):
+    raise SystemExit(f"Unsupported scope_mode: {scope_mode}")
+
+expected_launch_id = None
+expected_project_id = None
+raw_page_args = []
+arg_i = 3
+while arg_i < len(sys.argv):
+    tok = sys.argv[arg_i]
+    if tok == "--launch-id" and arg_i + 1 < len(sys.argv):
+        expected_launch_id = safe_id(sys.argv[arg_i + 1])
+        arg_i += 2
+    elif tok == "--project-id" and arg_i + 1 < len(sys.argv):
+        expected_project_id = safe_id(sys.argv[arg_i + 1])
+        arg_i += 2
+    else:
+        raw_page_args.append(tok)
+        arg_i += 1
+
+if raw_page_args:
+    page_files = []
+    for raw_arg in raw_page_args:
+        fp = check_ancestors_no_symlink(raw_arg)
+        if not fp.is_file() or fp.stat().st_size > MAX_PAGE_BYTES:
+            raise SystemExit(f"Unsafe or oversized page/spill file: {raw_arg}")
+        page_files.append(fp)
+else:
+    raw_dir = ensure_safe_subpath(trusted_root, "inventory", "raw-pages", create_dirs=False)
+    if not raw_dir.is_dir():
+        raise SystemExit("inventory/raw-pages directory not found (or pass explicit spill file paths as argv[3:])")
+    page_files = []
+    for p in sorted(raw_dir.glob("*.json")):
+        ensure_safe_subpath(trusted_root, "inventory", "raw-pages", p.name)
+        if not p.is_file() or p.stat().st_size > MAX_PAGE_BYTES:
+            raise SystemExit(f"Unsafe or oversized page file: {p.name}")
+        page_files.append(p)
+
+if not page_files:
+    raise SystemExit("No inventory page files found")
+
+seen, dups, drift_conflicts = {}, 0, []
+launch_names, launch_closed_vals = set(), set()
+explicit_launch_created_vals = set()
+launch_rev_candidates, result_rev_candidates = set(), set()
+seen_launch_ids, seen_project_ids = set(), set()
+launch_identity_conflict = False
+project_identity_mismatch = False
+earliest_ts = None
+
+def _opt_id_str(val):
+    if type(val) is int or (isinstance(val, str) and val.strip()):
+        return str(val).strip()[:64]
+    return None
+
+def _extract_msg_trace(obj):
+    sd = obj.get("statusDetails") if isinstance(obj.get("statusDetails"), dict) else {}
+    m = sd.get("message") or obj.get("message")
+    t = sd.get("trace") or obj.get("trace")
+    return (m if isinstance(m, str) else ""), (t if isinstance(t, str) else "")
+
+def _collect_launch_meta(container, is_launch_level=False):
+    global launch_identity_conflict, project_identity_mismatch
+    if not isinstance(container, dict):
+        return
+    c_lid = _opt_id_str(container.get("launchId"))
+    c_pid = _opt_id_str(container.get("projectId"))
+    l_obj = container.get("launch")
+    l_lid = _opt_id_str(l_obj.get("id")) if isinstance(l_obj, dict) else None
+    l_pid = _opt_id_str(l_obj.get("projectId")) if isinstance(l_obj, dict) else None
+    for lid_v in (c_lid, l_lid):
+        if lid_v is not None:
+            seen_launch_ids.add(lid_v)
+            if expected_launch_id is not None and lid_v != expected_launch_id:
+                launch_identity_conflict = True
+    for pid_v in (c_pid, l_pid):
+        if pid_v is not None:
+            seen_project_ids.add(pid_v)
+            if expected_project_id is not None and pid_v != expected_project_id:
+                project_identity_mismatch = True
+                launch_identity_conflict = True
+    if c_lid is not None and l_lid is not None and c_lid != l_lid:
+        launch_identity_conflict = True
+    if c_pid is not None and l_pid is not None and c_pid != l_pid:
+        project_identity_mismatch = True
+        launch_identity_conflict = True
+    if launch_identity_conflict:
+        return
+    ln = container.get("launchName")
+    if isinstance(ln, str) and ln.strip():
+        launch_names.add(redact(ln.strip())[:200])
+    if type(container.get("launchClosed")) is bool:
+        launch_closed_vals.add(container["launchClosed"])
+    lcd = to_utc_comparable(container.get("launchCreatedDate"))
+    if lcd is not None:
+        explicit_launch_created_vals.add(lcd)
+    if isinstance(container.get("launchRevision"), str):
+        extract_revision_candidates({"revision": container["launchRevision"]}, launch_rev_candidates)
+    if isinstance(l_obj, dict):
+        if isinstance(l_obj.get("name"), str) and l_obj["name"].strip():
+            launch_names.add(redact(l_obj["name"].strip())[:200])
+        if type(l_obj.get("closed")) is bool:
+            launch_closed_vals.add(l_obj["closed"])
+        l_cd = to_utc_comparable(l_obj.get("createdDate"))
+        if l_cd is not None:
+            explicit_launch_created_vals.add(l_cd)
+        extract_revision_candidates(l_obj.get("tags"), launch_rev_candidates)
+        extract_revision_candidates(l_obj.get("labels"), launch_rev_candidates)
+        extract_revision_candidates(l_obj.get("environment"), launch_rev_candidates)
+        extract_revision_candidates(l_obj, launch_rev_candidates)
+    target_rev = launch_rev_candidates if is_launch_level else result_rev_candidates
+    extract_revision_candidates(container.get("environment"), target_rev)
+    extract_revision_candidates(container.get("labels"), target_rev)
+    extract_revision_candidates(container.get("tags"), target_rev)
+
+for p in page_files:
+    payload = unwrap_mcp_payload(json.loads(p.read_text(encoding="utf-8")))
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        _collect_launch_meta(payload, is_launch_level=True)
+        items = next((payload[k] for k in ("content", "items", "results", "data") if isinstance(payload.get(k), list)), None)
+        if items is None:
+            raise SystemExit(f"Malformed page envelope in {p.name}: no list field found")
+    else:
+        raise SystemExit(f"Malformed page payload in {p.name}")
+    for item in items:
+        if not isinstance(item, dict) or item.get("id") is None:
+            raise SystemExit(f"Malformed result entry in {p.name}")
+        rid = safe_id(item["id"])
+        _collect_launch_meta(item, is_launch_level=False)
+        cd = to_utc_comparable(item.get("createdDate"))
+        if cd is not None and (earliest_ts is None or cd < earliest_ts):
+            earliest_ts = cd
+        if rid in seen:
+            dups += 1
+            prev = seen[rid]
+            if (prev.get("status"), bool(prev.get("hidden")), bool(prev.get("muted"))) != (
+                item.get("status"), bool(item.get("hidden")), bool(item.get("muted"))
+            ):
+                drift_conflicts.append(rid)
+                seen[rid] = item
+            else:
+                p_msg, p_tr = _extract_msg_trace(prev)
+                n_msg, n_tr = _extract_msg_trace(item)
+                msg_conflict = bool(p_msg.strip() and n_msg.strip() and p_msg != n_msg)
+                tr_conflict = bool(p_tr.strip() and n_tr.strip() and p_tr != n_tr)
+                if msg_conflict or tr_conflict:
+                    drift_conflicts.append(rid)
+                if (not p_msg.strip() and n_msg.strip()) or (not p_tr.strip() and n_tr.strip()):
+                    merged = dict(prev)
+                    m_sd = dict(prev.get("statusDetails")) if isinstance(prev.get("statusDetails"), dict) else {}
+                    if not p_msg.strip() and n_msg.strip():
+                        m_sd["message"] = n_msg
+                    if not p_tr.strip() and n_tr.strip():
+                        m_sd["trace"] = n_tr
+                    merged["statusDetails"] = m_sd
+                    seen[rid] = merged
+            continue
+        seen[rid] = item
+
+if len(seen_launch_ids) > 1:
+    launch_identity_conflict = True
+if len(seen_project_ids) > 1:
+    project_identity_mismatch = True
+    launch_identity_conflict = True
+if project_identity_mismatch:
+    print(json.dumps({
+        "error": "project_identity_mismatch",
+        "expected_project_id": expected_project_id,
+        "observed_project_ids": sorted(seen_project_ids)[:5],
+        "observed_launch_ids": sorted(seen_launch_ids)[:5],
+        "raw_l0_evidence_complete": False,
+    }, ensure_ascii=False))
+    sys.exit(2)
+
+def attempt_key(r):
+    if r.get("historyId"):
+        return ("historyId", str(r["historyId"]))
+    if r.get("historyKey"):
+        return ("historyKey", str(r["historyKey"]))
+    tc, params, env = r.get("testCaseId"), r.get("parameters"), r.get("environment")
+    if tc is not None and isinstance(params, (list, dict)) and isinstance(env, (list, dict)):
+        return ("testCaseId+parameters+environment", (str(tc), raw_kv_hash(params), raw_kv_hash(env)))
+    return None
+
+finals = [r for r in seen.values() if not r.get("hidden")]
+hiddens = [r for r in seen.values() if r.get("hidden")]
+
+index = {}
+for r in finals:
+    if r.get("historyId"):
+        index.setdefault(("historyId", str(r["historyId"])), []).append(r)
+    if r.get("historyKey"):
+        index.setdefault(("historyKey", str(r["historyKey"])), []).append(r)
+    tc, params, env = r.get("testCaseId"), r.get("parameters"), r.get("environment")
+    if tc is not None and isinstance(params, (list, dict)) and isinstance(env, (list, dict)):
+        k = ("testCaseId+parameters+environment", (str(tc), raw_kv_hash(params), raw_kv_hash(env)))
+        index.setdefault(k, []).append(r)
+
+linked_by_final = {}
+unlinked = {"no_key": 0, "no_final": 0, "ambiguous": 0}
+for h in sorted(hiddens, key=sort_key):
+    k = attempt_key(h)
+    if not k:
+        unlinked["no_key"] += 1
+        continue
+    targets = index.get(k, [])
+    if not targets:
+        unlinked["no_final"] += 1
+    elif len(targets) > 1:
+        unlinked["ambiguous"] += 1
+    else:
+        linked_by_final.setdefault(safe_id(targets[0]["id"]), []).append((k[0], h))
+
+active, muted, passed_after_retry = [], [], []
+raw_l0_saved, raw_l0_expected, raw_l0_bytes, raw_l0_errors = 0, 0, 0, []
+raw_l0_truncated_ids = []
+drift_conflict_set = set(drift_conflicts)
+raw_l0_conflict_ids = sorted(drift_conflict_set)
+counts = {
+    "passed": 0 if scope_mode == "full_launch" else None,
+    "skipped": 0 if scope_mode == "full_launch" else None,
+    "muted": 0,
+    "hidden": len(hiddens) if scope_mode == "full_launch" else None,
+    "passed_after_retry_count": 0 if scope_mode == "full_launch" else None,
+    "active_failures": 0,
+}
+
+for r in sorted(finals, key=sort_key):
+    rid = safe_id(r["id"])
+    st = str(r.get("status") or "").lower()
+    atts = linked_by_final.get(rid, [])
+    failed_atts = [h for _, h in atts if str(h.get("status") or "").lower() in ("failed", "broken")]
+    if st == "passed":
+        if counts["passed"] is not None:
+            counts["passed"] += 1
+        if failed_atts:
+            raw_m = ((failed_atts[-1].get("statusDetails") or {}).get("message") or "")
+            first_ln = (redact(raw_m).splitlines()[0][:240]) if isinstance(raw_m, str) and raw_m.strip() else None
+            passed_after_retry.append({
+                "result_id": rid,
+                "test_case_id": safe_id(r["testCaseId"]) if r.get("testCaseId") is not None else None,
+                "name": redact(str(r.get("name") or rid)),
+                "failed_attempts": len(failed_atts),
+                "sample_error": first_ln,
+            })
+            if counts["passed_after_retry_count"] is not None:
+                counts["passed_after_retry_count"] += 1
+    elif st in ("failed", "broken"):
+        if r.get("muted"):
+            counts["muted"] += 1
+            muted.append({"result_id": rid, "name": redact(str(r.get("name") or rid)), "status": st})
+        else:
+            counts["active_failures"] += 1
+            sd = r.get("statusDetails") if isinstance(r.get("statusDetails"), dict) else {}
+            msg_raw = sd.get("message") or r.get("message")
+            trace_raw = sd.get("trace") or r.get("trace")
+            msg_str = msg_raw if isinstance(msg_raw, str) else ""
+            trace_str = trace_raw if isinstance(trace_raw, str) else ""
+            msg_red, msg_trunc = redact_bounded(msg_str, MAX_RAW_MSG_BYTES)
+            tr_red, tr_trunc = redact_bounded(trace_str, MAX_RAW_TRACE_BYTES)
+            if msg_trunc or tr_trunc:
+                raw_l0_truncated_ids.append(rid)
+            if msg_red.strip() or tr_red.strip():
+                raw_l0_expected += 1
+                raw_payload = json.dumps({
+                    "result_id": rid,
+                    "name": redact(str(r.get("name") or rid)),
+                    "status": st,
+                    "acquisition_level": "L0",
+                    "message": msg_red or None,
+                    "trace": tr_red or None,
+                    "message_truncated": msg_trunc,
+                    "trace_truncated": tr_trunc,
+                }, ensure_ascii=False, indent=2).encode("utf-8")
+                if raw_l0_bytes + len(raw_payload) <= MAX_TOTAL_RAW_L0_BYTES:
+                    try:
+                        raw_dest = ensure_safe_subpath(trusted_root, "evidence", "raw", f"{rid}-L0.json", create_dirs=True)
+                        if raw_dest.exists():
+                            existing_bytes = raw_dest.read_bytes()
+                            if existing_bytes == raw_payload:
+                                raw_l0_saved += 1
+                                raw_l0_bytes += len(raw_payload)
+                            else:
+                                raw_l0_errors.append({"result_id": rid, "error": "refused_overwrite_content_diff"})
+                        else:
+                            with open(raw_dest, "xb") as fh:
+                                fh.write(raw_payload)
+                            raw_l0_saved += 1
+                            raw_l0_bytes += len(raw_payload)
+                    except Exception as exc:
+                        raw_l0_errors.append({"result_id": rid, "error": f"write_blocked:{type(exc).__name__}"})
+                else:
+                    raw_l0_errors.append({"result_id": rid, "error": "raw_l0_total_bytes_limit_reached"})
+            fp_msg = msg_red[:500] if msg_red.strip() else None
+            if fp_msg is None and tr_red.strip():
+                meaningful = [ln.strip() for ln in tr_red.splitlines() if ln.strip() and not re.match(r"^\s*(at\s+|File\s+\")", ln)]
+                fp_msg = ("\n".join(meaningful[:4]) if meaningful else tr_red.strip())[:500]
+            final_norm = norm_err(r)
+            all_comp, diff_errors, recent_attempts = [], [], []
+            total_atts = len(atts)
+            for idx_a, (_, h) in enumerate(atts):
+                h_norm = norm_err(h)
+                same = (h_norm == final_norm) if (h_norm and final_norm) else None
+                all_comp.append(same)
+                h_sd = h.get("statusDetails") if isinstance(h.get("statusDetails"), dict) else {}
+                h_msg = h_sd.get("message") or h.get("message") or h_sd.get("trace") or h.get("trace") or ""
+                first_ln = (redact(h_msg).splitlines()[0][:240]) if isinstance(h_msg, str) and h_msg.strip() else None
+                if same is False and first_ln and first_ln not in diff_errors:
+                    diff_errors.append(first_ln)
+                if idx_a >= total_atts - 5:
+                    recent_attempts.append({
+                        "result_id": safe_id(h["id"]),
+                        "status": str(h.get("status") or "unknown").lower(),
+                        "created_at": to_iso(h.get("createdDate")),
+                        "message_first_line": first_ln,
+                        "same_as_final": same,
+                    })
+            if any(x is False for x in all_comp):
+                overall_same = False
+            elif all_comp and all(x is True for x in all_comp):
+                overall_same = True
+            else:
+                overall_same = None
+            dur = r.get("duration")
+            active.append({
+                "result_id": rid,
+                "test_case_id": safe_id(r["testCaseId"]) if r.get("testCaseId") is not None else None,
+                "name": redact(str(r.get("name") or rid)),
+                "full_name": redact(r.get("fullName")) if isinstance(r.get("fullName"), str) else None,
+                "status": st,
+                "created_at": to_iso(r.get("createdDate")),
+                "duration_ms": int(dur) if type(dur) is int and dur >= 0 else None,
+                "parameters": kv_dict_redacted(r.get("parameters")),
+                "environment": kv_dict_redacted(r.get("environment")),
+                "phase": "unknown",
+                "normalized_message": fp_msg,
+                "retries": {
+                    "linked_by": atts[-1][0] if atts else None,
+                    "hidden_attempts_count": total_atts,
+                    "attempts_omitted": max(0, total_atts - 5),
+                    "same_as_final": overall_same,
+                    "different_attempt_errors": diff_errors[:5],
+                    "recent_attempts": recent_attempts,
+                },
+                "acquisition_level": "L0",
+                "acquisition_state": "partial",
+                "evidence_ids": [],
+            })
+    else:
+        if counts["skipped"] is not None:
+            counts["skipped"] += 1
+
+if len(seen_launch_ids) > 1:
+    launch_identity_conflict = True
+if len(seen_project_ids) > 1:
+    project_identity_mismatch = True
+    launch_identity_conflict = True
+
+if launch_identity_conflict:
+    l_created_at, l_created_src = None, "identity_conflict"
+    l_rev, l_rev_src, l_rev_conflict = None, "identity_conflict", True
+    l_name, l_closed = None, None
+else:
+    if len(explicit_launch_created_vals) == 1:
+        l_created_at = next(iter(explicit_launch_created_vals))
+        l_created_src = "launch_metadata"
+    elif len(explicit_launch_created_vals) > 1:
+        l_created_at = None
+        l_created_src = "conflict"
+    elif scope_mode == "full_launch" and earliest_ts is not None:
+        l_created_at = earliest_ts
+        l_created_src = "earliest_result_estimate"
+    else:
+        l_created_at = None
+        l_created_src = "unavailable"
+
+    if len(launch_rev_candidates) == 1:
+        l_rev, l_rev_src, l_rev_conflict = next(iter(launch_rev_candidates)), "launch_metadata", False
+    elif len(launch_rev_candidates) > 1:
+        l_rev, l_rev_src, l_rev_conflict = None, "conflict", True
+    elif len(result_rev_candidates) == 1:
+        l_rev, l_rev_src, l_rev_conflict = next(iter(result_rev_candidates)), "result_metadata", False
+    elif len(result_rev_candidates) > 1:
+        l_rev, l_rev_src, l_rev_conflict = None, "conflict", True
+    else:
+        l_rev, l_rev_src, l_rev_conflict = None, "unavailable", False
+    l_name = next(iter(launch_names)) if len(launch_names) == 1 else None
+    l_closed = (False if False in launch_closed_vals else (True if True in launch_closed_vals else None))
+
+launch_metadata = {
+    "launch_name": l_name,
+    "launch_closed": l_closed,
+    "launch_created_at": l_created_at,
+    "launch_created_at_source": l_created_src,
+    "earliest_collected_result_at": earliest_ts,
+    "launch_revision": l_rev,
+    "launch_revision_source": l_rev_src,
+    "launch_revision_conflict": l_rev_conflict,
+    "observed_launch_ids": sorted(seen_launch_ids)[:5],
+    "observed_project_ids": sorted(seen_project_ids)[:5],
+    "launch_identity_conflict": launch_identity_conflict,
+    "project_identity_mismatch": project_identity_mismatch,
+}
+raw_l0_writes_ok = (len(raw_l0_errors) == 0)
+raw_l0_complete = (
+    raw_l0_writes_ok
+    and (len(raw_l0_truncated_ids) == 0)
+    and (len(raw_l0_conflict_ids) == 0)
+    and (not launch_identity_conflict)
+)
+fp_file = ensure_safe_subpath(trusted_root, "fingerprints", "active.json", create_dirs=True)
+fp_file.write_text(json.dumps(active, ensure_ascii=False, indent=2), encoding="utf-8")
+summary = {
+    "collection_scope": scope_mode,
+    "unique_results": len(seen),
+    "duplicates_skipped": dups,
+    "conflicting_duplicates": len(drift_conflicts),
+    "drift_conflict_ids": sorted(drift_conflict_set),
+    "launch_metadata": launch_metadata,
+    "raw_l0_evidence_saved": raw_l0_saved,
+    "raw_l0_evidence_expected": raw_l0_expected,
+    "raw_l0_writes_ok": raw_l0_writes_ok,
+    "raw_l0_evidence_complete": raw_l0_complete,
+    "raw_l0_truncated_ids": raw_l0_truncated_ids,
+    "raw_l0_conflict_ids": raw_l0_conflict_ids,
+    "raw_l0_evidence_error_count": len(raw_l0_errors),
+    "raw_l0_evidence_errors": raw_l0_errors,
+    "counts": counts,
+    "unlinked_hidden": unlinked,
+    "active_result_ids": [a["result_id"] for a in active],
+    "passed_after_retry": passed_after_retry,
+    "muted_failures": muted,
+}
+sum_file = ensure_safe_subpath(trusted_root, "inventory", "summary.json", create_dirs=True)
+sum_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+print(json.dumps({
+    "scope": scope_mode,
+    "unique": len(seen),
+    "dups": dups,
+    "conflicting_duplicates": len(drift_conflicts),
+    "launch_metadata": launch_metadata,
+    "raw_l0_evidence_saved": raw_l0_saved,
+    "raw_l0_evidence_expected": raw_l0_expected,
+    "raw_l0_writes_ok": raw_l0_writes_ok,
+    "raw_l0_evidence_complete": raw_l0_complete,
+    "raw_l0_truncated_count": len(raw_l0_truncated_ids),
+    "raw_l0_conflict_count": len(raw_l0_conflict_ids),
+    "raw_l0_evidence_error_count": len(raw_l0_errors),
+    "raw_l0_evidence_errors_sample": raw_l0_errors[:10],
+    "counts": counts,
+    "unlinked_hidden": unlinked,
+}, ensure_ascii=False))
+```
+
+**Fallback без Python:** дедуплицируй результаты по `result.id` прямо в леджере пагинации и раскладывай на `active` / `muted` / `hidden` / `passed_after_retry` вручную батчами по 10–20 записей.
+
+---
+
+## Рецепт 2: Безопасное извлечение из большого / spilled JSON ответа MCP (одиночный результат, выбранное вложение, второй проход сохранения или страница списка)
+
+**Аргументы:**
+- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json> <run_dir_or_dash> <expected_result_id> [comma_corr_keys]` *(сводка ≤ 8192 байт UTF-8; при передаче `<run_dir>` автоматически сохраняет ограниченную ≤ 1 МБ очищенную выдержку результата в неизменяемый `evidence/raw/<expected_result_id>-L1.json` / `-L2.json` / `-L3.json` (при новом содержимом того же уровня — версионированный `-v2.json`..`-v9.json`), очищенные текстовые вложения в `evidence/attachments/<expected_result_id>/` **в строгом порядке приоритета** — шаг падения с ошибкой/прямой корреляцией → прямое совпадение `correlation_id` результата/шага + ошибка в том же событии → прямое совпадение `correlation_id` результата/шага → 1-hop от прямого `correlation_id` → расширенные корреляции из других вложений → прочие ошибки → `own_attachment` → прочие — и скриншоты в `evidence/screenshots/<expected_result_id>/`)*
+- Выбранное текстовое вложение (`L3` drilldown, строго read-only — на диск ничего не пишет): `<spill_json> <run_dir_or_dash> <expected_result_id> --attachment <att_id_or_name> [offset_chars] [limit_chars] [search_query]` *(работает по префиксу до 10 МБ UTF-8, выдаёт очищенный от секретов фрагмент или совпадения поиска ≤ 16384 байт UTF-8; в режиме поиска `char_offset` — 0-индекс начала совпавшей строки, выдаётся не более одной записи на совпавшую строку; бинарные вложения, встроенные `<svg>` даже с BOM/комментариями, `data:` URI без текстового MIME или с бинарным хвостом и картинки отклоняются с явной ошибкой без дампа base64)*
+- Второй проход сохранения оставшихся текстовых вложений (`L3`, если в первом проходе сработал лимит 20 файлов / 25 МБ): `<spill_json> <run_dir> <expected_result_id> --save-attachments <id_or_name_or_glob,...> [extra_selector ...]` *(принимает ID, точные имена — все точные селекторы разрешаются глобально раньше любых glob-масок — или glob-маски через запятую / отдельными аргументами, например `"TR_*,*tariff*"`; заранее резервирует слот постоянного манифеста `evidence/raw/<expected_result_id>-saved-pass-<N>.json` до записи файлов и завершается с кодом `1` при невозможности записать манифест; возвращает `manifest_saved_to` в сводке ≤ 8192 байт)*
+- Страница списка (`L0` list-режим): `<spill_json> <run_dir_or_dash> [--list]` *(аргумент 3 опущен или равен `--list` — возвращает компактную очищенную сводку страницы и метаданные пагинации ≤ 4096 байт; для полной сборки `inventory/summary.json` передай этот же spill-файл напрямую в Рецепт 1)*
+*(передай `-` вместо `<run_dir>` в read-only профиле `minimal` — файлы и скриншоты на диск не пишутся!)*
+
+**Безопасность и гарантии:**
+- проверка всех предков (кроме системных `/tmp`, `/var`, `/etc`) и каждого сегмента пути на симлинки **до** `resolve()` и `mkdir()`;
+- уникальные пути скриншотов `evidence/screenshots/<expected_id>/shot-N.<ext>` без перезаписи, проверка магических байтов (`PNG`/`JPEG`/`GIF`/`WEBP`); *ограничение конфиденциальности: бинарные пиксели скриншотов не могут быть отредактированы регулярными выражениями — не шарь `alla-runs/` наружу без ревью, если на экране возможны секреты/ПДн*;
+- редактирование секретов (включая многострочные и оборванные PEM-блоки, многострочные массивы и вложенные объекты под чувствительными ключами, `*_token`/`*_secret`/`*_password`/`api_key`/`private_key` и схемы `token=Bearer ...`) выполняется по **целому** логическому тексту **до** разбиения на строки, поиска, сохранения на диск и вывода;
+- автоматическое сохранение ограниченной (≤ 1 МБ) очищенной сводки результата в неизменяемый файл по уровню сбора `evidence/raw/<expected_id>-L1.json` / `-L2.json` / `-L3.json` (`message` ≤ 64 КБ, `trace` ≤ 256 КБ, `failed_step_*` с флагами усечения, приоритетные `log_extracts` и `all_attachments`, поэтому эскалация `L1 → L2 → L3` никогда не блокирует более богатый снимок!) и **приоритетное** сохранение очищенных текстовых вложений в `evidence/attachments/<expected_id>/att-N-<slug>.txt` (без перезаписи и симлинков, до 20 вложений и 25 МБ суммарно, каждый файл строго ≤ 10 МБ UTF-8 **после** редактирования, с флагом `saved_truncated` при обрезке; при нехватке лимита оставшиеся нужные вложения добираются вторым проходом `--save-attachments` с сохранением постоянного манифеста `evidence/raw/<expected_id>-saved-pass-<N>.json`), плюс каталог `all_attachments` (до 30 приоритетных записей в stdout и до 250 в raw-снимке с `attachment_id`, `name`, `kind`, `size_bytes`, `saved_to`); для JSON-массивов `log_extracts` форматирует элементы компактно — дословные цитаты для `evidence/<EID>.json` бери из сохранённого файла или среза `--attachment`;
+- разбор корневого `scenario` + `fixtures` с **независимым** сохранением `failed_step_message` / `failed_step_trace` (даже если есть result-level сообщение!), `failed_step_attachment_ids` и редактированных `secondary_failures`;
+- классификация вложений по байтовому лимиту (10 МБ UTF-8), разделение границ событий для JSON-массивов, запрет 1-hop расширения на неоднозначных многооперационных строках, значения корреляции длиной 1–256 символов, **приоритет отбора и сжатия строк `ERROR`/ненулевой бизнес-`*Code` (`statusCode`, `bankErrorCode`, `resultCode` и т.д.)/непустой `*errorMessage`/`HTTP 4xx–5xx` > `WARN` > `INFO`** (без ложных срабатываний на `statusCode: 200`/`errorCode: 0`/`errorMessage: null`), непустая fallback-выдержка (первые 4 + последние 4 непустые строки с `fallback_excerpt: true`, включая непустой ответ вроде `[]`) для `own_attachment` без явных маркеров ошибки и **центрированное окно 600 символов** вокруг совпадения ошибки/бизнес-кода на длинных строках логов пода;
+- кросс-платформенно (и для LF, и для CRLF) гарантированно **валидный JSON** (включая очистку одиноких UTF-16 суррогатов) в пределах бюджета режима (`≤ 8192` байт для сводки результата и `--save-attachments`, `≤ 16384` байт для `--attachment`, `≤ 4096` байт для `--list`) с логарифмическим усечением списков и точным флагом `truncated` на любую потерю данных.
+
+```python
+import base64, fnmatch, json, os, pathlib, re, sys
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+MAX_SPILL_BYTES = 50 * 1024 * 1024
+MAX_CLASSIFY_BYTES = 10 * 1024 * 1024
+MAX_RAW_MSG_BYTES = 64 * 1024
+MAX_RAW_TRACE_BYTES = 256 * 1024
+MAX_RAW_PRE_REDACT_BYTES = 1024 * 1024
+MAX_LIST_STDOUT_BYTES = 4096
+MAX_STDOUT_BYTES = 8192
+MAX_ATT_STDOUT_BYTES = 16384
+MAX_LINE_CHARS = 600
+MAX_LOG_EXTRACTS = 6
+MAX_SAVED_TEXT_ATTS = 20
+MAX_TOTAL_SAVED_TEXT_BYTES = 25 * 1024 * 1024
+MAX_CATALOG_ATTS = 30
+MAX_DETAILS_SNAP_BYTES = 1024 * 1024
+MAX_DETAILS_LOG_EXTRACTS = 30
+MAX_DETAILS_CATALOG_ATTS = 250
+MAX_PASS_MANIFEST_BYTES = 256 * 1024
+LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+U_WORD_ESC_RE = re.compile(r"(\\+)u00([2-7][0-9a-fA-F])")
+IMG_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+BIN_MIMES = frozenset({
+    "application/pdf", "application/zip", "application/x-zip-compressed", "application/gzip", "application/x-gzip",
+    "application/octet-stream", "application/x-tar",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+})
+BIN_EXTS = (".pdf", ".zip", ".gz", ".tar", ".bin", ".exe", ".dll", ".so", ".mp4", ".webm", ".avi", ".mov", ".mp3", ".wav", ".xlsx", ".docx", ".pptx", ".bmp", ".ico")
+B64_BIN_PREFIXES = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR", "JVBERi0", "UEsDB", "UEsFB", "UEsHC", "H4sI")
+DATA_URI_SVG_RE = re.compile(r"^\s*data:image/svg\+xml\b", re.I)
+DATA_URI_B64_RE = re.compile(r"^\s*data:([^,\r\n]{0,160});base64,([\s\S]*)", re.I)
+DATA_URI_ANY_RE = re.compile(r"^\s*data:([^,\r\n]{0,160}),", re.I)
+TEXT_DATA_URI_MIMES = frozenset({
+    "text/plain", "text/html", "text/xml", "text/csv", "text/tab-separated-values",
+    "application/json", "application/xml", "application/x-ndjson",
+})
+BIN_MIME_HINT_RE = re.compile(r"(?:^(?:image|video|audio)/|pdf|zip|gzip|octet-stream|tar|compressed|rar|7z|spreadsheet|wordprocessing|presentation)", re.I)
+JSON_STR_END_RE = re.compile(r'\\*"\s*(?:[}\]]|,\s*(?:\\*"|[\{\[]))')
+JSON_KEY_LINE_RE = re.compile(r'(?:\\*")[^"\r\n]{1,120}(?:\\*")\s*:')
+SECRET_RES = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), "[REDACTED]"),
+    (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]+\Z"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://[^/\s:@]*:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
+    (re.compile(r"(?i)(https?://[^/\s:@]+:)(?![0-9]{1,5}\Z)[^/\s@]+\Z"), r"\1[REDACTED]"),
+)
+KV_SECRET_KEY_RE = re.compile(
+    r"(?i)("
+    r"(?:authorization|cookie|password|passwd|secret|credentials?|private[-_]?key|api[-_]?key|token)[A-Za-z0-9_-]{0,32}"
+    r"|(?<![A-Za-z0-9])auth(?:[-_]?(?:header|value|data|key|secret|token|pass(?:word)?|cred(?:ential)?s?))?"
+    r")(?![A-Za-z0-9_-])(?:\\{0,8}[\"'])?[ \t]*[:=][ \t]*"
+)
+KV_NEXT_PAIR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*(?::|=(?!=).)")
+YAML_KEY_LINE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*:(?:[ \t\r\n]|$)")
+YAML_BLOCK_RE = re.compile(r"^[|>][+-]?\d*[+-]?$")
+FULL_LINE_KEYS = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
+AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "apikey", "api-key", "oauth", "ntlm", "negotiate", "bot", "key", "aws4-hmac-sha256"})
+
+def clean_utf8(text):
+    if not isinstance(text, str):
+        return ""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+def _decode_u_word(m):
+    ch = chr(int(m.group(2), 16))
+    return ch if (ch.isalnum() or ch in "_-") else m.group(0)
+
+def _scan_quoted_val(text, start, n):
+    ch = text[start]
+    scan_lim = min(n, start + 65536)
+    if ch == "'":
+        i = start + 1
+        first_eol = None
+        while i < scan_lim:
+            c = text[i]
+            if c in "\r\n":
+                if first_eol is None:
+                    first_eol = i
+                i += 2 if text[i : i + 2] == "\r\n" else 1
+                k = i
+                while k < scan_lim and text[k] in " \t":
+                    k += 1
+                if k < scan_lim and JSON_KEY_LINE_RE.match(text, k):
+                    return first_eol, "'[REDACTED]'"
+                continue
+            if c == "\\" and i + 1 < scan_lim:
+                i += 2
+                continue
+            if c == "'":
+                return i + 1, "'[REDACTED]'"
+            i += 1
+        return (first_eol if first_eol is not None else i), "'[REDACTED]'"
+    bs = 0
+    while start + bs < n and text[start + bs] == "\\":
+        bs += 1
+    if start + bs < n and text[start + bs] == '"':
+        q_tok = "\\" * bs + '"'
+        i = start + bs + 1
+        first_eol = None
+        while i < scan_lim:
+            c = text[i]
+            if c in "\r\n":
+                if first_eol is None:
+                    first_eol = i
+                i += 2 if text[i : i + 2] == "\r\n" else 1
+                k = i
+                while k < scan_lim and text[k] in " \t":
+                    k += 1
+                if bs == 0 and k < scan_lim and JSON_KEY_LINE_RE.match(text, k):
+                    return first_eol, f"{q_tok}[REDACTED]{q_tok}"
+                continue
+            if c == "\\":
+                run = 0
+                while i + run < scan_lim and text[i + run] == "\\":
+                    run += 1
+                if i + run < scan_lim and text[i + run] == '"':
+                    if (bs == 0 and run % 2 == 0) or (bs > 0 and run == bs):
+                        return i + run + 1, f"{q_tok}[REDACTED]{q_tok}"
+                    i += run + 1
+                    continue
+                i += run
+                continue
+            if c == '"' and bs == 0:
+                return i + 1, f"{q_tok}[REDACTED]{q_tok}"
+            i += 1
+        return (first_eol if first_eol is not None else i), f"{q_tok}[REDACTED]{q_tok}"
+    return None, None
+
+def _consume_indented_block(text, start_pos, n, base_indent, allow_keys=False):
+    last_end = start_pos
+    scan = start_pos
+    while scan < n:
+        if text[scan : scan + 2] == "\r\n":
+            nl_end = scan + 2
+        elif text[scan] in "\r\n":
+            nl_end = scan + 1
+        else:
+            break
+        k = nl_end
+        while k < n and text[k] in " \t":
+            k += 1
+        ind = k - nl_end
+        if k >= n or text[k] in "\r\n":
+            scan = k
+            continue
+        if ind <= base_indent:
+            break
+        if (not allow_keys) and (
+            text[k] in "{}[]" or JSON_KEY_LINE_RE.match(text, k) or YAML_KEY_LINE_RE.match(text, k)
+        ):
+            break
+        while k < n and text[k] not in "\r\n":
+            k += 1
+        last_end = k
+        scan = k
+    return last_end
+
+def redact_kv_values(text):
+    out, pos, n = [], 0, len(text)
+    cached_eol = -1
+    for m in KV_SECRET_KEY_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        key = m.group(1).lower()
+        val_start = m.end()
+        ls = text.rfind("\n", 0, m.start()) + 1
+        b_ind = 0
+        while ls + b_ind < m.start() and text[ls + b_ind] in " \t":
+            b_ind += 1
+        if text[ls + b_ind : ls + b_ind + 2] == "- ":
+            b_ind += 2
+        from_indented_nl = False
+        if val_start < n and text[val_start] in "\r\n":
+            nl_end = val_start + 2 if text[val_start : val_start + 2] == "\r\n" else val_start + 1
+            pk = nl_end
+            while pk < n and text[pk] in " \t":
+                pk += 1
+            ind_next = pk - nl_end
+            pk2 = pk
+            while pk2 < n and text[pk2] in " \t\r\n":
+                pk2 += 1
+            if pk2 < n and (
+                text[pk2] in "[{"
+                or (text[pk2] in "\"'\\" and not JSON_KEY_LINE_RE.match(text, pk2))
+                or text[pk2].isdigit()
+                or (text[pk2] == "-" and pk2 + 1 < n and text[pk2 + 1].isdigit())
+            ):
+                val_start = pk2
+            elif (
+                ind_next > b_ind
+                and pk < n
+                and text[pk] not in "\r\n{}[]"
+                and not JSON_KEY_LINE_RE.match(text, pk)
+                and not YAML_KEY_LINE_RE.match(text, pk)
+            ):
+                val_start = pk
+                from_indented_nl = True
+        out.append(text[pos:val_start])
+        if val_start >= n:
+            pos = n
+            break
+        is_full = key in FULL_LINE_KEYS or key.endswith(("authorization", "cookie")) or key.startswith(("authorization", "cookie"))
+        if not is_full and text.startswith("[REDACTED]", val_start):
+            after_r = val_start + 10
+            if after_r >= n or text[after_r] in " \t\r\n\",;}]":
+                out.append("[REDACTED]")
+                pos = after_r
+                continue
+        ch = text[val_start]
+        if ch in ("[", "{") and not text.startswith("[REDACTED]", val_start):
+            open_ch = ch
+            close_ch = "]" if ch == "[" else "}"
+            depth, i, in_q, q_bs = 0, val_start, None, 0
+            saw_escaped_delim = False
+            while i < n:
+                c = text[i]
+                if in_q == "'":
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == "'":
+                        in_q = None
+                    i += 1
+                    continue
+                if in_q == '"':
+                    if c == "\\":
+                        run = 0
+                        while i + run < n and text[i + run] == "\\":
+                            run += 1
+                        if i + run < n and text[i + run] == '"':
+                            if (q_bs == 0 and run % 2 == 0) or (q_bs > 0 and run == q_bs):
+                                in_q = None
+                            i += run + 1
+                            continue
+                        i += run
+                        continue
+                    if c == '"' and q_bs == 0:
+                        in_q = None
+                    i += 1
+                    continue
+                if c == "\\":
+                    run = 0
+                    while i + run < n and text[i + run] == "\\":
+                        run += 1
+                    if i + run < n and text[i + run] == '"':
+                        in_q, q_bs = '"', run
+                        saw_escaped_delim = True
+                        i += run + 1
+                        continue
+                    i += run
+                    continue
+                if c == '"':
+                    in_q, q_bs = '"', 0
+                elif c == "'":
+                    in_q, q_bs = "'", 0
+                elif c == open_ch:
+                    depth += 1
+                elif c == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            if depth == 0:
+                if saw_escaped_delim:
+                    out.append('\\"[REDACTED]\\"')
+                elif open_ch == "[":
+                    out.append('["[REDACTED]"]')
+                else:
+                    out.append('{"[REDACTED]":"[REDACTED]"}')
+            else:
+                out.append('"[REDACTED]"')
+            pos = i
+        elif ch in ("\\", '"', "'"):
+            q_end, q_rep = _scan_quoted_val(text, val_start, n)
+            if q_end is not None:
+                out.append(q_rep)
+                pos = q_end
+            else:
+                i = val_start
+                stop = "\r\n" if is_full else " \t\r\n\"',;}]"
+                while i < n and text[i] not in stop:
+                    i += 1
+                out.append("[REDACTED]")
+                pos = i
+        else:
+            i = val_start
+            if is_full:
+                if val_start > cached_eol:
+                    nl_n = text.find("\n", val_start)
+                    nl_r = text.find("\r", val_start)
+                    if nl_n == -1:
+                        cached_eol = nl_r if nl_r != -1 else n
+                    elif nl_r == -1:
+                        cached_eol = nl_n
+                    else:
+                        cached_eol = nl_n if nl_n < nl_r else nl_r
+                eol = cached_eol
+                m_jend = JSON_STR_END_RE.search(text, val_start, eol)
+                if m_jend is not None:
+                    i = m_jend.start()
+                else:
+                    i = eol
+                    while i < n:
+                        nl_end = i + 2 if text[i : i + 2] == "\r\n" else (i + 1 if text[i] in "\r\n" else i)
+                        if nl_end == i or nl_end >= n or text[nl_end] not in " \t":
+                            break
+                        k = nl_end
+                        while k < n and text[k] in " \t":
+                            k += 1
+                        if k >= n or text[k] in "\r\n{}[]" or JSON_KEY_LINE_RE.match(text, k):
+                            break
+                        while k < n and text[k] not in "\r\n":
+                            k += 1
+                        i = k
+            else:
+                while i < n and text[i] not in " \t\r\n\"',;}]":
+                    i += 1
+                raw_tok = text[val_start:i]
+                first_tok = raw_tok.lower()
+                if YAML_BLOCK_RE.fullmatch(raw_tok):
+                    eol_b = i
+                    while eol_b < n and text[eol_b] in " \t":
+                        eol_b += 1
+                    if eol_b >= n or text[eol_b] in "\r\n#":
+                        while eol_b < n and text[eol_b] not in "\r\n":
+                            eol_b += 1
+                        i = _consume_indented_block(text, eol_b, n, b_ind, allow_keys=True)
+                elif from_indented_nl:
+                    while i < n and text[i] not in "\r\n{}[]":
+                        i += 1
+                    i = _consume_indented_block(text, i, n, b_ind, allow_keys=False)
+                elif first_tok in AUTH_SCHEMES and i < n:
+                    j = i
+                    if text[j] in " \t":
+                        while j < n and text[j] in " \t":
+                            j += 1
+                    elif text[j] in "\r\n":
+                        nl_end = j + 2 if text[j : j + 2] == "\r\n" else j + 1
+                        if nl_end < n and text[nl_end] in " \t":
+                            j = nl_end
+                            while j < n and text[j] in " \t":
+                                j += 1
+                        else:
+                            j = i
+                    if j > i and j < n and text[j] not in "\r\n{}[]":
+                        if text[j] in ("\\", '"', "'"):
+                            if not JSON_KEY_LINE_RE.match(text, j):
+                                q_end, _ = _scan_quoted_val(text, j, n)
+                                if q_end is not None:
+                                    i = q_end
+                        else:
+                            k = j
+                            while k < n and text[k] not in " \t\r\n\"',;}]":
+                                k += 1
+                            if k > j and not KV_NEXT_PAIR_RE.match(text[j:k]):
+                                i = k
+                    elif j > i and text.startswith("[REDACTED]", j):
+                        i = j + 10
             out.append("[REDACTED]")
             pos = i
     out.append(text[pos:])
@@ -877,19 +1590,47 @@ def looks_like_binary_base64(content):
         or blob.startswith((b"%PDF-", b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b"))
     )
 
+def is_inline_svg(text):
+    s = text[:262144].lstrip("\ufeff \t\r\n")
+    for _ in range(32):
+        if s.startswith("<!--"):
+            end = s.find("-->", 4)
+            if end == -1:
+                return bool(re.search(r"<svg(?:\s|>|/)", text[:262144], re.I))
+            s = s[end + 3 :].lstrip(" \t\r\n")
+        elif s.startswith("<?"):
+            end = s.find("?>", 2)
+            if end == -1:
+                return False
+            s = s[end + 2 :].lstrip(" \t\r\n")
+        elif s[:9].lower() == "<!doctype":
+            end = s.find(">", 9)
+            if end == -1:
+                return False
+            s = s[end + 1 :].lstrip(" \t\r\n")
+        else:
+            break
+    return bool(re.match(r"<svg(?:\s|>|/)", s, re.I))
+
 def classify_binary_attachment(mime, name, content):
     nl = name.lower()
-    if mime == "image/svg+xml" or nl.endswith(".svg") or DATA_URI_SVG_RE.match(content[:160]):
+    head_clean = content[:2048].lstrip("\ufeff")
+    if mime == "image/svg+xml" or nl.endswith(".svg") or DATA_URI_SVG_RE.match(head_clean) or is_inline_svg(content):
         return "svg_excluded"
     if mime in IMG_MIMES or nl.endswith(IMG_EXTS):
         return "raster_image"
-    m_du = DATA_URI_B64_RE.match(content[:1024])
+    m_du = DATA_URI_B64_RE.match(head_clean)
     if m_du:
         du_mime = m_du.group(1).split(";", 1)[0].strip().lower()
-        du_payload = m_du.group(2)
         if du_mime == "image/svg+xml":
             return "svg_excluded"
-        if (du_mime and BIN_MIME_HINT_RE.search(du_mime)) or looks_like_binary_base64(du_payload):
+        return "binary_data_uri"
+    m_any = DATA_URI_ANY_RE.match(head_clean)
+    if m_any:
+        du_mime = m_any.group(1).split(";", 1)[0].strip().lower()
+        if du_mime == "image/svg+xml":
+            return "svg_excluded"
+        if (not du_mime) or BIN_MIME_HINT_RE.search(du_mime) or (not du_mime.startswith("text/") and du_mime not in TEXT_DATA_URI_MIMES):
             return "binary_data_uri"
     if mime.startswith(("image/", "video/", "audio/")) or mime in BIN_MIMES or (mime and BIN_MIME_HINT_RE.search(mime)) or nl.endswith(BIN_EXTS):
         return "binary_mime_or_ext"
@@ -977,11 +1718,22 @@ if len(sys.argv) < 2:
 
 list_mode = len(sys.argv) < 4 or sys.argv[3] == "--list"
 att_mode = (not list_mode) and len(sys.argv) >= 5 and sys.argv[4] == "--attachment"
+save_mode = (not list_mode) and (not att_mode) and len(sys.argv) >= 5 and sys.argv[4] == "--save-attachments"
 expected_id = None
 if not list_mode:
     expected_id = str(sys.argv[3])
     if expected_id in (".", "..") or not SAFE_ID_RE.fullmatch(expected_id):
         print(json.dumps({"error": "unsafe expected_id"}))
+        sys.exit(2)
+
+raw_save_args = []
+if save_mode:
+    if len(sys.argv) < 3 or sys.argv[2] == "-":
+        print(json.dumps({"error": "save_attachments_requires_run_dir"}))
+        sys.exit(2)
+    raw_save_args = [s.strip() for s in sys.argv[5:] if s.strip()]
+    if not raw_save_args:
+        print(json.dumps({"error": "missing_save_selectors"}))
         sys.exit(2)
 
 att_selector = None
@@ -1374,6 +2126,228 @@ if att_mode:
     emit_bounded_json(att_out, MAX_ATT_STDOUT_BYTES)
     sys.exit(0)
 
+if save_mode:
+    def _sel_exact(sel, aid_raw, aid_disp, raw_name, name_disp):
+        sl = sel.lower()
+        return (
+            sel == aid_raw or sel == aid_disp
+            or sel == raw_name or sel == name_disp
+            or sl == raw_name.lower() or sl == name_disp.lower()
+        )
+    def _sel_glob(sel, aid_raw, aid_disp, raw_name, name_disp):
+        sl = sel.lower()
+        return any(fnmatch.fnmatchcase(cand.lower(), sl) for cand in (aid_raw, aid_disp, raw_name, name_disp))
+
+    att_meta = []
+    for idx, (aid_raw, att) in enumerate(att_entries):
+        if not isinstance(att, dict):
+            continue
+        raw_name = str(att.get("name") or f"att-{idx}")
+        aid_disp = redact(aid_raw)[:64]
+        name_disp = redact(raw_name)[:80]
+        att_meta.append((idx, aid_raw, aid_disp, raw_name, name_disp, att))
+
+    if len(raw_save_args) == 1:
+        full_arg = raw_save_args[0]
+        if any(_sel_exact(full_arg, a_r, a_d, r_n, n_d) for _, a_r, a_d, r_n, n_d, _ in att_meta):
+            save_selectors = [full_arg]
+        else:
+            save_selectors = [s.strip() for s in full_arg.split(",") if s.strip()]
+    else:
+        save_selectors = raw_save_args
+    if not save_selectors:
+        print(json.dumps({"error": "missing_save_selectors"}))
+        sys.exit(2)
+
+    # Reserve AND create permanent manifest file handle BEFORE writing any attachment files
+    m_dest = None
+    m_fh = None
+    try:
+        for pass_num in range(1, 100):
+            cand_m = ensure_safe_subpath(trusted_out, "evidence", "raw", f"{expected_id}-saved-pass-{pass_num}.json", create_dirs=True)
+            try:
+                m_fh = open(cand_m, "xb")
+                m_dest = cand_m
+                break
+            except FileExistsError:
+                continue
+    except Exception as exc:
+        emit_bounded_json({
+            "mode": "save_attachments",
+            "result_id": expected_id,
+            "manifest_saved_to": None,
+            "saved_total": 0,
+            "saved": [],
+            "skipped_existing": [],
+            "unmatched_selectors": [],
+            "errors": [{"attachment_id": "_manifest", "name": f"{expected_id}-saved-pass", "error": f"write_blocked:{type(exc).__name__}"}],
+            "truncated": True,
+        }, MAX_STDOUT_BYTES)
+        sys.exit(1)
+    if m_dest is None or m_fh is None:
+        emit_bounded_json({
+            "mode": "save_attachments",
+            "result_id": expected_id,
+            "manifest_saved_to": None,
+            "saved_total": 0,
+            "saved": [],
+            "skipped_existing": [],
+            "unmatched_selectors": [],
+            "errors": [{"attachment_id": "_manifest", "name": f"{expected_id}-saved-pass", "error": "pass_manifest_limit_reached"}],
+            "truncated": True,
+        }, MAX_STDOUT_BYTES)
+        sys.exit(1)
+
+    selected_idx = []
+    seen_sel_idx = set()
+    unmatched = []
+    exact_matched_sels = set()
+    # Pass 1: resolve ALL exact ID/name selectors globally before ANY glob expansion
+    for sel_i, sel in enumerate(save_selectors):
+        exact_hits = [entry for entry in att_meta if _sel_exact(sel, entry[1], entry[2], entry[3], entry[4])]
+        if exact_hits:
+            exact_matched_sels.add(sel_i)
+            for entry in exact_hits:
+                if entry[0] not in seen_sel_idx:
+                    seen_sel_idx.add(entry[0])
+                    selected_idx.append(entry)
+    # Pass 2: expand glob selectors after all exact targets are queued
+    for sel_i, sel in enumerate(save_selectors):
+        if sel_i in exact_matched_sels:
+            continue
+        if any(ch in sel for ch in "*?["):
+            hits = [entry for entry in att_meta if _sel_glob(sel, entry[1], entry[2], entry[3], entry[4])]
+        else:
+            hits = []
+        if not hits:
+            unmatched.append(redact(sel)[:80])
+            continue
+        for entry in hits:
+            if entry[0] not in seen_sel_idx:
+                seen_sel_idx.add(entry[0])
+                selected_idx.append(entry)
+    saved_list, skipped_existing, save_errs = [], [], []
+    sv_cnt, sv_bytes = 0, 0
+    sv_trunc = False
+    for idx, aid_raw, aid_disp, raw_name, name_disp, att in selected_idx:
+        mime = str(att.get("contentType") or att.get("type") or "").split(";", 1)[0].strip().lower()
+        content = att.get("content")
+        if not isinstance(content, str) or content == "":
+            save_errs.append({"attachment_id": aid_disp, "name": name_disp, "error": "attachment_has_no_content"})
+            continue
+        bin_kind = classify_binary_attachment(mime, raw_name, content)
+        if bin_kind is not None:
+            save_errs.append({"attachment_id": aid_disp, "name": name_disp, "error": f"binary_attachment_not_text:{bin_kind}"})
+            continue
+        if sv_cnt >= MAX_SAVED_TEXT_ATTS:
+            sv_trunc = True
+            save_errs.append({"attachment_id": aid_disp, "name": name_disp, "error": "saved_attachment_limit_reached"})
+            continue
+        capped_c, raw_c = cap_utf8_text(content, MAX_CLASSIFY_BYTES)
+        red_c, red_c_cap = cap_utf8_text(redact(capped_c), MAX_CLASSIFY_BYTES)
+        sz_cap = raw_c or red_c_cap
+        if sz_cap:
+            sv_trunc = True
+        red_b = red_c.encode("utf-8")
+        if sv_bytes + len(red_b) > MAX_TOTAL_SAVED_TEXT_BYTES:
+            sv_trunc = True
+            save_errs.append({"attachment_id": aid_disp, "name": name_disp, "error": "saved_total_bytes_limit_reached"})
+            continue
+        try:
+            fname = f"att-{idx}-{safe_slug(name_disp)}.txt"
+            dest = ensure_safe_subpath(trusted_out, "evidence", "attachments", expected_id, fname, create_dirs=True)
+            if dest.exists():
+                same_c = None
+                try:
+                    same_c = (dest.read_bytes() == red_b)
+                except Exception:
+                    same_c = False
+                ex_e = {"attachment_id": aid_disp, "name": name_disp, "existing_path": str(dest.relative_to(trusted_out)), "same_content": same_c}
+                if sz_cap:
+                    ex_e["saved_truncated"] = True
+                skipped_existing.append(ex_e)
+            else:
+                with open(dest, "xb") as fh:
+                    fh.write(red_b)
+                sv_cnt += 1
+                sv_bytes += len(red_b)
+                entry_s = {"attachment_id": aid_disp, "name": name_disp, "saved_to": str(dest.relative_to(trusted_out)), "size_bytes": len(red_b)}
+                if sz_cap:
+                    entry_s["saved_truncated"] = True
+                saved_list.append(entry_s)
+        except Exception as exc:
+            sv_trunc = True
+            save_errs.append({"attachment_id": aid_disp, "name": name_disp, "error": f"write_blocked:{type(exc).__name__}"})
+
+    manifest_saved_to = None
+    pass_manifest = {
+        "mode": "save_attachments",
+        "result_id": expected_id,
+        "selectors": [redact(s)[:120] for s in save_selectors[:50]],
+        "saved_total": len(saved_list),
+        "saved": saved_list,
+        "skipped_existing": list(skipped_existing),
+        "unmatched_selectors": list(unmatched),
+        "errors": list(save_errs),
+        "truncated": sv_trunc,
+        "manifest_truncated": False,
+    }
+    m_bytes = json.dumps(pass_manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(m_bytes) > MAX_PASS_MANIFEST_BYTES:
+        pass_manifest["manifest_truncated"] = True
+        for mk in ("unmatched_selectors", "skipped_existing", "errors"):
+            if len(m_bytes) > MAX_PASS_MANIFEST_BYTES and pass_manifest[mk]:
+                orig_ml = pass_manifest[mk]
+                lo, hi = 0, len(orig_ml)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    pass_manifest[mk] = orig_ml[:mid]
+                    if len(json.dumps(pass_manifest, ensure_ascii=False, indent=2).encode("utf-8")) <= MAX_PASS_MANIFEST_BYTES:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                pass_manifest[mk] = orig_ml[:lo]
+                m_bytes = json.dumps(pass_manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    manifest_failed = False
+    try:
+        try:
+            m_fh.write(m_bytes)
+            m_fh.flush()
+        finally:
+            m_fh.close()
+        manifest_saved_to = str(m_dest.relative_to(trusted_out))
+    except Exception as exc:
+        manifest_failed = True
+        sv_trunc = True
+        save_errs.append({"attachment_id": "_manifest", "name": m_dest.name, "error": f"write_blocked:{type(exc).__name__}"})
+
+    sv_out = {
+        "mode": "save_attachments",
+        "result_id": expected_id,
+        "manifest_saved_to": manifest_saved_to,
+        "saved_total": len(saved_list),
+        "saved": saved_list,
+        "skipped_existing": skipped_existing,
+        "unmatched_selectors": unmatched,
+        "errors": save_errs,
+        "truncated": sv_trunc,
+    }
+    for trim_k in ("unmatched_selectors", "skipped_existing", "errors", "saved"):
+        if worst_case_bytes(sv_out) > MAX_STDOUT_BYTES and sv_out[trim_k]:
+            orig_l = sv_out[trim_k]
+            sv_out["truncated"] = True
+            lo, hi = 0, len(orig_l)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                sv_out[trim_k] = orig_l[:mid]
+                if worst_case_bytes(sv_out) <= MAX_STDOUT_BYTES:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            sv_out[trim_k] = orig_l[:lo]
+    emit_bounded_json(sv_out, MAX_STDOUT_BYTES)
+    sys.exit(1 if manifest_failed else 0)
+
 default_keys = "operUID,rqUID,requestId,request_id,correlationId,corrId,corr,traceId,trace_id,traceparent"
 corr_keys = [k.strip() for k in (sys.argv[4] if len(sys.argv) > 4 else default_keys).split(",") if k.strip()]
 key_alt = "|".join(re.escape(k) for k in corr_keys)
@@ -1481,15 +2455,27 @@ res_trace_raw = str(sd.get("trace") or item.get("trace") or "")
 node_msg_raw = primary_node[1] if primary_node else ""
 node_trace_raw = primary_node[2] if primary_node else ""
 
-msg = redact(res_msg_raw or node_msg_raw)
-trace = redact(res_trace_raw or node_trace_raw)
-step_msg = redact(node_msg_raw) if (node_msg_raw and node_msg_raw != res_msg_raw) else None
-step_trace = redact(node_trace_raw) if (node_trace_raw and node_trace_raw != res_trace_raw) else None
+msg_pre, msg_pre_t = cap_utf8_text(res_msg_raw or node_msg_raw, MAX_RAW_PRE_REDACT_BYTES)
+tr_pre, tr_pre_t = cap_utf8_text(res_trace_raw or node_trace_raw, MAX_RAW_PRE_REDACT_BYTES)
+msg, msg_post_t = cap_utf8_text(redact(msg_pre), MAX_RAW_MSG_BYTES)
+trace, tr_post_t = cap_utf8_text(redact(tr_pre), MAX_RAW_TRACE_BYTES)
+step_msg = None
+step_trace = None
+step_msg_trunc = False
+step_trace_trunc = False
+if node_msg_raw and node_msg_raw != res_msg_raw:
+    sm_pre, sm_pre_t = cap_utf8_text(node_msg_raw, MAX_RAW_PRE_REDACT_BYTES)
+    step_msg, sm_post_t = cap_utf8_text(redact(sm_pre), MAX_RAW_MSG_BYTES)
+    step_msg_trunc = sm_pre_t or sm_post_t
+if node_trace_raw and node_trace_raw != res_trace_raw:
+    st_pre, st_pre_t = cap_utf8_text(node_trace_raw, MAX_RAW_PRE_REDACT_BYTES)
+    step_trace, st_post_t = cap_utf8_text(redact(st_pre), MAX_RAW_TRACE_BYTES)
+    step_trace_trunc = st_pre_t or st_post_t
 
-own_pairs = set(extract_pairs(f"{msg}\n{trace}\n{step_msg or ''}\n{step_trace or ''}"))
+seed_pairs = frozenset(extract_pairs(f"{msg}\n{trace}\n{step_msg or ''}\n{step_trace or ''}"))
+own_pairs = set(seed_pairs)
+step_corr_pairs = set()
 text_atts, screenshots, shot_errors, att_errors, all_attachments = [], [], [], [], []
-saved_text_count = 0
-saved_text_bytes = 0
 
 for idx, (aid_raw, att) in enumerate(att_entries):
     if not isinstance(att, dict):
@@ -1499,9 +2485,9 @@ for idx, (aid_raw, att) in enumerate(att_entries):
     name = clip(redact(raw_name), 80)
     mime = str(att.get("contentType") or att.get("type") or "").split(";", 1)[0].strip().lower()
     content = att.get("content")
-    if not isinstance(content, str):
+    if not isinstance(content, str) or content == "":
         sz_raw = att.get("contentLength") if att.get("contentLength") is not None else att.get("size")
-        sz_val = sz_raw if (type(sz_raw) is int and sz_raw >= 0) else None
+        sz_val = sz_raw if (type(sz_raw) is int and sz_raw >= 0) else (0 if content == "" else None)
         all_attachments.append({"attachment_id": aid, "name": name, "kind": "metadata_only", "size_bytes": sz_val, "total_lines": None, "saved_to": None})
         continue
     bin_kind = classify_binary_attachment(mime, raw_name, content)
@@ -1562,6 +2548,7 @@ for idx, (aid_raw, att) in enumerate(att_entries):
     size_capped = raw_size_capped or red_size_capped
     if size_capped:
         was_truncated = True
+    has_own_corr = False
     if raw_size_capped:
         kind = "truncated_unclassified"
     else:
@@ -1571,51 +2558,29 @@ for idx, (aid_raw, att) in enumerate(att_entries):
         max_per_key = max((len(vs) for vs in by_key.values()), default=0)
         if max_per_key <= 1:
             kind = "own_attachment"
+            has_own_corr = bool(by_key)
             for k, vs in by_key.items():
                 for v in vs:
                     own_pairs.add((k, v))
+                    if aid in all_step_atts:
+                        step_corr_pairs.add((k, v))
         elif max_per_key <= 3:
             kind = "ambiguous_multi_op"
         else:
             kind = "shared_log"
-    saved_att = None
-    if trusted_out is not None:
-        if saved_text_count >= MAX_SAVED_TEXT_ATTS:
-            was_truncated = True
-            att_errors.append({"attachment_id": aid, "name": name, "error": "saved_attachment_limit_reached"})
-        else:
-            red_bytes = red_content.encode("utf-8")
-            if saved_text_bytes + len(red_bytes) > MAX_TOTAL_SAVED_TEXT_BYTES:
-                was_truncated = True
-                att_errors.append({"attachment_id": aid, "name": name, "error": "saved_total_bytes_limit_reached"})
-            else:
-                try:
-                    fname = f"att-{idx}-{safe_slug(name)}.txt"
-                    dest = ensure_safe_subpath(trusted_out, "evidence", "attachments", expected_id, fname, create_dirs=True)
-                    if dest.exists():
-                        was_truncated = True
-                        att_errors.append({"attachment_id": aid, "name": name, "error": "refused_overwrite"})
-                    else:
-                        with open(dest, "xb") as fh:
-                            fh.write(red_bytes)
-                        saved_att = str(dest.relative_to(trusted_out))
-                        saved_text_count += 1
-                        saved_text_bytes += len(red_bytes)
-                except Exception as exc:
-                    was_truncated = True
-                    att_errors.append({"attachment_id": aid, "name": name, "error": f"write_blocked:{type(exc).__name__}"})
+    cat_pos = len(all_attachments)
     cat_entry = {
         "attachment_id": aid,
         "name": name,
         "kind": kind,
         "size_bytes": raw_size_bytes,
         "total_lines": len(red_content.splitlines()),
-        "saved_to": saved_att,
+        "saved_to": None,
     }
     if size_capped:
         cat_entry["saved_truncated"] = True
     all_attachments.append(cat_entry)
-    text_atts.append((aid, name, red_content, kind, saved_att))
+    text_atts.append((aid, name, red_content, kind, idx, cat_pos, has_own_corr))
 
 OK_CODES = frozenset({
     "0", "00", "000", "0000",
@@ -1789,26 +2754,44 @@ def line_matches_pairs(ln, pairs):
             return True
     return False
 
+direct_pairs = seed_pairs | frozenset(step_corr_pairs)
 base_pairs = frozenset(own_pairs)
+direct_hop1_discovered = set()
 hop1_discovered = set()
-for aid, name, content, kind, _ in text_atts:
+for aid, name, content, kind, _, _, _ in text_atts:
     if kind == "own_attachment":
         continue
     _, ev_iter = open_log_events(content)
     for _, ev_text in ev_iter:
-        if base_pairs and line_matches_pairs(ev_text, base_pairs):
+        if direct_pairs and line_matches_pairs(ev_text, direct_pairs):
+            ev_pairs = extract_pairs(ev_text)
+            if not event_is_ambiguous_multi_op(ev_pairs):
+                direct_hop1_discovered.update(ev_pairs)
+                hop1_discovered.update(ev_pairs)
+        elif base_pairs and line_matches_pairs(ev_text, base_pairs):
             ev_pairs = extract_pairs(ev_text)
             if not event_is_ambiguous_multi_op(ev_pairs):
                 hop1_discovered.update(ev_pairs)
+direct_hop1_pairs = frozenset(direct_hop1_discovered) - direct_pairs
 final_pairs = base_pairs | frozenset(hop1_discovered)
 corr_vals = tuple(sorted({v for _, v in final_pairs if len(v) >= 4}, key=len, reverse=True))
 
 log_extracts = []
 extract_prios = []
-for aid, name, content, kind, saved_att in text_atts:
+extract_line_keys = []
+extract_tiers = []
+save_candidates = []
+for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enumerate(text_atts):
     lines = content.splitlines()
     is_whole_array, ev_iter = open_log_events(content)
     fallback_excerpt = False
+    direct_same_event_err = False
+    direct_att_err = False
+    direct_any = False
+    direct_h1_err = False
+    direct_h1_any = False
+    expanded_err = False
+    expanded_any = False
     if kind == "own_attachment":
         cands_by_idx = {}
         prev_lines = []
@@ -1818,24 +2801,35 @@ for aid, name, content, kind, saved_att in text_atts:
         for ev_i, (lineno, ev_text) in enumerate(ev_iter):
             prio = line_priority(ev_text)
             has_txt = bool(ev_text.strip())
+            ev_m_dir = bool(direct_pairs and line_matches_pairs(ev_text, direct_pairs))
+            ev_m_h1 = (not ev_m_dir) and bool(direct_hop1_pairs and line_matches_pairs(ev_text, direct_hop1_pairs))
+            if ev_m_dir:
+                direct_any = True
+                if prio >= 2:
+                    direct_same_event_err = True
+            elif ev_m_h1:
+                direct_h1_any = True
+                if prio >= 2:
+                    direct_h1_err = True
+            ev_rank = 3 if ev_m_dir else (2 if ev_m_h1 else 0)
             if has_txt:
                 nonempty_count += 1
                 if len(head_nonempty) < 4:
-                    head_nonempty.append((ev_i, lineno, ev_text))
-                tail_nonempty.append((ev_i, lineno, ev_text))
+                    head_nonempty.append((ev_i, ev_rank, lineno, ev_text))
+                tail_nonempty.append((ev_i, ev_rank, lineno, ev_text))
                 if len(tail_nonempty) > 4:
                     tail_nonempty.pop(0)
             if prio > 0:
-                cands_by_idx[ev_i] = (prio, lineno, ev_text)
+                cands_by_idx[ev_i] = (ev_rank, prio, lineno, ev_text)
                 if prio == 2 and not is_whole_array:
-                    for p_i, p_ln, p_txt in prev_lines:
-                        cands_by_idx.setdefault(p_i, (0, p_ln, p_txt))
+                    for p_i, p_rk, p_ln, p_txt in prev_lines:
+                        cands_by_idx.setdefault(p_i, (p_rk, 0, p_ln, p_txt))
                     after_rem = 2
             elif after_rem > 0 and has_txt and not is_whole_array:
-                cands_by_idx.setdefault(ev_i, (0, lineno, ev_text))
+                cands_by_idx.setdefault(ev_i, (ev_rank, 0, lineno, ev_text))
                 after_rem -= 1
             if has_txt:
-                prev_lines.append((ev_i, lineno, ev_text))
+                prev_lines.append((ev_i, ev_rank, lineno, ev_text))
                 if len(prev_lines) > 2:
                     prev_lines.pop(0)
         if cands_by_idx:
@@ -1843,59 +2837,260 @@ for aid, name, content, kind, saved_att in text_atts:
         else:
             seen_ev = set()
             candidates = []
-            for e_i, ln_no, txt in head_nonempty + tail_nonempty:
+            for e_i, e_rk, ln_no, txt in head_nonempty + tail_nonempty:
                 if e_i not in seen_ev:
                     seen_ev.add(e_i)
-                    candidates.append((0, ln_no, txt))
+                    candidates.append((e_rk, 0, ln_no, txt))
             if not candidates and content.strip():
-                candidates = [(0, 1, content.strip())]
+                candidates = [(0, 0, 1, content.strip())]
             fallback_excerpt = bool(candidates)
             if nonempty_count > len(candidates):
                 was_truncated = True
+        own_max_p = max((c[1] for c in candidates), default=-1)
+        whole_s = content.strip()
+        is_single_struct = False
+        if whole_s.startswith("{") and whole_s.endswith("}"):
+            try:
+                is_single_struct = isinstance(json.loads(whole_s), dict)
+            except Exception:
+                is_single_struct = False
+        elif whole_s.startswith("<") and whole_s.endswith(">") and not is_whole_array:
+            is_single_struct = True
+        if direct_pairs and line_matches_pairs(content, direct_pairs):
+            direct_any = True
+            if own_max_p >= 2 and not direct_same_event_err:
+                if is_single_struct:
+                    direct_same_event_err = True
+                else:
+                    direct_att_err = True
+        elif direct_hop1_pairs and line_matches_pairs(content, direct_hop1_pairs):
+            direct_h1_any = True
+            if own_max_p >= 2 and is_single_struct:
+                direct_h1_err = True
     else:
         candidates = []
         for lineno, ev_text in ev_iter:
             prio = line_priority(ev_text)
-            if final_pairs and line_matches_pairs(ev_text, final_pairs):
-                candidates.append((prio, lineno, ev_text))
+            if direct_pairs and line_matches_pairs(ev_text, direct_pairs):
+                direct_any = True
+                if prio >= 2:
+                    direct_same_event_err = True
+                candidates.append((3, prio, lineno, ev_text))
+            elif direct_hop1_pairs and line_matches_pairs(ev_text, direct_hop1_pairs):
+                direct_h1_any = True
+                if prio >= 2:
+                    direct_h1_err = True
+                candidates.append((2, prio, lineno, ev_text))
+            elif final_pairs and line_matches_pairs(ev_text, final_pairs):
+                expanded_any = True
+                if prio >= 2:
+                    expanded_err = True
+                candidates.append((1, prio, lineno, ev_text))
     if len(candidates) > 12:
         was_truncated = True
-        candidates.sort(key=lambda x: (-x[0], x[1]))
-        candidates = sorted(candidates[:12], key=lambda x: x[1])
-    picked = [[lineno, clip_line_window(ln, MAX_LINE_CHARS, corr_vals)] for _, lineno, ln in candidates]
-    prios = [prio for prio, _, _ in candidates]
+        candidates.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        candidates = sorted(candidates[:12], key=lambda x: x[2])
+    picked = [[lineno, clip_line_window(ln, MAX_LINE_CHARS, corr_vals)] for _, _, lineno, ln in candidates]
+    prios = [prio for _, prio, _, _ in candidates]
+    line_keys = [(prio, rk) for rk, prio, _, _ in candidates]
+    op_matched = bool(picked) if kind != "own_attachment" else None
     log_extracts.append({
         "attachment_id": aid,
         "name": name,
         "kind": kind,
         "total_lines": len(lines),
-        "saved_to": saved_att,
-        "operation_matched": bool(picked) if kind != "own_attachment" else None,
+        "saved_to": None,
+        "operation_matched": op_matched,
         "fallback_excerpt": fallback_excerpt,
         "lines": picked,
     })
     extract_prios.append(prios)
+    extract_line_keys.append(line_keys)
+    max_p = max(prios, default=-1)
+    is_step = aid in all_step_atts
+    tier = (
+        0 if (is_step and (direct_same_event_err or direct_any or max_p >= 2)) else
+        1 if direct_same_event_err else
+        2 if direct_att_err else
+        3 if direct_any else
+        4 if direct_h1_err else
+        5 if direct_h1_any else
+        6 if expanded_err else
+        7 if expanded_any else
+        8 if (max_p >= 2) else
+        9 if is_step else
+        10 if (kind == "own_attachment" and (max_p >= 1 or has_own_corr)) else
+        11 if (kind == "own_attachment") else
+        12
+    )
+    extract_tiers.append(tier)
+    save_candidates.append(((tier, -max_p, len(content), orig_idx), ex_pos, cat_pos, orig_idx, aid, name, content))
+
+has_att_content = any(
+    isinstance(a, dict) and isinstance(a.get("content"), str) and bool(a["content"])
+    for _, a in att_entries
+)
+has_l2_struct = (
+    bool(att_entries)
+    or bool(scenario_roots(item.get("scenario")))
+    or bool(before_fx)
+    or bool(after_fx)
+)
+det_level = "L3" if has_att_content else ("L2" if has_l2_struct else "L1")
+
+saved_text_count = 0
+saved_text_bytes = 0
+unsaved_text_atts = 0
+details_saved_to = None
+details_superseded_previous = False
+if trusted_out is not None:
+    save_candidates.sort(key=lambda t: t[0])
+    for _, ex_pos, cat_pos, orig_idx, aid, name, red_content in save_candidates:
+        if saved_text_count >= MAX_SAVED_TEXT_ATTS:
+            was_truncated = True
+            unsaved_text_atts += 1
+            att_errors.append({"attachment_id": aid, "name": name, "error": "saved_attachment_limit_reached"})
+            continue
+        red_bytes = red_content.encode("utf-8")
+        if saved_text_bytes + len(red_bytes) > MAX_TOTAL_SAVED_TEXT_BYTES:
+            was_truncated = True
+            unsaved_text_atts += 1
+            att_errors.append({"attachment_id": aid, "name": name, "error": "saved_total_bytes_limit_reached"})
+            continue
+        try:
+            fname = f"att-{orig_idx}-{safe_slug(name)}.txt"
+            dest = ensure_safe_subpath(trusted_out, "evidence", "attachments", expected_id, fname, create_dirs=True)
+            if dest.exists():
+                was_truncated = True
+                unsaved_text_atts += 1
+                att_errors.append({"attachment_id": aid, "name": name, "error": "refused_overwrite"})
+            else:
+                with open(dest, "xb") as fh:
+                    fh.write(red_bytes)
+                rel_p = str(dest.relative_to(trusted_out))
+                all_attachments[cat_pos]["saved_to"] = rel_p
+                log_extracts[ex_pos]["saved_to"] = rel_p
+                saved_text_count += 1
+                saved_text_bytes += len(red_bytes)
+        except Exception as exc:
+            was_truncated = True
+            unsaved_text_atts += 1
+            att_errors.append({"attachment_id": aid, "name": name, "error": f"write_blocked:{type(exc).__name__}"})
+
+    ranked_se = sorted(
+        enumerate(zip(log_extracts, extract_prios, extract_tiers)),
+        key=lambda t: (0 if t[1][0].get("saved_to") else 1, t[1][2], -max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
+    )
+    snap_extracts = [t[1][0] for t in ranked_se[:MAX_DETAILS_LOG_EXTRACTS]]
+    snap_keep_ids = {ex["attachment_id"] for ex in snap_extracts}
+    ranked_sa = sorted(
+        enumerate(all_attachments),
+        key=lambda t: (0 if t[1].get("saved_to") else 1, 0 if t[1]["attachment_id"] in snap_keep_ids else 1, t[0]),
+    )
+    snap_atts = [t[1] for t in ranked_sa[:MAX_DETAILS_CATALOG_ATTS]]
+    det_trunc = (len(snap_extracts) < len(log_extracts)) or (len(snap_atts) < len(all_attachments))
+    details_snap = {
+        "result_id": expected_id,
+        "acquisition_level": det_level,
+        "phase": phase,
+        "failed_step_path": redact(primary_node[0])[:1000] if primary_node else None,
+        "failed_step_message": step_msg,
+        "failed_step_message_truncated": step_msg_trunc,
+        "failed_step_trace": step_trace,
+        "failed_step_trace_truncated": step_trace_trunc,
+        "failed_step_attachment_ids": all_step_atts[:20],
+        "secondary_failures": secondary,
+        "message": msg or None,
+        "trace": trace or None,
+        "message_truncated": msg_pre_t or msg_post_t,
+        "trace_truncated": tr_pre_t or tr_post_t,
+        "own_correlation_pairs": [{"key": k[:40], "value": redact(v)[:80]} for k, v in sorted(base_pairs)[:20]],
+        "screenshots": screenshots,
+        "total_attachments_count": len(all_attachments),
+        "total_log_extracts_count": len(log_extracts),
+        "all_attachments": snap_atts,
+        "log_extracts": snap_extracts,
+        "details_truncated": det_trunc,
+    }
+    det_bytes = json.dumps(details_snap, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(det_bytes) > MAX_DETAILS_SNAP_BYTES:
+        details_snap["details_truncated"] = True
+        was_truncated = True
+        for d_k in ("log_extracts", "all_attachments"):
+            if len(det_bytes) > MAX_DETAILS_SNAP_BYTES and details_snap[d_k]:
+                orig_dl = details_snap[d_k]
+                lo, hi = 0, len(orig_dl)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    details_snap[d_k] = orig_dl[:mid]
+                    if len(json.dumps(details_snap, ensure_ascii=False, indent=2).encode("utf-8")) <= MAX_DETAILS_SNAP_BYTES:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                details_snap[d_k] = orig_dl[:lo]
+                det_bytes = json.dumps(details_snap, ensure_ascii=False, indent=2).encode("utf-8")
+        for f_name, t_flag in (
+            ("trace", "trace_truncated"),
+            ("failed_step_trace", "failed_step_trace_truncated"),
+            ("message", "message_truncated"),
+            ("failed_step_message", "failed_step_message_truncated"),
+        ):
+            while len(det_bytes) > MAX_DETAILS_SNAP_BYTES and details_snap.get(f_name) and len(details_snap[f_name]) > 1024:
+                details_snap[f_name] = details_snap[f_name][: len(details_snap[f_name]) // 2]
+                details_snap[t_flag] = True
+                det_bytes = json.dumps(details_snap, ensure_ascii=False, indent=2).encode("utf-8")
+    try:
+        saved_ver = False
+        for ver in range(1, 10):
+            det_fname = f"{expected_id}-{det_level}.json" if ver == 1 else f"{expected_id}-{det_level}-v{ver}.json"
+            det_dest = ensure_safe_subpath(trusted_out, "evidence", "raw", det_fname, create_dirs=True)
+            if det_dest.exists():
+                if det_dest.read_bytes() == det_bytes:
+                    details_saved_to = str(det_dest.relative_to(trusted_out))
+                    details_superseded_previous = (ver > 1)
+                    saved_ver = True
+                    break
+                continue
+            with open(det_dest, "xb") as fh:
+                fh.write(det_bytes)
+            details_saved_to = str(det_dest.relative_to(trusted_out))
+            details_superseded_previous = (ver > 1)
+            saved_ver = True
+            break
+        if not saved_ver:
+            was_truncated = True
+            att_errors.append({"attachment_id": "_details", "name": f"{expected_id}-{det_level}.json", "error": "details_version_limit_reached"})
+    except Exception as exc:
+        was_truncated = True
+        att_errors.append({"attachment_id": "_details", "name": f"{expected_id}-{det_level}.json", "error": f"write_blocked:{type(exc).__name__}"})
 
 trace_lines = trace.splitlines()
 step_trace_lines = step_trace.splitlines() if step_trace else []
 if len(log_extracts) > MAX_LOG_EXTRACTS:
     was_truncated = True
-    ranked = sorted(
-        enumerate(zip(log_extracts, extract_prios)),
-        key=lambda t: (-max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
-    )[:MAX_LOG_EXTRACTS]
-    ranked.sort(key=lambda t: t[0])
-    log_extracts = [t[1][0] for t in ranked]
-    extract_prios = [t[1][1] for t in ranked]
+ranked = sorted(
+    enumerate(zip(log_extracts, extract_prios, extract_tiers, extract_line_keys)),
+    key=lambda t: (t[1][2], -max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
+)[:MAX_LOG_EXTRACTS]
+log_extracts = [t[1][0] for t in ranked]
+extract_line_keys = [t[1][3] for t in ranked]
 if len(all_attachments) > MAX_CATALOG_ATTS:
     was_truncated = True
-    all_attachments = all_attachments[:MAX_CATALOG_ATTS]
+    keep_ids = {ex["attachment_id"] for ex in log_extracts}
+    ranked_cat = sorted(
+        enumerate(all_attachments),
+        key=lambda t: (0 if t[1]["attachment_id"] in keep_ids else 1, 0 if t[1].get("saved_to") else 1, t[0]),
+    )[:MAX_CATALOG_ATTS]
+    all_attachments = [t[1] for t in ranked_cat]
 if len(trace_lines) > 15 or len(step_trace_lines) > 8 or len(base_pairs) > 8 or len(shot_errors) > 5 or len(att_errors) > 5 or len(secondary) > 3:
     was_truncated = True
 
 out = {
     "result_id": expected_id,
+    "acquisition_level": det_level,
     "phase": phase,
+    "details_saved_to": details_saved_to,
+    "details_superseded_previous": details_superseded_previous,
     "failed_step_path": failed_step,
     "failed_step_message": clip(step_msg, 300) if step_msg else None,
     "failed_step_trace_head": clip("\n".join(step_trace_lines[:8]), 400) if step_trace else None,
@@ -1907,24 +3102,35 @@ out = {
     "screenshots": screenshots,
     "screenshot_errors": shot_errors[:5],
     "attachment_errors": att_errors[:5],
+    "unsaved_text_attachments": unsaved_text_atts,
     "all_attachments": all_attachments,
     "log_extracts": log_extracts,
     "truncated": was_truncated,
 }
 
-extract_prios = extract_prios[:MAX_LOG_EXTRACTS]
+extract_line_keys = extract_line_keys[:MAX_LOG_EXTRACTS]
 def _drop_line_prio(target_prio):
+    best = None
     for ex_idx in range(len(out["log_extracts"]) - 1, -1, -1):
-        ex = out["log_extracts"][ex_idx]
-        pr = extract_prios[ex_idx]
-        for pos in range(len(pr) - 1, -1, -1):
-            if pr[pos] == target_prio:
-                ex["lines"].pop(pos)
-                pr.pop(pos)
-                if not ex["lines"]:
-                    ex["fallback_excerpt"] = False
-                return True
-    return False
+        lk = extract_line_keys[ex_idx]
+        for pos in range(len(lk) - 1, -1, -1):
+            if lk[pos][0] == target_prio:
+                cand_rk = lk[pos][1]
+                if best is None or cand_rk < best[0]:
+                    best = (cand_rk, ex_idx, pos)
+                    if cand_rk == 0:
+                        break
+        if best is not None and best[0] == 0:
+            break
+    if best is None:
+        return False
+    _, ex_idx, pos = best
+    ex = out["log_extracts"][ex_idx]
+    ex["lines"].pop(pos)
+    extract_line_keys[ex_idx].pop(pos)
+    if not ex["lines"]:
+        ex["fallback_excerpt"] = False
+    return True
 
 while worst_case_bytes(out) > MAX_STDOUT_BYTES:
     out["truncated"] = True
@@ -1933,7 +3139,7 @@ while worst_case_bytes(out) > MAX_STDOUT_BYTES:
     empty_idx = next((i for i in range(len(out["log_extracts"]) - 1, -1, -1) if not out["log_extracts"][i]["lines"]), None)
     if empty_idx is not None:
         out["log_extracts"].pop(empty_idx)
-        extract_prios.pop(empty_idx)
+        extract_line_keys.pop(empty_idx)
         continue
     active_ids = {ex["attachment_id"] for ex in out["log_extracts"]}
     extra_cat = next((i for i in range(len(out["all_attachments"]) - 1, -1, -1) if out["all_attachments"][i]["attachment_id"] not in active_ids), None)
@@ -1947,7 +3153,7 @@ while worst_case_bytes(out) > MAX_STDOUT_BYTES:
         continue
     if out["log_extracts"]:
         out["log_extracts"].pop()
-        extract_prios.pop()
+        extract_line_keys.pop()
         continue
     shrunk = False
     for field in ("failed_step_trace_head", "trace_head", "failed_step_message", "message"):
@@ -1976,10 +3182,10 @@ sys.stdout.write(render_json(out))
 
 ## Рецепт 3: Полная механическая сверка инвариантов `triage-result.json` и `manifest.json`
 
-**Аргументы:** `<triage-result.json> <repo_root> [inventory/summary.json]`
+**Аргументы:** `<triage-result.json> <repo_root> [inventory/summary.json] [--standalone]` *(по умолчанию режим fail-closed для каталога прогона `workspace`/`isolated`: соседний `manifest.json` и все снимки цитат `evidence/<EID>.json` обязательны; флаг `--standalone` предназначен строго для проверки изолированных фикстур-примеров без каталога прогона)*
 **Что реально проверяет:**
 - ключевые структурные инварианты канонического `triage-result.json` (`schema_version == "1.0"`, `analysis_only == true`, безопасный `run_id`/`project_id`/`launch_id` без `.`/`..`, обязательные ключи/типы, канонические `problem_id` `^P[0-9]{3,}$` и `evidence_id` `^E[0-9]{2,}$` с отказом на воркер-локальные `P001-E01`, допустимые enum) и выдачу `checks.structure` *(полная JSON Schema Draft 2020-12 проверка дополнительно требует валидатор схемы, если доступен)*;
-- при наличии `<run_dir>/manifest.json` — строгую проверку манифеста по `manifest.schema.json` (`additionalProperties: false` на всех вложенных объектах, все 8 обязательных полей верхнего уровня, типы/enum и согласованность `run_id`/`scope`/`retired_problem_ids` с `triage-result.json`) с выдачей отдельного `checks.manifest` *(в `triage-result.json` `validation` ключ `manifest` не добавляется)*;
+- строгую обязательную проверку соседнего `<run_dir>/manifest.json` по `manifest.schema.json` (`additionalProperties: false` на всех вложенных объектах, все 8 обязательных полей верхнего уровня, типы/enum и согласованность `run_id`/`scope`/`retired_problem_ids` с `triage-result.json`) — без `--standalone` отсутствие `manifest.json` является ошибкой валидации; выдаёт отдельный `checks.manifest` *(в `triage-result.json` `validation` ключ `manifest` не добавляется)*;
 - проверку симлинков предков и каждого сегмента пути (`os.path.commonpath`, Python 3.8+) с отказом на секреты `.env*`/`*.pem`/`*.key`/`*secret*`/`*credential*`/`.git/*`;
 - полную валидацию обязательных полей внутри шардов (`results` и `evidence`, включая `name`, `source_type`, `source_ref`, `correlation`, `verification`), отсутствие дублей внутри `members_ref`, запрет непустых inline-списков в шард-режиме;
 - полную scope-aware проверку популяции (уникальность ID внутри `muted_failures` и `passed_after_retry`, отсутствие пересечений между ними и `results`, `passed >= passed_after_retry_count`, запрет `passed_after_retry > 0` при `hidden == 0`, сверку всех счётчиков и `active_result_ids` с `inventory/summary.json`);
@@ -2069,9 +3275,18 @@ def quote_in_source(quote, source_text):
         pos = idx + len(part)
     return bool(parts)
 
-triage_raw = check_ancestors_no_symlink(sys.argv[1])
-repo_raw = check_ancestors_no_symlink(sys.argv[2])
-inv_raw = check_ancestors_no_symlink(sys.argv[3]) if len(sys.argv) > 3 else None
+standalone_mode = False
+pos_args = []
+for a in sys.argv[1:]:
+    if a == "--standalone":
+        standalone_mode = True
+    else:
+        pos_args.append(a)
+if len(pos_args) < 2:
+    raise SystemExit("Usage: <triage-result.json> <repo_root> [inventory/summary.json] [--standalone]")
+triage_raw = check_ancestors_no_symlink(pos_args[0])
+repo_raw = check_ancestors_no_symlink(pos_args[1])
+inv_raw = check_ancestors_no_symlink(pos_args[2]) if len(pos_args) > 2 else None
 if not triage_raw.is_file() or not repo_raw.is_dir():
     raise SystemExit("Invalid triage-result.json or repo_root path")
 run_dir_raw = triage_raw.parent
@@ -2571,36 +3786,9 @@ expected_acq = min((cov.get("inventory", "unavailable"), cov.get("details", "una
 if val_obj.get("acquisition") != expected_acq:
     errors.append(f"validation.acquisition={val_obj.get('acquisition')} != expected {expected_acq}")
 
-# 9. Реальная проверка цитат с привязкой к непустым (evidence_id, result_id, source_ref)
-quotes_verified = 0
-for eid, ev in ev_map.items():
-    snap_rel = f"evidence/{eid}.json"
-    if (run_dir_raw / snap_rel).exists():
-        ev_rid = ev.get("result_id")
-        ev_ref = ev.get("source_ref")
-        if not isinstance(ev_rid, str) or not ev_rid.strip() or not isinstance(ev_ref, str) or not ev_ref.strip():
-            errors.append(f"{eid}: missing provenance fields required for snapshot check")
-            continue
-        try:
-            snap = json.loads(safe_read_file(run_dir_raw, snap_rel, MAX_SHARD_BYTES))
-            if snap.get("evidence_id") != eid or snap.get("result_id") != ev_rid or snap.get("source_ref") != ev_ref:
-                errors.append(f"{eid}: snapshot identity/provenance mismatch in {snap_rel}")
-            elif not quote_in_source(ev["quote"], snap.get("source_text", "")):
-                errors.append(f"{eid}: quote not found in {snap_rel}")
-            else:
-                quotes_verified += 1
-        except Exception as exc:
-            errors.append(f"{eid}: source snapshot error: {exc}")
-
-if not ev_map:
-    quote_status = "not_applicable"
-elif quotes_verified == len(ev_map):
-    quote_status = "mechanically_checked"
-else:
-    quote_status = "not_checked"
-
-# 10. Валидация соседнего manifest.json по manifest.schema.json (если присутствует)
+# 9. Валидация соседнего manifest.json по manifest.schema.json (если присутствует)
 manifest_status = "not_applicable"
+manifest_host_profile = None
 if (run_dir_raw / "manifest.json").exists():
     m_errs = []
     def _chk_obj(obj, req, allowed, ctx):
@@ -2620,6 +3808,8 @@ if (run_dir_raw / "manifest.json").exists():
 
     try:
         m = json.loads(safe_read_file(run_dir_raw, "manifest.json", MAX_SHARD_BYTES))
+        if isinstance(m, dict) and isinstance(m.get("host_profile"), str):
+            manifest_host_profile = m["host_profile"]
         root_req = {"schema_version", "run_id", "created_at", "host_profile", "capabilities", "scope", "pagination_ledger", "warnings"}
         root_all = root_req | {"config_sources", "retired_problem_ids", "stages"}
         if _chk_obj(m, root_req, root_all, "root"):
@@ -2659,11 +3849,11 @@ if (run_dir_raw / "manifest.json").exists():
                         m_errs.append(f"manifest.capabilities.{bk} must be boolean")
                 ms = caps.get("mcp_search")
                 ms_req = {"available", "tool_name"}
-                ms_all = ms_req | {"project_param", "project_required", "page_param", "size_param", "expand_param", "aql_param", "partial_expand_verified"}
+                ms_all = ms_req | {"launch_tool_name", "project_param", "project_required", "page_param", "size_param", "expand_param", "aql_param", "partial_expand_verified"}
                 if _chk_obj(ms, ms_req, ms_all, "capabilities.mcp_search"):
                     if type(ms.get("available")) is not bool:
                         m_errs.append("manifest.capabilities.mcp_search.available must be boolean")
-                    for sk in ("tool_name", "project_param", "page_param", "size_param", "expand_param", "aql_param"):
+                    for sk in ("tool_name", "launch_tool_name", "project_param", "page_param", "size_param", "expand_param", "aql_param"):
                         if sk in ms and ms[sk] is not None and not isinstance(ms[sk], str):
                             m_errs.append(f"manifest.capabilities.mcp_search.{sk} must be string or null")
                     for bk in ("project_required", "partial_expand_verified"):
@@ -2746,6 +3936,66 @@ if (run_dir_raw / "manifest.json").exists():
         m_errs.append(f"manifest.json error: {exc}")
     errors.extend(m_errs)
     manifest_status = "mechanically_checked" if not m_errs else "failed"
+elif not standalone_mode:
+    errors.append("manifest.json: missing required sibling manifest in disk-backed run (use --standalone only for isolated fixtures)")
+    manifest_status = "failed"
+
+# 10. Реальная проверка цитат с привязкой к непустым (evidence_id, result_id, source_ref)
+ev_dir = run_dir_raw / "evidence"
+if ev_dir.is_symlink():
+    errors.append("evidence directory is a symlink")
+    has_any_ev_snap = False
+else:
+    has_any_ev_snap = ev_dir.is_dir() and any(ev_dir.glob("E*.json"))
+require_quote_snapshots = (not standalone_mode) or (manifest_host_profile in ("workspace", "isolated")) or has_any_ev_snap
+
+quotes_verified = 0
+verified_eids = set()
+quote_errors = False
+for eid, ev in ev_map.items():
+    snap_rel = f"evidence/{eid}.json"
+    if (run_dir_raw / snap_rel).exists():
+        ev_rid = ev.get("result_id")
+        ev_ref = ev.get("source_ref")
+        if not isinstance(ev_rid, str) or not ev_rid.strip() or not isinstance(ev_ref, str) or not ev_ref.strip():
+            errors.append(f"{eid}: missing provenance fields required for snapshot check")
+            quote_errors = True
+            continue
+        try:
+            snap = json.loads(safe_read_file(run_dir_raw, snap_rel, MAX_SHARD_BYTES))
+            if snap.get("evidence_id") != eid or snap.get("result_id") != ev_rid or snap.get("source_ref") != ev_ref:
+                errors.append(f"{eid}: snapshot identity/provenance mismatch in {snap_rel}")
+                quote_errors = True
+            elif not quote_in_source(ev["quote"], snap.get("source_text", "")):
+                errors.append(f"{eid}: quote not found in {snap_rel}")
+                quote_errors = True
+            else:
+                quotes_verified += 1
+                verified_eids.add(eid)
+        except Exception as exc:
+            errors.append(f"{eid}: source snapshot error: {exc}")
+            quote_errors = True
+    elif require_quote_snapshots:
+        errors.append(f"{eid}: missing required quote snapshot {snap_rel}")
+        quote_errors = True
+
+for eid, ev in ev_map.items():
+    if ev.get("verification") == "mechanically_checked" and eid not in verified_eids:
+        errors.append(f"{eid}: evidence.verification='mechanically_checked' is not backed by verified snapshot evidence/{eid}.json")
+        quote_errors = True
+
+if not ev_map:
+    quote_status = "not_applicable"
+elif quote_errors:
+    quote_status = "failed"
+elif quotes_verified == len(ev_map):
+    quote_status = "mechanically_checked"
+else:
+    quote_status = "not_checked"
+
+if val_obj.get("evidence_quotes") == "mechanically_checked" and quote_status != "mechanically_checked":
+    errors.append(f"validation.evidence_quotes='mechanically_checked' is not backed by verified snapshots (status={quote_status})")
+    quote_status = "failed"
 
 print(json.dumps({
     "ok": not errors,

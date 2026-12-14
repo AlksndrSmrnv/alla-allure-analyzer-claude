@@ -59,6 +59,7 @@
           "properties": {
             "available": { "type": "boolean" },
             "tool_name": { "type": ["string", "null"] },
+            "launch_tool_name": { "type": ["string", "null"] },
             "project_param": { "type": ["string", "null"] },
             "project_required": { "type": ["boolean", "null"] },
             "page_param": { "type": ["string", "null"] },

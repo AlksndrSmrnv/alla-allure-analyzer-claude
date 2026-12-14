@@ -12,8 +12,13 @@ schema_version: 1
 
 testops:
   # Инструмент MCP для чтения результатов TestOps (только чтение!).
-  # Мутирующие инструменты (create/update/delete/restore/mute) строго запрещены.
+  # Мутирующие инструменты (create/update/delete/restore/close/reopen/mute) строго запрещены.
   search_tool_hint: testops_find_testresults
+
+  # Опциональный read-only инструмент MCP для чтения метаданных запуска
+  # (launch_name, launch_closed, tags/revision — например testops_get_launch или testops_find_launches).
+  # Если на сервере MCP такого инструмента нет, Алла берёт доступные метаданные из L0-ответов.
+  launch_tool_hint: testops_get_launch
 
   # Идентификатор проекта TestOps по умолчанию (целое число или строка), если один проект.
   # Если null и проект не указан в запросе/URL, Алла проверит candidate_project_ids
@@ -23,8 +28,12 @@ testops:
   # Список кандидатов projectId для автоподбора (например: [5, 7, 12]).
   candidate_project_ids: []
 
-  # Базовый URL Allure TestOps для формирования кликабельных ссылок в отчёте и JSON
-  # (например: "https://testops.example.com"). Если null — ссылки не конструируются.
+  # Базовый URL Allure TestOps для кликабельных ссылок в report.md и triage-result.json
+  # (формат: "https://testops.example.com" — только схема и хост без /project/... и /api/...).
+  # Откуда брать: из адресной строки веб-интерфейса Allure TestOps или URL вашего MCP-сервера TestOps.
+  # Как задать без правки пакета: создайте <корень-репозитория-автотестов>/.alla/config.yaml
+  # (см. examples/config-custom-app-logs.yaml) ИЛИ передайте полную ссылку на запуск прямо в запросе.
+  # Если null и пользователь передал только числовой launch_id — ссылки не строятся (выводятся только ID).
   base_url: null
 
 workspace:
