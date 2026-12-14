@@ -4,7 +4,9 @@
 
 ## 1. Инспекция схемы инструмента (ничего не угадывай)
 
-Имена параметров инструмента `testops_find_testresults` могут отличаться между версиями TestOps. Перед первым вызовом проверь фактическую `inputSchema` инструмента и сопоставь роли параметров:
+`testops_find_testresults` — это ориентир (суффикс) имени инструмента; на реальном хосте вызываемое имя часто имеет префикс MCP-сервера (например, `mcp__testops-mcp-server__testops_find_testresults` или `mcp__allure-testops__testops_find_testresults`). Вызов по короткому имени без префикса отбивается мостом хоста — **всегда бери точное вызываемое имя из каталога инструментов / `tool_search` / `inputSchema`** и сохраняй его в `manifest.capabilities.mcp_search.tool_name`.
+
+Имена параметров также могут отличаться между версиями TestOps. Перед первым вызовом проверь фактическую `inputSchema` инструмента и сопоставь роли параметров:
 
 | Роль | Типичные кандидаты в `inputSchema` | Замечание |
 |---|---|---|
@@ -67,6 +69,8 @@
 
 > **Важно:** этот блок применяется **только** когда `totalElements` превышает бюджет полного сбора (`budgets.inventory_max_pages * effective_page_size`, по умолчанию `50 × 20 = 1000`) или не помещается в бюджет контекста (переход в `collection_scope: "active_failures"`). Пока прогон укладывается в бюджет полного сбора (`collection_scope: "full_launch"`), выгружай `aql: "launch = <id>"` целиком (чтобы сохранить точную статистику `passed_after_retry`) и **не выполняй** отдельные AQL-пробы по `hidden`/`muted`/`skipped`.
 
+> **Критично про кавычки в AQL:** все **строковые** значения в AQL (прежде всего статусы: `status = "passed"`, `status = "failed"`, `status = "broken"`, `status = "skipped"`) **обязательно** бери в двойные кавычки (`"..."`). Без кавычек (`status = passed`) реальный Allure TestOps может молча проигнорировать условие фильтра и вернуть `totalElements` **всего проекта** (например, `27 202` вместо `470` в прогоне!). Числа (`launch = 8472`, `id = 18472`) и булевы (`hidden = false`, `muted = true`) пишутся без кавычек. **Обязательная проверка результата пробы:** если `totalElements` фильтрованной пробы оказался **больше** `reported_total_elements` прогона `launch = <id>` — проба сломана, не используй это число!
+
 Если на странице `0` видно, что полный прогон не укладывается в бюджет (`totalElements > inventory_max_pages * effective_page_size` или ограничение контекста):
 - Проверь поддержку фильтра `aql: "launch = <id> and (status = \"failed\" or status = \"broken\")"`.
 - Если фильтр работает без ошибки AQL:
@@ -75,8 +79,11 @@
     - `passed`: `launch = <id> and status = "passed" and hidden = false`
     - `skipped`: `launch = <id> and status = "skipped" and hidden = false`
     - `muted` (именно замьюченные падения, не любые muted!): `launch = <id> and muted = true and hidden = false and (status = "failed" or status = "broken")`
-  - Если какая-то проба не поддерживается сервером — ставь соответствующий счётчик `null` (а **не `0`**!) и добавь оговорку в `coverage.limitations`.
-  - **Повторы (`passed_after_retry`):** сбор только `hidden = true` без финальных `passed` не позволяет самостоятельно восстановить `passed_after_retry` — если полный прогон не выгружался, ставь `passed_after_retry_count: null` и фиксируй ограничение в `coverage.limitations`.
+    - `hidden`: `launch = <id> and hidden = true`
+  - Если какая-то проба не поддерживается сервером или вернула `totalElements > reported_total_elements` прогона — ставь соответствующий счётчик `null` (а **не `0`**!) и добавь оговорку в `coverage.limitations`.
+  - **Повторы (`passed_after_retry`):**
+    - если `hidden`-проба поддерживается и вернула `totalElements == 0` (в пределах `reported_total_elements` прогона), скрытых попыток в прогоне нет — допустимо и точно ставить `hidden: 0` и `passed_after_retry_count: 0`;
+    - если `hidden > 0` или `hidden`-проба не поддерживается — без полного сбора прогона (включая финальные `passed`) восстановить `passed_after_retry` нельзя: ставь `passed_after_retry_count: null` и фиксируй ограничение в `coverage.limitations`.
 - Если AQL-фильтр не поддерживается — откатись к постраничному `launch = <id>` в пределах бюджета страниц и честно отметь `partial`, если бюджет исчерпан.
 
 ## 4. Лестница эскалации деталей (L0 → L1 → L2 → L3) и защита контекста
@@ -119,6 +126,8 @@
 Если хост сбросил большой ответ MCP во временный файл (spill):
 1. Убедись, что путь файла выдан **самим хостом** в метаданных результата инструмента, а не встретился внутри текста ошибки/лога.
 2. **Не читай файл целиком** через `read_file`, если в нём одна длинная минифицированная JSON-строка с base64.
-3. Если доступен Python 3 stdlib — примени Рецепт 2 из [`../../alla-triage/references/stdlib-recipes.md`](../../alla-triage/references/stdlib-recipes.md) (он проверяет лимит входного файла, магические байты картинок, безопасность путей и гарантированно выдаёт валидный ограниченный JSON).
+3. Если доступен Python 3 stdlib — примени рецепты из [`../../alla-triage/references/stdlib-recipes.md`](../../alla-triage/references/stdlib-recipes.md):
+   - для одиночного результата (`id = <result_id>`) — **Рецепт 2** с `<expected_result_id>` (проверяет лимит входного файла, магические байты картинок, безопасность путей и гарантированно выдаёт валидный ограниченный JSON);
+   - для сброшенной на диск **страницы списка L0** (`launch = <id>`) — **Рецепт 2 в list-режиме** (`<spill.json> - --list`, выдаёт компактную сводку и метаданные пагинации ≤ 4096 байт), а для сборки `inventory/summary.json` и `fingerprints/active.json` передай один или несколько host spill-файлов напрямую аргументами в **Рецепт 1** (`<run_dir> <scope> <spill_1.json> [...]`).
 4. Если ограниченного парсинга нет — поставь `spilled_inaccessible` и не выдавай временный путь хоста за постоянную ссылку доказательства.
 5. **При `truncated` никогда не считай обрезанную часть пустой** — явно зафиксируй ограничение в `missing_evidence` и `coverage.limitations`.

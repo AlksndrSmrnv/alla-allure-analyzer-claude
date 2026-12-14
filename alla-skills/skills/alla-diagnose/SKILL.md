@@ -55,7 +55,7 @@ description: >-
    - Выбери ровно одну категорию: `test | application | environment | data | unknown` строго по правилам [references/code-and-evidence.md](references/code-and-evidence.md).
    - Добавь 1–6 дословных очищенных от секретов цитат (`evidence[]`, ≥8 значимых символов, точный `source_ref` и честный статус `verification`). **Исключение:** при `category == "unknown"` и полном отсутствии читаемого сообщения, трейса, лога и кода допускается `evidence: []` с явным объяснением в `missing_evidence[]` — никогда не выдумывай цитаты!
    - Заполни `code_locations[]` **только реально прочитанными файлами и строками** (`inspected: true`, `line_end >= line_start`).
-   - Для подтверждённого дефекта автотеста добавь декларативный `patch_hints[]` (с обязательным `rationale_evidence_ids`, `location_ref`, `verification_hint`, без правок кода).
+   - Для подтверждённого дефекта автотеста добавь декларативный `patch_hints[]` (с обязательным непустым `rationale_evidence_ids` — минимум 1 доказательство, причём для `target: "autotest"` среди них должно быть ≥1 `autotest_code` доказательство с путём, совпадающим с `location_ref.path`, плюс `location_ref` и `verification_hint`, без правок кода).
    - Сформулируй `recommendations[]` (каждый пункт начинается с глагола) и `suggested_next_action`.
    - **Сохранение:** в профилях `workspace`/`isolated` запиши `diagnoses/P<NNN>.json` (в режиме воркера верни оркестратору одну строку: `P<NNN>: <category> | <consistency> | <confidence> | diagnoses/P<NNN>.json`); в профиле `minimal` или при самостоятельном вызове без папки прогона верни JSON-объект диагноза и краткое пояснение в ответе.
 

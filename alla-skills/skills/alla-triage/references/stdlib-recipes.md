@@ -16,17 +16,19 @@
 
 | Раздел | Когда нужен |
 |---|---|
-| Рецепт 1 | Крупный прогон (`>20` результатов): дедупликация страниц MCP и связывание повторов |
-| Рецепт 2 | Хост сбросил большой ответ MCP во временный spill-файл: безопасное ограниченное извлечение |
-| Рецепт 3 | Шаг 6 (профили `workspace`/`isolated`): механическая проверка инвариантов `triage-result.json` |
+| Рецепт 1 | Крупный прогон (`>20` результатов) или сброшенные хостом spill-файлы страниц L0: дедупликация, связывание повторов и запись `inventory/summary.json` |
+| Рецепт 2 | Хост сбросил большой ответ MCP во временный spill-файл: безопасное ограниченное извлечение (одиночный результат `<expected_result_id>` или страница списка `--list`) |
+| Рецепт 3 | Шаг 6 (профили `workspace`/`isolated`): механическая проверка инвариантов `triage-result.json` и соседнего `manifest.json` |
 | Рецепт 4 | Крупный прогон (`>20` активных падений): предварительный бакетинг и стратифицированная выборка для `alla-cluster` |
 
 ---
 
 ## Рецепт 1: Дедупликация страниц инвентаря, связывание повторов и детекция дрейфа
 
-**Аргументы:** `<run_dir> [full_launch|active_failures]` (по умолчанию `full_launch`)
-**Когда полезен:** в прогоне >20 результатов и сырые страницы MCP временно сохранены в gitignored `<run_dir>/inventory/raw-pages/*.json` (не добавляй `alla-runs/` в git; после того как Рецепт 1 записал очищенные `summary.json` и `active.json`, удали или санитизируй `raw-pages/`).
+**Аргументы:** `<run_dir> [full_launch|active_failures] [page_or_spill_file ...]` (по умолчанию `full_launch` и чтение `<run_dir>/inventory/raw-pages/*.json`)
+**Когда полезен:**
+- хост сбросил одну или несколько страниц L0 во временные spill-файлы — передай пути **всех собранных страниц** аргументами после `<scope>` (при явных аргументах `inventory/raw-pages/` не читается автоматически: в смешанном случае spill + inline временно сохрани inline-страницы и передай их вместе со spill-файлами, затем сверь `unique_results` с `pagination_ledger.unique_results` и удали временные копии; поддерживаются и чистый JSON TestOps, и обёртка MCP `{"content": [{"type": "text", "text": "..."}]}` с отказом на `isError: true`);
+- либо в прогоне >20 результатов без spill и сырые страницы MCP временно сохранены в gitignored `<run_dir>/inventory/raw-pages/*.json` (после того как Рецепт 1 записал очищенные `summary.json` и `active.json`, удали или санитизируй `raw-pages/`).
 **Выход:** `<run_dir>/inventory/summary.json`, `<run_dir>/fingerprints/active.json` (не-редактированный SHA-256 ключ для точного связывания повторов + усиленная key-aware рекурсивная редакция секретов на выходе, сравнение `same_as_final` по **всем** попыткам с защитой `errorCode` в JSON/экранированном JSON/XML).
 
 ```python
@@ -200,6 +202,8 @@ def redact_obj(obj):
     return obj
 
 def safe_id(val):
+    if type(val) is not int and not isinstance(val, str):
+        raise ValueError(f"Unsafe result_id type: {type(val).__name__}")
     s = str(val)
     if s in (".", "..") or not SAFE_ID_RE.fullmatch(s):
         raise ValueError(f"Unsafe result_id: {s!r}")
@@ -273,21 +277,62 @@ def kv_dict_redacted(obj):
                 out[ks] = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
     return out
 
+def unwrap_mcp_payload(obj):
+    if isinstance(obj, str):
+        try:
+            return unwrap_mcp_payload(json.loads(obj))
+        except Exception as exc:
+            raise ValueError(f"Malformed JSON string payload: {exc}")
+    if isinstance(obj, dict):
+        if obj.get("isError") is True:
+            raise ValueError("MCP tool response has isError=true")
+        if "error" in obj and obj["error"] is not None and "content" not in obj and "items" not in obj and "results" not in obj:
+            raise ValueError(f"MCP JSON-RPC error envelope: {redact(str(obj['error']))[:120]}")
+        if isinstance(obj.get("result"), dict) and "content" not in obj:
+            return unwrap_mcp_payload(obj["result"])
+        if isinstance(obj.get("content"), list) and obj["content"] and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj["content"]):
+            joined = "\n".join(x["text"] for x in obj["content"]).strip()
+            try:
+                return unwrap_mcp_payload(json.loads(joined))
+            except Exception as exc:
+                raise ValueError(f"Malformed MCP text content payload: {exc}")
+    if isinstance(obj, list) and obj and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj):
+        joined = "\n".join(x["text"] for x in obj).strip()
+        try:
+            return unwrap_mcp_payload(json.loads(joined))
+        except Exception as exc:
+            raise ValueError(f"Malformed MCP text list payload: {exc}")
+    return obj
+
 trusted_root = open_trusted_dir(sys.argv[1])
 scope_mode = sys.argv[2] if len(sys.argv) > 2 else "full_launch"
 if scope_mode not in ("full_launch", "active_failures"):
     raise SystemExit(f"Unsupported scope_mode: {scope_mode}")
 
-raw_dir = ensure_safe_subpath(trusted_root, "inventory", "raw-pages", create_dirs=False)
-if not raw_dir.is_dir():
-    raise SystemExit("inventory/raw-pages directory not found")
+if len(sys.argv) > 3:
+    page_files = []
+    for raw_arg in sys.argv[3:]:
+        fp = check_ancestors_no_symlink(raw_arg)
+        if not fp.is_file() or fp.stat().st_size > MAX_PAGE_BYTES:
+            raise SystemExit(f"Unsafe or oversized page/spill file: {raw_arg}")
+        page_files.append(fp)
+else:
+    raw_dir = ensure_safe_subpath(trusted_root, "inventory", "raw-pages", create_dirs=False)
+    if not raw_dir.is_dir():
+        raise SystemExit("inventory/raw-pages directory not found (or pass explicit spill file paths as argv[3:])")
+    page_files = []
+    for p in sorted(raw_dir.glob("*.json")):
+        ensure_safe_subpath(trusted_root, "inventory", "raw-pages", p.name)
+        if not p.is_file() or p.stat().st_size > MAX_PAGE_BYTES:
+            raise SystemExit(f"Unsafe or oversized page file: {p.name}")
+        page_files.append(p)
+
+if not page_files:
+    raise SystemExit("No inventory page files found")
 
 seen, dups, drift_conflicts = {}, 0, []
-for p in sorted(raw_dir.glob("*.json")):
-    ensure_safe_subpath(trusted_root, "inventory", "raw-pages", p.name)
-    if not p.is_file() or p.stat().st_size > MAX_PAGE_BYTES:
-        raise SystemExit(f"Unsafe or oversized page file: {p.name}")
-    payload = json.loads(p.read_text(encoding="utf-8"))
+for p in page_files:
+    payload = unwrap_mcp_payload(json.loads(p.read_text(encoding="utf-8")))
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
@@ -464,9 +509,11 @@ print(json.dumps({"scope": scope_mode, "unique": len(seen), "dups": dups, "confl
 
 ---
 
-## Рецепт 2: Безопасное извлечение из большого / spilled JSON ответа MCP (`expand`)
+## Рецепт 2: Безопасное извлечение из большого / spilled JSON ответа MCP (одиночный результат или страница списка)
 
-**Аргументы:** `<spill_json> <run_dir_or_dash> <expected_result_id> [comma_corr_keys]`
+**Аргументы:**
+- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json> <run_dir_or_dash> <expected_result_id> [comma_corr_keys]`
+- Страница списка (`L0` list-режим): `<spill_json> <run_dir_or_dash> [--list]` *(аргумент 3 опущен или равен `--list` — возвращает компактную очищенную сводку страницы и метаданные пагинации ≤ 4096 байт; для полной сборки `inventory/summary.json` передай этот же spill-файл напрямую в Рецепт 1)*
 *(передай `-` вместо `<run_dir>` в read-only профиле `minimal` — скриншоты на диск не пишутся!)*
 
 **Безопасность и гарантии:**
@@ -640,10 +687,46 @@ def is_unique_token(val):
         return True
     return len(val) >= 8 and any(c.isalpha() for c in val) and any(c.isdigit() for c in val)
 
-expected_id = str(sys.argv[3])
-if expected_id in (".", "..") or not SAFE_ID_RE.fullmatch(expected_id):
-    print(json.dumps({"error": "unsafe expected_id"}))
-    sys.exit(2)
+def unwrap_mcp_payload(obj):
+    if isinstance(obj, str):
+        try:
+            return unwrap_mcp_payload(json.loads(obj))
+        except Exception as exc:
+            raise ValueError(f"Malformed JSON string payload: {exc}")
+    if isinstance(obj, dict):
+        if obj.get("isError") is True:
+            raise ValueError("MCP tool response has isError=true")
+        if "error" in obj and obj["error"] is not None and "content" not in obj and "items" not in obj and "results" not in obj:
+            raise ValueError(f"MCP JSON-RPC error envelope: {redact(str(obj['error']))[:120]}")
+        if isinstance(obj.get("result"), dict) and "content" not in obj:
+            return unwrap_mcp_payload(obj["result"])
+        if isinstance(obj.get("content"), list) and obj["content"] and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj["content"]):
+            joined = "\n".join(x["text"] for x in obj["content"]).strip()
+            try:
+                return unwrap_mcp_payload(json.loads(joined))
+            except Exception as exc:
+                raise ValueError(f"Malformed MCP text content payload: {exc}")
+    if isinstance(obj, list) and obj and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in obj):
+        joined = "\n".join(x["text"] for x in obj).strip()
+        try:
+            return unwrap_mcp_payload(json.loads(joined))
+        except Exception as exc:
+            raise ValueError(f"Malformed MCP text list payload: {exc}")
+    return obj
+
+def render_json(obj):
+    return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+
+def worst_case_bytes(obj):
+    return len(render_json(obj).replace("\n", "\r\n").encode("utf-8"))
+
+list_mode = len(sys.argv) < 4 or sys.argv[3] == "--list"
+expected_id = None
+if not list_mode:
+    expected_id = str(sys.argv[3])
+    if expected_id in (".", "..") or not SAFE_ID_RE.fullmatch(expected_id):
+        print(json.dumps({"error": "unsafe expected_id"}))
+        sys.exit(2)
 
 try:
     spill_path = check_ancestors_no_symlink(sys.argv[1])
@@ -658,7 +741,7 @@ if spill_path.stat().st_size > MAX_SPILL_BYTES:
     sys.exit(2)
 
 trusted_out = None
-if sys.argv[2] != "-":
+if len(sys.argv) > 2 and sys.argv[2] != "-":
     try:
         out_p = check_ancestors_no_symlink(sys.argv[2])
     except ValueError as exc:
@@ -668,6 +751,100 @@ if sys.argv[2] != "-":
         print(json.dumps({"error": "invalid out_dir"}))
         sys.exit(2)
     trusted_out = out_p.resolve()
+
+try:
+    raw = unwrap_mcp_payload(json.loads(spill_path.read_text(encoding="utf-8")))
+except Exception as exc:
+    print(json.dumps({"error": f"mcp_or_json_error: {redact(str(exc))[:160]}"}))
+    sys.exit(2)
+
+if list_mode:
+    if isinstance(raw, list):
+        items = raw
+        meta = {}
+    elif isinstance(raw, dict):
+        items = next((raw[k] for k in ("content", "items", "results", "data") if isinstance(raw.get(k), list)), None)
+        if items is None:
+            print(json.dumps({"error": "malformed_list_envelope"}))
+            sys.exit(2)
+        meta = raw
+    else:
+        print(json.dumps({"error": "malformed_list_payload"}))
+        sys.exit(2)
+    counts = {"active": 0, "passed": 0, "skipped": 0, "muted": 0, "hidden": 0}
+    compact_items = []
+    was_list_trunc = False
+    KNOWN_STATUSES = frozenset({"passed", "failed", "broken", "skipped", "unknown"})
+    for idx_e, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            print(json.dumps({"error": f"malformed_list_entry_at_{idx_e}"}))
+            sys.exit(2)
+        ev_id_obj = entry.get("id")
+        if (type(ev_id_obj) is not int and not isinstance(ev_id_obj, str)) or not SAFE_ID_RE.fullmatch(str(ev_id_obj)):
+            print(json.dumps({"error": f"unsafe_result_id_at_{idx_e}"}))
+            sys.exit(2)
+        raw_eid = str(ev_id_obj)
+        st_raw = str(entry.get("status") or "").lower()
+        st = st_raw if st_raw in KNOWN_STATUSES else "unknown"
+        hid = bool(entry.get("hidden"))
+        mut = bool(entry.get("muted"))
+        if hid:
+            counts["hidden"] += 1
+        elif st == "passed":
+            counts["passed"] += 1
+        elif st in ("failed", "broken"):
+            if mut:
+                counts["muted"] += 1
+            else:
+                counts["active"] += 1
+        else:
+            counts["skipped"] += 1
+        sd = entry.get("statusDetails") if isinstance(entry.get("statusDetails"), dict) else {}
+        raw_m = sd.get("message") or entry.get("message") or ""
+        if isinstance(raw_m, str) and raw_m.strip():
+            red_lines = redact(raw_m).splitlines()
+            if len(red_lines) > 1:
+                was_list_trunc = True
+            head = red_lines[0]
+        else:
+            head = None
+        if head and len(head) > 120:
+            was_list_trunc = True
+            head = head[:120]
+        nm = redact(str(entry.get("name") or raw_eid))
+        if len(nm) > 80:
+            was_list_trunc = True
+            nm = nm[:80]
+        compact_items.append({
+            "id": raw_eid,
+            "name": nm,
+            "status": st,
+            "hidden": hid,
+            "muted": mut,
+            "message_head": head,
+        })
+    def _nonneg_int(val):
+        return val if (type(val) is int and val >= 0) else None
+    list_out = {
+        "mode": "list",
+        "total_elements": _nonneg_int(meta.get("totalElements")),
+        "total_pages": _nonneg_int(meta.get("totalPages")),
+        "page_number": _nonneg_int(meta.get("number")),
+        "page_size": _nonneg_int(meta.get("size")),
+        "items_on_page": len(compact_items),
+        "status_counts": counts,
+        "items": compact_items,
+        "truncated": was_list_trunc,
+    }
+    while worst_case_bytes(list_out) > MAX_STDOUT_BYTES:
+        list_out["truncated"] = True
+        if list_out["items"]:
+            list_out["items"].pop()
+            continue
+        list_out = {"mode": "list", "items_on_page": len(compact_items), "status_counts": counts, "truncated": True}
+        break
+    sys.stdout.write(render_json(list_out))
+    sys.exit(0)
 
 default_keys = "operUID,rqUID,requestId,request_id,correlationId,corrId,corr,traceId,trace_id,traceparent"
 corr_keys = [k.strip() for k in (sys.argv[4] if len(sys.argv) > 4 else default_keys).split(",") if k.strip()]
@@ -685,7 +862,6 @@ def extract_pairs(text):
             pairs.append((m.group(1).lower(), m.group(2)))
     return pairs
 
-raw = json.loads(spill_path.read_text(encoding="utf-8"))
 if isinstance(raw, list):
     items = raw
 elif isinstance(raw, dict):
@@ -694,7 +870,13 @@ elif isinstance(raw, dict):
         items = [raw] if raw.get("id") is not None else []
 else:
     items = []
-item = next((x for x in items if isinstance(x, dict) and str(x.get("id")) == expected_id), None)
+def _valid_item_id(v):
+    return (type(v) is int or isinstance(v, str)) and SAFE_ID_RE.fullmatch(str(v)) is not None
+
+if any(not isinstance(x, dict) or not _valid_item_id(x.get("id")) for x in items):
+    print(json.dumps({"error": "malformed_result_entry"}))
+    sys.exit(2)
+item = next((x for x in items if str(x.get("id")) == expected_id), None)
 if item is None:
     print(json.dumps({"error": f"result_id {expected_id} not found"}))
     sys.exit(2)
@@ -1017,12 +1199,6 @@ out = {
     "truncated": was_truncated,
 }
 
-def render(obj):
-    return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
-
-def worst_case_bytes(obj):
-    return len(render(obj).replace("\n", "\r\n").encode("utf-8"))
-
 extract_prios = extract_prios[:4]
 while worst_case_bytes(out) > MAX_STDOUT_BYTES:
     out["truncated"] = True
@@ -1064,26 +1240,27 @@ while worst_case_bytes(out) > MAX_STDOUT_BYTES:
     out = {"result_id": expected_id, "phase": phase, "truncated": True, "error": "output_budget_exceeded"}
     break
 
-sys.stdout.write(render(out))
+sys.stdout.write(render_json(out))
 ```
 
 **Fallback без Python:** если файл недоступен для ограниченного чтения или содержит одну гигантскую JSON-строку с base64 — не открывай его целиком, выставь `acquisition_state: "spilled_inaccessible"` и продолжай диагностику по `L1`, коду автотестов и внешнему скиллу логов.
 
 ---
 
-## Рецепт 3: Полная механическая сверка инвариантов `triage-result.json`
+## Рецепт 3: Полная механическая сверка инвариантов `triage-result.json` и `manifest.json`
 
 **Аргументы:** `<triage-result.json> <repo_root> [inventory/summary.json]`
 **Что реально проверяет:**
 - ключевые структурные инварианты канонического `triage-result.json` (`schema_version == "1.0"`, `analysis_only == true`, безопасный `run_id`/`project_id`/`launch_id` без `.`/`..`, обязательные ключи/типы, канонические `problem_id` `^P[0-9]{3,}$` и `evidence_id` `^E[0-9]{2,}$` с отказом на воркер-локальные `P001-E01`, допустимые enum) и выдачу `checks.structure` *(полная JSON Schema Draft 2020-12 проверка дополнительно требует валидатор схемы, если доступен)*;
+- при наличии `<run_dir>/manifest.json` — строгую проверку манифеста по `manifest.schema.json` (`additionalProperties: false` на всех вложенных объектах, все 8 обязательных полей верхнего уровня, типы/enum и согласованность `run_id`/`scope`/`retired_problem_ids` с `triage-result.json`) с выдачей отдельного `checks.manifest` *(в `triage-result.json` `validation` ключ `manifest` не добавляется)*;
 - проверку симлинков предков и каждого сегмента пути (`os.path.commonpath`, Python 3.8+) с отказом на секреты `.env*`/`*.pem`/`*.key`/`*secret*`/`*credential*`/`.git/*`;
 - полную валидацию обязательных полей внутри шардов (`results` и `evidence`, включая `name`, `source_type`, `source_ref`, `correlation`, `verification`), отсутствие дублей внутри `members_ref`, запрет непустых inline-списков в шард-режиме;
-- полную scope-aware проверку популяции (уникальность ID внутри `muted_failures` и `passed_after_retry`, отсутствие пересечений между ними и `results`, `passed >= passed_after_retry_count`, сверку всех счётчиков и `active_result_ids` с `inventory/summary.json`);
-- владение **всех** ссылок `evidence_ids`, обязательные `location_ref`/`verification_hint` для `autotest`-хинтов, универсальный guard против голых `HTTP 500` / `expected ... but was ...` при `application`/`data` независимо от `source_type`, `inspected: true`, `1 <= line_start <= line_end <= nlines`, уникальные `code_locations[].id`, `len(problem_ids) >= 2` в `related_groups`;
+- полную scope-aware проверку популяции (уникальность ID внутри `muted_failures` и `passed_after_retry`, отсутствие пересечений между ними и `results`, `passed >= passed_after_retry_count`, запрет `passed_after_retry > 0` при `hidden == 0`, сверку всех счётчиков и `active_result_ids` с `inventory/summary.json`);
+- владение **всех** ссылок `evidence_ids`, обязательный непустой `rationale_evidence_ids` (`minItems: 1`) у каждого `patch_hint`, обязательные `location_ref`/`verification_hint` и совпадение пути `autotest_code` доказательства с `location_ref.path` для `target: "autotest"`, универсальный guard против голых `HTTP 500` / `expected ... but was ...` при `application`/`data` независимо от `source_type`, `inspected: true`, `1 <= line_start <= line_end <= nlines`, уникальные `code_locations[].id`, `len(problem_ids) >= 2` в `related_groups`;
 - регистрозависимую проверку дословности цитат и строгую привязку снапшотов `evidence/<EID>.json` по **непустым** `(evidence_id, result_id, source_ref)` с выдачей строго допустимых схемой статусов (`mechanically_checked` / `not_checked` / `not_applicable` / `failed`).
 
 ```python
-import json, os, pathlib, re, sys
+import datetime, json, os, pathlib, re, sys
 
 MAX_SHARD_BYTES = 10 * 1024 * 1024
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
@@ -1092,6 +1269,7 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 CANONICAL_EID_RE = re.compile(r"^E[0-9]{2,}$")
 PROBLEM_ID_RE = re.compile(r"^P[0-9]{3,}$")
 SHARD_REF_RE = re.compile(r"^shards/[A-Za-z0-9][A-Za-z0-9_.-]*\.json$")
+ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
 BARE_ERROR_RE = re.compile(
     r"^[ \t]*(?:"
     r"(?:(?:java\.lang\.AssertionError|org\.opentest4j\.AssertionFailedError|AssertionError)[ \t]*:[ \t]*)?"
@@ -1199,6 +1377,9 @@ elif data["shards"] is not None and not isinstance(data["shards"], dict):
 cov = data.get("coverage") if isinstance(data.get("coverage"), dict) else {}
 scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
 val_obj = data.get("validation") if isinstance(data.get("validation"), dict) else {}
+extra_val = set(val_obj) - {"structure", "membership", "evidence_quotes", "code_locations", "acquisition"}
+if extra_val:
+    errors.append(f"validation has unexpected keys (do not copy checks.manifest here): {sorted(extra_val)}")
 for vk in ("structure", "membership", "evidence_quotes", "code_locations"):
     if val_obj.get(vk) not in VAL_STATE_ENUM:
         errors.append(f"invalid validation.{vk}: {val_obj.get(vk)!r}")
@@ -1215,6 +1396,15 @@ if col_scope not in COL_SCOPE_ENUM:
     errors.append(f"invalid scope.collection_scope: {col_scope!r}")
 if scope.get("revision_match") not in REV_MATCH_ENUM:
     errors.append(f"invalid scope.revision_match: {scope.get('revision_match')!r}")
+for rk in ("repo_revision", "launch_revision"):
+    if rk not in scope:
+        errors.append(f"missing required key: scope.{rk}")
+    elif scope[rk] is not None and not isinstance(scope[rk], str):
+        errors.append(f"invalid scope.{rk}: expected string or null")
+if "repo_dirty" not in scope:
+    errors.append("missing required key: scope.repo_dirty")
+elif scope["repo_dirty"] is not None and type(scope["repo_dirty"]) is not bool:
+    errors.append(f"invalid scope.repo_dirty: expected boolean or null, got {scope['repo_dirty']!r}")
 for ck in ("inventory", "details", "diagnosis"):
     if cov.get(ck) not in COMP_ENUM:
         errors.append(f"invalid coverage.{ck}: {cov.get(ck)!r}")
@@ -1276,6 +1466,8 @@ par_count = cov.get("passed_after_retry_count")
 passed_count = cov.get("passed")
 if isinstance(passed_count, int) and passed_count < max(par_count if isinstance(par_count, int) else 0, len(par_list)):
     errors.append(f"passed={passed_count} < passed_after_retry ({par_count}/{len(par_list)})")
+if cov.get("hidden") == 0 and ((isinstance(par_count, int) and par_count > 0) or len(par_list) > 0):
+    errors.append(f"hidden=0 contradicts non-zero passed_after_retry ({par_count}/{len(par_list)})")
 
 if col_scope == "full_launch":
     pop_keys = ("passed", "skipped", "muted", "hidden", "active_failures")
@@ -1515,7 +1707,25 @@ for p in problems:
             elif all(BARE_ERROR_RE.match(e.get("quote", "")) for e in non_shot):
                 errors.append(f"{pid}: category={cat} cannot rely solely on bare assertion or bare HTTP status")
 
-    loc_ids = set()
+    def norm_code_path(path_s):
+        if not isinstance(path_s, str):
+            return ""
+        p_norm = path_s.strip().replace("\\", "/")
+        while p_norm.startswith("./"):
+            p_norm = p_norm[2:]
+        return p_norm
+
+    def extract_code_ref_path(src_ref):
+        if not isinstance(src_ref, str):
+            return ""
+        s = src_ref.strip()
+        s = re.split(r"\s+·\s+", s, maxsplit=1)[0].strip()
+        s = re.sub(r"\s+\((?:lines?|строк[аи]?|стр\.?)\b[^)]*\)\s*$", "", s, flags=re.I)
+        s = re.sub(r"#[^\s/]+$", "", s)
+        s = re.sub(r":\d+(?:[-–]\d+)?$", "", s)
+        return norm_code_path(s)
+
+    loc_map = {}
     loc_list = p.get("code_locations") if isinstance(p.get("code_locations"), list) else []
     for loc in loc_list:
         if not isinstance(loc, dict):
@@ -1523,9 +1733,12 @@ for p in problems:
             continue
         code_checked = True
         lid = loc.get("id")
-        if lid in loc_ids:
+        if not isinstance(lid, str) or not lid.strip():
+            errors.append(f"{pid}: code_location missing valid non-empty string id: {lid!r}")
+        elif lid in loc_map:
             errors.append(f"{pid}: duplicate code_location id {lid}")
-        loc_ids.add(lid)
+        else:
+            loc_map[lid] = loc
         if loc.get("inspected") is not True:
             errors.append(f"{pid}: code_location {lid} must have inspected=true")
         for eid in (loc.get("evidence_ids") if isinstance(loc.get("evidence_ids"), list) else []):
@@ -1555,10 +1768,38 @@ for p in problems:
                 errors.append(f"{pid}: autotest patch_hint requires non-empty location_ref")
             if not isinstance(hint.get("verification_hint"), str) or not hint["verification_hint"].strip():
                 errors.append(f"{pid}: autotest patch_hint requires non-empty verification_hint")
-        if hint.get("location_ref") and hint["location_ref"] not in loc_ids:
-            errors.append(f"{pid}: patch_hint references unknown location_ref {hint['location_ref']}")
-        for eid in (hint.get("rationale_evidence_ids") if isinstance(hint.get("rationale_evidence_ids"), list) else []):
-            check_ev_ownership(eid, "patch_hint")
+        loc_ref = hint.get("location_ref")
+        if loc_ref is not None and not isinstance(loc_ref, str):
+            errors.append(f"{pid}: patch_hint location_ref must be string or null, got {type(loc_ref).__name__}")
+            loc_ref = None
+        if loc_ref and loc_ref not in loc_map:
+            errors.append(f"{pid}: patch_hint references unknown location_ref {loc_ref}")
+        rat_ids = hint.get("rationale_evidence_ids")
+        if not isinstance(rat_ids, list) or not rat_ids:
+            errors.append(f"{pid}: patch_hint requires non-empty rationale_evidence_ids (minItems: 1)")
+            hint_evs = []
+        else:
+            seen_rat = set()
+            hint_evs = []
+            for r_idx, eid in enumerate(rat_ids):
+                if not isinstance(eid, str) or not CANONICAL_EID_RE.fullmatch(eid):
+                    errors.append(f"{pid}: patch_hint rationale_evidence_ids[{r_idx}] invalid canonical evidence_id: {eid!r}")
+                    continue
+                if eid in seen_rat:
+                    errors.append(f"{pid}: duplicate entry in patch_hint rationale_evidence_ids: {eid}")
+                    continue
+                seen_rat.add(eid)
+                ev_item = check_ev_ownership(eid, "patch_hint")
+                if ev_item is not None:
+                    hint_evs.append(ev_item)
+        if hint.get("target") == "autotest" and isinstance(loc_ref, str) and loc_ref in loc_map:
+            expected_path = norm_code_path(loc_map[loc_ref].get("path", ""))
+            code_matches = [
+                ev for ev in hint_evs
+                if ev.get("source_type") == "autotest_code" and extract_code_ref_path(ev.get("source_ref", "")) == expected_path
+            ]
+            if not code_matches:
+                errors.append(f"{pid}: autotest patch_hint rationale_evidence_ids must include autotest_code evidence matching location_ref path {expected_path!r}")
 
 # 6. Поэлементная сверка results[] ↔ ownership + assignment_basis
 if set(assigned_owner) != set(res_map):
@@ -1631,6 +1872,154 @@ elif quotes_verified == len(ev_map):
 else:
     quote_status = "not_checked"
 
+# 10. Валидация соседнего manifest.json по manifest.schema.json (если присутствует)
+manifest_status = "not_applicable"
+if (run_dir_raw / "manifest.json").exists():
+    m_errs = []
+    def _chk_obj(obj, req, allowed, ctx):
+        if not isinstance(obj, dict):
+            m_errs.append(f"manifest.{ctx}: must be object")
+            return False
+        extra = set(obj) - allowed
+        if extra:
+            m_errs.append(f"manifest.{ctx}: unexpected keys {sorted(extra)}")
+        miss = req - set(obj)
+        if miss:
+            m_errs.append(f"manifest.{ctx}: missing required keys {sorted(miss)}")
+        return True
+
+    def _is_int(v):
+        return type(v) is int
+
+    try:
+        m = json.loads(safe_read_file(run_dir_raw, "manifest.json", MAX_SHARD_BYTES))
+        root_req = {"schema_version", "run_id", "created_at", "host_profile", "capabilities", "scope", "pagination_ledger", "warnings"}
+        root_all = root_req | {"config_sources", "retired_problem_ids", "stages"}
+        if _chk_obj(m, root_req, root_all, "root"):
+            if m.get("schema_version") != "1.0":
+                m_errs.append(f"manifest.schema_version must be '1.0', got {m.get('schema_version')!r}")
+            if not isinstance(m.get("run_id"), str) or not SAFE_ID_RE.fullmatch(m["run_id"]):
+                m_errs.append(f"manifest.run_id invalid: {m.get('run_id')!r}")
+            elif m["run_id"] != data.get("run_id"):
+                m_errs.append(f"manifest.run_id ({m['run_id']}) != triage run_id ({data.get('run_id')})")
+            ca = m.get("created_at")
+            if not isinstance(ca, str) or not ISO_DT_RE.fullmatch(ca):
+                m_errs.append(f"manifest.created_at must be ISO 8601 date-time, got {ca!r}")
+            else:
+                try:
+                    datetime.datetime.fromisoformat(ca.replace("Z", "+00:00"))
+                except ValueError:
+                    m_errs.append(f"manifest.created_at is not a valid calendar date-time: {ca!r}")
+            if m.get("host_profile") not in ("minimal", "workspace", "isolated"):
+                m_errs.append(f"manifest.host_profile invalid: {m.get('host_profile')!r}")
+            if not isinstance(m.get("warnings"), list) or not all(isinstance(w, str) for w in m["warnings"]):
+                m_errs.append("manifest.warnings must be list of strings")
+            if "config_sources" in m and (not isinstance(m["config_sources"], list) or not all(isinstance(x, str) for x in m["config_sources"])):
+                m_errs.append("manifest.config_sources must be list of strings")
+            if "retired_problem_ids" in m:
+                rids = m["retired_problem_ids"]
+                if not isinstance(rids, list) or len(rids) != len(set(rids)) or not all(isinstance(x, str) and PROBLEM_ID_RE.fullmatch(x) for x in rids):
+                    m_errs.append("manifest.retired_problem_ids must be list of unique PNNN IDs")
+                else:
+                    leaked_ret = set(rids) & set(prob_map)
+                    if leaked_ret:
+                        m_errs.append(f"manifest.retired_problem_ids still present in triage problems: {sorted(leaked_ret)}")
+            caps = m.get("capabilities")
+            cap_req = {"mcp_search", "bounded_responses", "spill_to_disk", "writable_workspace", "isolated_workers", "python_stdlib", "app_logs_skill"}
+            if _chk_obj(caps, cap_req, cap_req, "capabilities"):
+                for bk in ("bounded_responses", "spill_to_disk", "writable_workspace", "isolated_workers", "python_stdlib"):
+                    if type(caps.get(bk)) is not bool:
+                        m_errs.append(f"manifest.capabilities.{bk} must be boolean")
+                ms = caps.get("mcp_search")
+                ms_req = {"available", "tool_name"}
+                ms_all = ms_req | {"project_param", "project_required", "page_param", "size_param", "expand_param", "aql_param", "partial_expand_verified"}
+                if _chk_obj(ms, ms_req, ms_all, "capabilities.mcp_search"):
+                    if type(ms.get("available")) is not bool:
+                        m_errs.append("manifest.capabilities.mcp_search.available must be boolean")
+                    for sk in ("tool_name", "project_param", "page_param", "size_param", "expand_param", "aql_param"):
+                        if sk in ms and ms[sk] is not None and not isinstance(ms[sk], str):
+                            m_errs.append(f"manifest.capabilities.mcp_search.{sk} must be string or null")
+                    for bk in ("project_required", "partial_expand_verified"):
+                        if bk in ms and ms[bk] is not None and type(ms[bk]) is not bool:
+                            m_errs.append(f"manifest.capabilities.mcp_search.{bk} must be boolean or null")
+                als = caps.get("app_logs_skill")
+                als_req = {"configured", "skill_name"}
+                als_all = als_req | {"read_only_verified"}
+                if _chk_obj(als, als_req, als_all, "capabilities.app_logs_skill"):
+                    if type(als.get("configured")) is not bool:
+                        m_errs.append("manifest.capabilities.app_logs_skill.configured must be boolean")
+                    if als.get("skill_name") is not None and not isinstance(als.get("skill_name"), str):
+                        m_errs.append("manifest.capabilities.app_logs_skill.skill_name must be string or null")
+                    if "read_only_verified" in als and als["read_only_verified"] is not None and type(als["read_only_verified"]) is not bool:
+                        m_errs.append("manifest.capabilities.app_logs_skill.read_only_verified must be boolean or null")
+            mscope = m.get("scope")
+            ms_sreq = {"project_id", "launch_id", "collection_scope"}
+            ms_sall = ms_sreq | {"launch_name", "launch_url", "launch_closed", "launch_created_at", "repo_revision", "repo_dirty", "launch_revision", "revision_match"}
+            if _chk_obj(mscope, ms_sreq, ms_sall, "scope"):
+                if mscope.get("project_id") is not None and (not isinstance(mscope["project_id"], str) or not SAFE_ID_RE.fullmatch(mscope["project_id"])):
+                    m_errs.append(f"manifest.scope.project_id invalid: {mscope.get('project_id')!r}")
+                if not isinstance(mscope.get("launch_id"), str) or not SAFE_ID_RE.fullmatch(mscope["launch_id"]):
+                    m_errs.append(f"manifest.scope.launch_id invalid: {mscope.get('launch_id')!r}")
+                if mscope.get("collection_scope") not in ("pending", "full_launch", "active_failures", "partial"):
+                    m_errs.append(f"manifest.scope.collection_scope invalid: {mscope.get('collection_scope')!r}")
+                if "revision_match" in mscope and mscope["revision_match"] not in REV_MATCH_ENUM:
+                    m_errs.append(f"manifest.scope.revision_match invalid: {mscope.get('revision_match')!r}")
+                for sk in ("launch_name", "launch_url", "launch_created_at", "repo_revision", "launch_revision"):
+                    if sk in mscope and mscope[sk] is not None and not isinstance(mscope[sk], str):
+                        m_errs.append(f"manifest.scope.{sk} must be string or null")
+                for bk in ("launch_closed", "repo_dirty"):
+                    if bk in mscope and mscope[bk] is not None and type(mscope[bk]) is not bool:
+                        m_errs.append(f"manifest.scope.{bk} must be boolean or null")
+                if mscope.get("launch_id") != scope.get("launch_id") or mscope.get("project_id") != scope.get("project_id"):
+                    m_errs.append("manifest.scope project_id/launch_id mismatch with triage-result.json")
+                if mscope.get("collection_scope") != scope.get("collection_scope"):
+                    m_errs.append(f"manifest.scope.collection_scope ({mscope.get('collection_scope')}) != triage ({scope.get('collection_scope')})")
+                for shared_k in ("revision_match", "repo_revision", "repo_dirty", "launch_revision"):
+                    if shared_k in mscope:
+                        if shared_k not in scope:
+                            m_errs.append(f"manifest.scope.{shared_k} present but missing in triage.scope")
+                        elif type(mscope[shared_k]) is not type(scope[shared_k]) or mscope[shared_k] != scope[shared_k]:
+                            m_errs.append(f"manifest.scope.{shared_k} ({mscope[shared_k]!r}) != triage.scope.{shared_k} ({scope[shared_k]!r})")
+            pl = m.get("pagination_ledger")
+            pl_req = {"pages_fetched", "requested_page_size", "unique_results", "duplicate_ids_skipped", "completeness", "stopped_reason"}
+            pl_all = pl_req | {"effective_page_size", "reported_total_elements", "reported_total_pages", "conflicting_duplicates"}
+            if _chk_obj(pl, pl_req, pl_all, "pagination_ledger"):
+                for ik, mn in (("pages_fetched", 0), ("requested_page_size", 1), ("unique_results", 0), ("duplicate_ids_skipped", 0)):
+                    if not _is_int(pl.get(ik)) or pl[ik] < mn:
+                        m_errs.append(f"manifest.pagination_ledger.{ik} must be int >= {mn}")
+                if _is_int(pl.get("unique_results")) and pl["unique_results"] != uniq:
+                    m_errs.append(f"manifest.pagination_ledger.unique_results ({pl['unique_results']}) != triage coverage.unique_results ({uniq})")
+                if "conflicting_duplicates" in pl and (not _is_int(pl["conflicting_duplicates"]) or pl["conflicting_duplicates"] < 0):
+                    m_errs.append("manifest.pagination_ledger.conflicting_duplicates must be int >= 0 (non-null)")
+                for ik, mn in (("effective_page_size", 1), ("reported_total_elements", 0), ("reported_total_pages", 0)):
+                    if ik in pl and pl[ik] is not None and (not _is_int(pl[ik]) or pl[ik] < mn):
+                        m_errs.append(f"manifest.pagination_ledger.{ik} must be int >= {mn} or null")
+                if pl.get("completeness") not in ("pending", "complete", "partial", "unavailable"):
+                    m_errs.append(f"manifest.pagination_ledger.completeness invalid: {pl.get('completeness')!r}")
+                elif pl.get("completeness") != cov.get("inventory"):
+                    m_errs.append(f"manifest.pagination_ledger.completeness ({pl.get('completeness')}) != coverage.inventory ({cov.get('inventory')})")
+                if pl.get("stopped_reason") not in ("pending", "last_page_reached", "empty_page", "repeated_page_no_new_ids", "page_budget_reached", "context_budget_reached", "mcp_error"):
+                    m_errs.append(f"manifest.pagination_ledger.stopped_reason invalid: {pl.get('stopped_reason')!r}")
+                elif pl.get("stopped_reason") == "pending":
+                    m_errs.append("manifest.pagination_ledger.stopped_reason cannot remain 'pending' in finished run")
+            if "stages" in m:
+                st = m["stages"]
+                st_enums = {
+                    "fetch_inventory": ("pending", "done", "partial", "failed"),
+                    "cluster_initial": ("pending", "done", "partial", "failed", "skipped"),
+                    "diagnose": ("pending", "done", "partial", "failed", "skipped"),
+                    "relate": ("pending", "done", "skipped", "failed"),
+                    "report": ("pending", "done", "partial", "failed"),
+                }
+                if _chk_obj(st, set(), set(st_enums), "stages"):
+                    for sk, allowed_vals in st_enums.items():
+                        if sk in st and st[sk] not in allowed_vals:
+                            m_errs.append(f"manifest.stages.{sk} invalid: {st[sk]!r}")
+    except Exception as exc:
+        m_errs.append(f"manifest.json error: {exc}")
+    errors.extend(m_errs)
+    manifest_status = "mechanically_checked" if not m_errs else "failed"
+
 print(json.dumps({
     "ok": not errors,
     "checks": {
@@ -1638,6 +2027,7 @@ print(json.dumps({
         "membership": "mechanically_checked" if not errors else "failed",
         "code_locations": ("mechanically_checked" if not errors else "failed") if code_checked else "not_applicable",
         "evidence_quotes": quote_status if not errors else "failed",
+        "manifest": manifest_status,
     },
     "evidence_quotes_note": "requires manual verification before setting self_checked" if quote_status == "not_checked" else None,
     "errors": errors,
