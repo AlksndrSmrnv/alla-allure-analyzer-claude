@@ -1,0 +1,359 @@
+{
+  "schema_version": "1.0",
+  "analysis_only": true,
+  "run_id": "20261214-010500-9f2c",
+  "generated_at": "2026-12-14T01:08:12Z",
+  "scope": {
+    "project_id": "12",
+    "launch_id": "8472",
+    "launch_name": "Nightly API Payments & Orders",
+    "launch_url": "https://testops.example.internal/launch/8472",
+    "launch_closed": true,
+    "launch_created_at": "2026-12-14T00:10:00Z",
+    "collection_scope": "full_launch",
+    "repo_revision": "a1b2c3d",
+    "repo_dirty": false,
+    "launch_revision": "a1b2c3d",
+    "revision_match": "match"
+  },
+  "coverage": {
+    "inventory": "complete",
+    "details": "partial",
+    "diagnosis": "partial",
+    "reported_results": 48,
+    "unique_results": 48,
+    "passed": 37,
+    "skipped": 2,
+    "muted": 1,
+    "hidden": 2,
+    "passed_after_retry_count": 1,
+    "active_failures": 6,
+    "diagnosed_count": 4,
+    "provisional_count": 1,
+    "unresolved_count": 1,
+    "limitations": [
+      "Для результата 18477 (P004) детали L2/L3 не запрашивались в рамках лимита выборки; он оставлен предварительным по общему симптому.",
+      "Поиск в логах приложения по результату 18476 (P004) не нашёл совпадений по traceId (status: no_match)."
+    ],
+    "warnings": []
+  },
+  "shards": null,
+  "results": [
+    {
+      "result_id": "18472",
+      "test_case_id": "501",
+      "name": "Создание обычного платежа",
+      "full_name": "ru.example.payments.PaymentCreateTest.shouldCreatePayment",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18472",
+      "hidden_attempts": 1,
+      "retry_same_as_final": true,
+      "assignment": "P001",
+      "assignment_basis": "direct_evidence"
+    },
+    {
+      "result_id": "18473",
+      "test_case_id": "502",
+      "name": "Создание отложенного платежа",
+      "full_name": "ru.example.payments.PaymentCreateTest.shouldCreateScheduledPayment",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18473",
+      "hidden_attempts": 0,
+      "retry_same_as_final": null,
+      "assignment": "P001",
+      "assignment_basis": "direct_evidence"
+    },
+    {
+      "result_id": "18474",
+      "test_case_id": "518",
+      "name": "Возврат подтверждённого платежа",
+      "full_name": "ru.example.payments.PaymentRefundTest.shouldRefundPayment",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18474",
+      "hidden_attempts": 0,
+      "retry_same_as_final": null,
+      "assignment": "P002",
+      "assignment_basis": "direct_evidence"
+    },
+    {
+      "result_id": "18475",
+      "test_case_id": "610",
+      "name": "Создание заказа с валидными реквизитами",
+      "full_name": "ru.example.orders.CreateOrderTest.shouldCreateOrder",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18475",
+      "hidden_attempts": 0,
+      "retry_same_as_final": null,
+      "assignment": "P003",
+      "assignment_basis": "direct_evidence"
+    },
+    {
+      "result_id": "18476",
+      "test_case_id": "705",
+      "name": "Отмена платежа в обработке",
+      "full_name": "ru.example.payments.PaymentCancelTest.shouldCancelPendingPayment",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18476",
+      "hidden_attempts": 0,
+      "retry_same_as_final": null,
+      "assignment": "P004",
+      "assignment_basis": "unresolved"
+    },
+    {
+      "result_id": "18477",
+      "test_case_id": "706",
+      "name": "Отмена платежа по расписанию",
+      "full_name": "ru.example.payments.PaymentCancelTest.shouldCancelScheduledPayment",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18477",
+      "hidden_attempts": 0,
+      "retry_same_as_final": null,
+      "assignment": "P004",
+      "assignment_basis": "provisional_bucket"
+    }
+  ],
+  "problems": [
+    {
+      "problem_id": "P001",
+      "title": "Сервис платежей не может получить соединение из пула БД при создании платежа",
+      "category": "application",
+      "member_result_ids": ["18472", "18473"],
+      "provisional_result_ids": [],
+      "representative_result_ids": ["18472", "18473"],
+      "total_affected_count": 2,
+      "members_ref": null,
+      "grouping_basis": "matching_operation_errors",
+      "consistency": "consistent",
+      "consistency_notes": "Оба представителя упали с тем же таймаутом пула HikariPool-payments в логах приложения.",
+      "symptom": "Запросы POST /payments вернули HTTP 500 вместо ожидаемого 200.",
+      "cause": "Сервис payments не смог получить соединение из пула HikariPool-payments за 30000ms.",
+      "confidence": "high",
+      "evidence_ids": ["E001", "E002", "E003"],
+      "code_locations": [],
+      "patch_hints": [],
+      "missing_evidence": [],
+      "recommendations": [
+        "Проверить загрузку пула соединений HikariPool-payments и длительность активных транзакций БД.",
+        "Проверить утечки соединений в сервисе payments на стенде qa."
+      ],
+      "suggested_next_action": "investigate_application_bug",
+      "app_logs_status": "matched"
+    },
+    {
+      "problem_id": "P002",
+      "title": "Сервис платежей не может получить соединение из пула БД при возврате",
+      "category": "application",
+      "member_result_ids": ["18474"],
+      "provisional_result_ids": [],
+      "representative_result_ids": ["18474"],
+      "total_affected_count": 1,
+      "members_ref": null,
+      "grouping_basis": "singleton",
+      "consistency": "consistent",
+      "consistency_notes": null,
+      "symptom": "Запрос POST /payments/{id}/refund вернул HTTP 500 вместо 200.",
+      "cause": "Сервис payments не смог получить соединение из пула HikariPool-payments за 30000ms.",
+      "confidence": "high",
+      "evidence_ids": ["E004"],
+      "code_locations": [],
+      "patch_hints": [],
+      "missing_evidence": [],
+      "recommendations": [
+        "Проверить загрузку пула соединений HikariPool-payments и длительность активных транзакций БД."
+      ],
+      "suggested_next_action": "investigate_application_bug",
+      "app_logs_status": "matched"
+    },
+    {
+      "problem_id": "P003",
+      "title": "Автотест создания заказа не передаёт обязательное поле currency",
+      "category": "test",
+      "member_result_ids": ["18475"],
+      "provisional_result_ids": [],
+      "representative_result_ids": ["18475"],
+      "total_affected_count": 1,
+      "members_ref": null,
+      "grouping_basis": "matching_code_defect",
+      "consistency": "consistent",
+      "consistency_notes": null,
+      "symptom": "Запрос создания заказа отклонён с HTTP 400 из-за отсутствующего обязательного поля currency.",
+      "cause": "Вспомогательный метод автотеста собирает OrderRequest с currency=null, не заполняя обязательное поле валюты.",
+      "confidence": "high",
+      "evidence_ids": ["E005", "E006", "E007"],
+      "code_locations": [
+        {
+          "id": "CODE-001",
+          "path": "tests/payments/CreateOrderTest.java",
+          "line_start": 38,
+          "line_end": 44,
+          "symbol": "shouldCreateOrder",
+          "role": "request_construction",
+          "summary": "Сборка OrderRequest без передачи обязательного поля currency (передаётся null)",
+          "repo_revision": "a1b2c3d",
+          "inspected": true,
+          "evidence_ids": ["E006", "E007"]
+        }
+      ],
+      "patch_hints": [
+        {
+          "target": "autotest",
+          "intent": "Передать валидное значение currency (например, \"RUB\") при сборке OrderRequest в shouldCreateOrder.",
+          "location_ref": "CODE-001",
+          "rationale_evidence_ids": ["E006", "E007"],
+          "verification_hint": "Запустить тест ru.example.orders.CreateOrderTest#shouldCreateOrder и убедиться, что запрос проходит валидацию.",
+          "confidence": "high"
+        }
+      ],
+      "missing_evidence": [],
+      "recommendations": [
+        "Передать обязательное поле currency при сборке OrderRequest в tests/payments/CreateOrderTest.java:38-44."
+      ],
+      "suggested_next_action": "fix_autotest",
+      "app_logs_status": "not_needed"
+    },
+    {
+      "problem_id": "P004",
+      "title": "Отмена платежа вернула HTTP 500 (причина не установлена)",
+      "category": "unknown",
+      "member_result_ids": ["18476"],
+      "provisional_result_ids": ["18477"],
+      "representative_result_ids": ["18476"],
+      "total_affected_count": 2,
+      "members_ref": null,
+      "grouping_basis": "symptom_only",
+      "consistency": "insufficient_evidence",
+      "consistency_notes": "Проверен представитель 18476 (голый HTTP 500 без тела ошибки и без совпадений в логах); результат 18477 отнесён предварительно по общему симптому.",
+      "symptom": "Запрос отмены платежа вернул HTTP 500 вместо ожидаемого 200.",
+      "cause": null,
+      "confidence": "low",
+      "evidence_ids": ["E008"],
+      "code_locations": [],
+      "patch_hints": [],
+      "missing_evidence": [
+        "Логи сервиса payments за окно 2026-12-14T00:14:10Z..00:15:15Z по traceId=tr-cancel-9910 или тело ответа HTTP 500 — внешний скилл логов вернул no_match.",
+        "Детали результата 18477 не запрашивались — нужно проверить, совпадает ли его сбой с 18476."
+      ],
+      "recommendations": [
+        "Проверить логи сервиса payments и API-шлюза за 2026-12-14T00:14:10Z..00:15:15Z по запросу POST /payments/{id}/cancel (traceId=tr-cancel-9910).",
+        "При наличии лога для 18477 сверить, одна ли это ошибка с 18476."
+      ],
+      "suggested_next_action": "collect_more_evidence",
+      "app_logs_status": "no_match"
+    }
+  ],
+  "evidence": [
+    {
+      "evidence_id": "E001",
+      "result_id": "18472",
+      "source_type": "application_log",
+      "source_ref": "payments/event/7381",
+      "quote": "java.sql.SQLTransientConnectionException: HikariPool-payments - Connection is not available, request timed out after 30000ms.",
+      "note": "Таймаут получения соединения БД в операции traceId=tr-pay-1001",
+      "correlation": "exact",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E002",
+      "result_id": "18472",
+      "source_type": "status_message",
+      "source_ref": "statusDetails.message",
+      "quote": "expected: <200> but was: <500>",
+      "note": null,
+      "correlation": "not_applicable",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E003",
+      "result_id": "18473",
+      "source_type": "application_log",
+      "source_ref": "payments/event/7394",
+      "quote": "java.sql.SQLTransientConnectionException: HikariPool-payments - Connection is not available, request timed out after 30000ms.",
+      "note": "Та же ошибка пула БД в операции traceId=tr-pay-1002",
+      "correlation": "exact",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E004",
+      "result_id": "18474",
+      "source_type": "application_log",
+      "source_ref": "payments/event/7412",
+      "quote": "java.sql.SQLTransientConnectionException: HikariPool-payments - Connection is not available, request timed out after 30000ms.",
+      "note": "Та же ошибка пула HikariPool-payments на шаге возврата",
+      "correlation": "exact",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E005",
+      "result_id": "18475",
+      "source_type": "status_message",
+      "source_ref": "statusDetails.message",
+      "quote": "expected: <201> but was: <400>",
+      "note": null,
+      "correlation": "not_applicable",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E006",
+      "result_id": "18475",
+      "source_type": "http_exchange",
+      "source_ref": "attachment http-response.txt · строки 1–2",
+      "quote": "HTTP/1.1 400 Bad Request {\"errorCode\":\"VALIDATION_ERROR\",\"message\":\"Missing required field: currency\"}",
+      "note": "Сервис отклонил запрос из-за пустого обязательного поля currency",
+      "correlation": "not_applicable",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E007",
+      "result_id": "18475",
+      "source_type": "autotest_code",
+      "source_ref": "tests/payments/CreateOrderTest.java:40",
+      "quote": "OrderRequest req = OrderRequest.of(amount, /* currency */ null);",
+      "note": "Тест явно передаёт null вместо обязательного поля currency",
+      "correlation": "not_applicable",
+      "verification": "self_checked"
+    },
+    {
+      "evidence_id": "E008",
+      "result_id": "18476",
+      "source_type": "status_message",
+      "source_ref": "statusDetails.message",
+      "quote": "expected: <200> but was: <500>",
+      "note": "Только код ответа без тела ошибки сервиса",
+      "correlation": "not_applicable",
+      "verification": "self_checked"
+    }
+  ],
+  "related_groups": [
+    {
+      "group_id": "RG001",
+      "problem_ids": ["P001", "P002"],
+      "shared_cause": "Исчерпан пул соединений БД HikariPool-payments в сервисе payments",
+      "rationale": "Обе проблемы вызваны отказом одного пула HikariPool-payments в одном сервисе payments на разных шагах теста; устранение проблемы пула закроет обе."
+    }
+  ],
+  "passed_after_retry": [
+    {
+      "result_id": "18401",
+      "test_case_id": "412",
+      "name": "Получение списка карт пользователя",
+      "url": "https://testops.example.internal/launch/8472/tree/18401",
+      "failed_attempts": 1,
+      "sample_error": "java.net.SocketTimeoutException: Read timed out"
+    }
+  ],
+  "muted_failures": [
+    {
+      "result_id": "18490",
+      "name": "Старый сценарий оплаты через v1",
+      "status": "failed",
+      "url": "https://testops.example.internal/launch/8472/tree/18490"
+    }
+  ],
+  "validation": {
+    "structure": "mechanically_checked",
+    "membership": "mechanically_checked",
+    "evidence_quotes": "self_checked",
+    "code_locations": "mechanically_checked",
+    "acquisition": "partial"
+  }
+}

@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alla-skills.local/schemas/manifest.schema.json",
+  "title": "Alla Run Manifest",
+  "description": "Состояние запуска анализа прогона TestOps, оценка возможностей хоста, леджер пагинации и ограничения.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "created_at",
+    "host_profile",
+    "capabilities",
+    "scope",
+    "pagination_ledger",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "description": "Безопасный уникальный идентификатор запуска анализа (например, 20261214-010203-a1b2)."
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Время старта разбора в ISO 8601 UTC."
+    },
+    "config_sources": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Файлы конфигурации, применённые к прогону (в порядке приоритета)."
+    },
+    "host_profile": {
+      "type": "string",
+      "enum": ["minimal", "workspace", "isolated"],
+      "description": "Определённый перед сбором профиль возможностей агентского хоста."
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mcp_search",
+        "bounded_responses",
+        "spill_to_disk",
+        "writable_workspace",
+        "isolated_workers",
+        "python_stdlib",
+        "app_logs_skill"
+      ],
+      "properties": {
+        "mcp_search": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["available", "tool_name"],
+          "properties": {
+            "available": { "type": "boolean" },
+            "tool_name": { "type": ["string", "null"] },
+            "project_param": { "type": ["string", "null"] },
+            "project_required": { "type": ["boolean", "null"] },
+            "page_param": { "type": ["string", "null"] },
+            "size_param": { "type": ["string", "null"] },
+            "expand_param": { "type": ["string", "null"] },
+            "aql_param": { "type": ["string", "null"] },
+            "partial_expand_verified": { "type": ["boolean", "null"] }
+          }
+        },
+        "bounded_responses": { "type": "boolean" },
+        "spill_to_disk": { "type": "boolean" },
+        "writable_workspace": { "type": "boolean" },
+        "isolated_workers": { "type": "boolean" },
+        "python_stdlib": { "type": "boolean" },
+        "app_logs_skill": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["configured", "skill_name"],
+          "properties": {
+            "configured": { "type": "boolean" },
+            "skill_name": { "type": ["string", "null"] },
+            "read_only_verified": { "type": ["boolean", "null"] }
+          }
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "launch_id",
+        "collection_scope"
+      ],
+      "properties": {
+        "project_id": {
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+        },
+        "launch_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+        },
+        "launch_name": { "type": ["string", "null"] },
+        "launch_url": { "type": ["string", "null"] },
+        "launch_closed": { "type": ["boolean", "null"] },
+        "launch_created_at": { "type": ["string", "null"] },
+        "collection_scope": {
+          "type": "string",
+          "enum": ["pending", "full_launch", "active_failures", "partial"]
+        },
+        "repo_revision": { "type": ["string", "null"] },
+        "repo_dirty": { "type": ["boolean", "null"] },
+        "launch_revision": { "type": ["string", "null"] },
+        "revision_match": {
+          "type": "string",
+          "enum": ["match", "mismatch", "unknown"]
+        }
+      }
+    },
+    "pagination_ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pages_fetched",
+        "requested_page_size",
+        "unique_results",
+        "duplicate_ids_skipped",
+        "completeness",
+        "stopped_reason"
+      ],
+      "properties": {
+        "pages_fetched": { "type": "integer", "minimum": 0 },
+        "requested_page_size": { "type": "integer", "minimum": 1 },
+        "effective_page_size": { "type": ["integer", "null"], "minimum": 1 },
+        "reported_total_elements": { "type": ["integer", "null"], "minimum": 0 },
+        "reported_total_pages": { "type": ["integer", "null"], "minimum": 0 },
+        "unique_results": { "type": "integer", "minimum": 0 },
+        "duplicate_ids_skipped": { "type": "integer", "minimum": 0 },
+        "conflicting_duplicates": { "type": "integer", "minimum": 0 },
+        "completeness": {
+          "type": "string",
+          "enum": ["pending", "complete", "partial", "unavailable"]
+        },
+        "stopped_reason": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "last_page_reached",
+            "empty_page",
+            "repeated_page_no_new_ids",
+            "page_budget_reached",
+            "context_budget_reached",
+            "mcp_error"
+          ]
+        }
+      }
+    },
+    "retired_problem_ids": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^P[0-9]{3,}$" },
+      "uniqueItems": true,
+      "description": "Исходные problem_id, выведенные из активного набора после расщепления split."
+    },
+    "stages": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fetch_inventory": { "type": "string", "enum": ["pending", "done", "partial", "failed"] },
+        "cluster_initial": { "type": "string", "enum": ["pending", "done", "partial", "failed", "skipped"] },
+        "diagnose": { "type": "string", "enum": ["pending", "done", "partial", "failed", "skipped"] },
+        "relate": { "type": "string", "enum": ["pending", "done", "skipped", "failed"] },
+        "report": { "type": "string", "enum": ["pending", "done", "partial", "failed"] }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

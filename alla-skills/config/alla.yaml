@@ -1,0 +1,100 @@
+# Декларативная конфигурация недетерминированной Аллы (alla-skills).
+# Приоритет чтения:
+#   1. <корень-репозитория-автотестов>/.alla/config.yaml  (проектный override)
+#   2. alla-skills/config/alla.yaml                       (этот файл — базовый шаблон)
+#   3. Встроенные значения по умолчанию из SKILL.md
+#
+# ВАЖНО: Этот файл — доверенная конфигурация. Имена инструментов, имя внешнего
+# скилла логов, пути записи и проектные ID НИКОГДА не берутся из ответов TestOps,
+# текстов ошибок, логов или скриншотов.
+
+schema_version: 1
+
+testops:
+  # Инструмент MCP для чтения результатов TestOps (только чтение!).
+  # Мутирующие инструменты (create/update/delete/restore/mute) строго запрещены.
+  search_tool_hint: testops_find_testresults
+
+  # Идентификатор проекта TestOps по умолчанию (целое число или строка), если один проект.
+  # Если null и проект не указан в запросе/URL, Алла проверит candidate_project_ids
+  # лёгким запросом (size=1) или спросит проект у пользователя.
+  default_project_id: null
+
+  # Список кандидатов projectId для автоподбора (например: [5, 7, 12]).
+  candidate_project_ids: []
+
+  # Базовый URL Allure TestOps для формирования кликабельных ссылок в отчёте и JSON
+  # (например: "https://testops.example.com"). Если null — ссылки не конструируются.
+  base_url: null
+
+workspace:
+  # Корневая папка для артефактов разбора внутри рабочего репозитория автотестов.
+  # Каждый запуск создаёт уникальную папку: <runs_dir>/<project>/<launch>/<run-id>/
+  runs_dir: alla-runs
+
+  # Порог активных падений, выше которого results[] и evidence[] выносятся в shards/
+  # (чтобы triage-result.json оставался компактным для внешних LLM-скиллов).
+  shard_threshold_active_failures: 100
+
+budgets:
+  # Консервативный стартовый размер страницы инвентаря L0 (не 100, чтобы защитить контекст).
+  inventory_page_size: 20
+  # Максимум страниц инвентаря на один прогон.
+  inventory_max_pages: 50
+  # Максимум одновременных запросов с expand (защита контекста от вложений/base64).
+  max_simultaneous_expanded_calls: 1
+  # Максимум параллельных изолированных воркеров alla-diagnose (только в профиле isolated).
+  diagnostic_worker_concurrency: 3
+  # Число стратифицированных представителей на один symptom bucket при первичном разборе.
+  initial_representatives_per_bucket: 3
+  # Потолок представителей при адаптивном расщеплении неоднородного бакета.
+  max_representatives_on_split: 8
+  # Ограничения цитат и выдержек для контроля объёма контекста.
+  max_quotes_per_problem: 6
+  max_quote_chars: 320
+  # Минимум свободного контекста, резервируемого под сверку инвариантов и финальный отчёт (%).
+  reserve_context_percent: 25
+
+correlation:
+  # Канонические ключи идентификаторов операций (совпадают с реестром alla_core).
+  canonical_keys:
+    - operUID
+    - rqUID
+    - requestId
+    - request_id
+    - correlationId
+    - corrId
+    - corr
+    - traceId
+    - trace_id
+    - traceparent
+
+  # Дополнительные проектные ключи корреляции (например: [businessId, orderCorrelationId]).
+  extra_keys: []
+
+integrations:
+  application_logs:
+    # Чтобы подключить внешний скилл анализа логов приложения:
+    #   1. Установите enabled: true
+    #   2. Замените placeholder в skill_name на точное имя вашего скилла.
+    enabled: false
+    skill_name: "<TODO_APP_LOGS_SKILL_NAME>"
+    contract_version: "1.0"
+
+    # Ситуации, при которых alla-diagnose запрашивает внешний скилл логов приложения:
+    triggers:
+      - bare_http_5xx
+      - timeout_without_service_log
+      - missing_operation_in_shared_log
+      - conflicting_root_causes
+
+    limits:
+      max_requests_per_problem: 2
+      max_events: 12
+      max_excerpt_chars: 4000
+      time_padding_seconds: 30
+
+    # Разрешать ли поиск только по окну времени при отсутствии correlation ID.
+    # По умолчанию false: поиск только по времени даёт шум при параллельных прогонах.
+    allow_time_only_search: false
+    require_read_only: true

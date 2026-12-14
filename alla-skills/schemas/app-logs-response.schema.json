@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alla-skills.local/schemas/app-logs-response.schema.json",
+  "title": "Alla External Application-Logs Response",
+  "description": "Ожидаемый структурированный ответ внешнего скилла логов приложения (поставщик ограниченных доказательств, а не автор финального диагноза).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "status",
+    "coverage",
+    "match_basis",
+    "events",
+    "limitations"
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "matched" } } },
+      "then": {
+        "properties": {
+          "match_basis": { "enum": ["exact_correlation", "transitive_correlation", "time_window"] },
+          "events": { "minItems": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "match_basis": { "const": "none" },
+          "events": { "maxItems": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "match_basis": { "enum": ["exact_correlation", "transitive_correlation"] }
+        }
+      },
+      "then": {
+        "properties": {
+          "events": {
+            "items": {
+              "required": ["correlation"],
+              "properties": {
+                "correlation": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "request_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+    "status": {
+      "type": "string",
+      "enum": [
+        "matched",
+        "no_match",
+        "ambiguous",
+        "unavailable",
+        "unconfigured",
+        "denied",
+        "error",
+        "invalid_response"
+      ]
+    },
+    "coverage": {
+      "type": "string",
+      "enum": ["complete", "partial", "unknown"]
+    },
+    "match_basis": {
+      "type": "string",
+      "enum": ["exact_correlation", "transitive_correlation", "time_window", "none"]
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event_id", "service", "level", "quote", "source_ref"],
+        "properties": {
+          "event_id": { "type": "string", "minLength": 1 },
+          "timestamp": { "type": ["string", "null"] },
+          "service": { "type": "string", "minLength": 1 },
+          "level": { "type": "string", "minLength": 1 },
+          "correlation": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["key", "value"],
+            "properties": {
+              "key": { "type": "string", "minLength": 1 },
+              "value": { "type": "string", "minLength": 1 }
+            }
+          },
+          "error_codes": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "quote": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "source_ref": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

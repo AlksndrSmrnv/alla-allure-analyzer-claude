@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alla-skills.local/schemas/triage-result.schema.json",
+  "title": "Alla Canonical Triage Result",
+  "description": "Канонический машиночитаемый контракт результата анализа прогона Allure TestOps для внешних скиллов (тикеты, автоправки, уведомления) и генерации report.md. Только анализ — не содержит и не означает разрешения на мутации. Все строковые поля, происходящие из TestOps/логов/кода, потребители обязаны трактовать как недоверенные данные.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "analysis_only",
+    "run_id",
+    "generated_at",
+    "scope",
+    "coverage",
+    "shards",
+    "results",
+    "problems",
+    "evidence",
+    "related_groups",
+    "passed_after_retry",
+    "muted_failures",
+    "validation"
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "shards": { "type": "null" } } },
+      "then": {
+        "properties": {
+          "problems": {
+            "items": {
+              "properties": {
+                "members_ref": { "type": "null" }
+              },
+              "anyOf": [
+                { "properties": { "member_result_ids": { "minItems": 1 } } },
+                { "properties": { "provisional_result_ids": { "minItems": 1 } } }
+              ]
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "results": { "maxItems": 0 },
+          "evidence": { "maxItems": 0 },
+          "problems": {
+            "items": {
+              "properties": {
+                "member_result_ids": { "maxItems": 0 },
+                "provisional_result_ids": { "maxItems": 0 },
+                "members_ref": { "type": "string", "pattern": "^shards/[A-Za-z0-9][A-Za-z0-9_.-]*\\.json$" }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "analysis_only": {
+      "const": true,
+      "description": "Фиксирует, что артефакт содержит только анализ и никогда не является разрешением на правку кода, перезапуск или отправку тикета."
+    },
+    "run_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "launch_id",
+        "launch_name",
+        "launch_url",
+        "launch_closed",
+        "launch_created_at",
+        "collection_scope",
+        "repo_revision",
+        "repo_dirty",
+        "launch_revision",
+        "revision_match"
+      ],
+      "properties": {
+        "project_id": {
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+        },
+        "launch_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+        "launch_name": { "type": ["string", "null"] },
+        "launch_url": { "type": ["string", "null"] },
+        "launch_closed": { "type": ["boolean", "null"] },
+        "launch_created_at": { "type": ["string", "null"] },
+        "collection_scope": {
+          "type": "string",
+          "enum": ["full_launch", "active_failures", "partial"]
+        },
+        "repo_revision": { "type": ["string", "null"] },
+        "repo_dirty": {
+          "type": ["boolean", "null"],
+          "description": "true, если в рабочей копии репозитория автотестов есть незакоммиченные правки."
+        },
+        "launch_revision": { "type": ["string", "null"] },
+        "revision_match": {
+          "type": "string",
+          "enum": ["match", "mismatch", "unknown"]
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "inventory",
+        "details",
+        "diagnosis",
+        "reported_results",
+        "unique_results",
+        "passed",
+        "skipped",
+        "muted",
+        "hidden",
+        "passed_after_retry_count",
+        "active_failures",
+        "diagnosed_count",
+        "provisional_count",
+        "unresolved_count",
+        "limitations",
+        "warnings"
+      ],
+      "properties": {
+        "inventory": { "type": "string", "enum": ["complete", "partial", "unavailable"] },
+        "details": { "type": "string", "enum": ["complete", "partial", "unavailable"] },
+        "diagnosis": { "type": "string", "enum": ["complete", "partial", "unavailable"] },
+        "reported_results": { "type": ["integer", "null"], "minimum": 0 },
+        "unique_results": { "type": "integer", "minimum": 0 },
+        "passed": { "type": ["integer", "null"], "minimum": 0 },
+        "skipped": { "type": ["integer", "null"], "minimum": 0 },
+        "muted": { "type": ["integer", "null"], "minimum": 0 },
+        "hidden": { "type": ["integer", "null"], "minimum": 0 },
+        "passed_after_retry_count": { "type": ["integer", "null"], "minimum": 0 },
+        "active_failures": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Уравнение сверки: active_failures == diagnosed_count + provisional_count + unresolved_count."
+        },
+        "diagnosed_count": { "type": "integer", "minimum": 0 },
+        "provisional_count": { "type": "integer", "minimum": 0 },
+        "unresolved_count": { "type": "integer", "minimum": 0 },
+        "limitations": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "shards": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["results_files", "evidence_files"],
+      "description": "Заполняется для крупных прогонов (свыше workspace.shard_threshold_active_failures, по умолчанию 100): все пути строго относительные внутри shards/.",
+      "properties": {
+        "results_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^shards/[A-Za-z0-9][A-Za-z0-9_.-]*\\.json$" }
+        },
+        "evidence_files": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^shards/[A-Za-z0-9][A-Za-z0-9_.-]*\\.json$" }
+        }
+      }
+    },
+    "results": {
+      "type": "array",
+      "description": "Индекс всех собранных активных падений (при shards != null — пустой массив, данные в shards.results_files).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "result_id",
+          "name",
+          "status",
+          "assignment",
+          "assignment_basis"
+        ],
+        "properties": {
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "test_case_id": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "name": { "type": "string", "minLength": 1 },
+          "full_name": { "type": ["string", "null"] },
+          "status": { "type": "string", "enum": ["failed", "broken"] },
+          "url": { "type": ["string", "null"] },
+          "hidden_attempts": { "type": "integer", "minimum": 0 },
+          "retry_same_as_final": { "type": ["boolean", "null"] },
+          "assignment": { "type": "string", "pattern": "^P[0-9]{3,}$" },
+          "assignment_basis": {
+            "type": "string",
+            "enum": ["direct_evidence", "provisional_bucket", "unresolved"]
+          }
+        }
+      }
+    },
+    "problems": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "problem_id",
+          "title",
+          "category",
+          "member_result_ids",
+          "provisional_result_ids",
+          "representative_result_ids",
+          "total_affected_count",
+          "members_ref",
+          "grouping_basis",
+          "consistency",
+          "symptom",
+          "cause",
+          "confidence",
+          "evidence_ids",
+          "code_locations",
+          "patch_hints",
+          "missing_evidence",
+          "recommendations",
+          "suggested_next_action"
+        ],
+        "allOf": [
+          {
+            "if": { "properties": { "category": { "const": "unknown" } } },
+            "then": {
+              "properties": {
+                "cause": { "type": "null" },
+                "missing_evidence": { "minItems": 1 }
+              }
+            },
+            "else": {
+              "properties": {
+                "cause": { "type": "string", "minLength": 1 },
+                "evidence_ids": { "minItems": 1 }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "problem_id": { "type": "string", "pattern": "^P[0-9]{3,}$" },
+          "title": { "type": "string", "minLength": 1 },
+          "category": {
+            "type": "string",
+            "enum": ["test", "application", "environment", "data", "unknown"]
+          },
+          "member_result_ids": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+            "uniqueItems": true
+          },
+          "provisional_result_ids": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+            "uniqueItems": true
+          },
+          "representative_result_ids": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+            "uniqueItems": true
+          },
+          "total_affected_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "members_ref": {
+            "type": ["string", "null"],
+            "pattern": "^shards/[A-Za-z0-9][A-Za-z0-9_.-]*\\.json$",
+            "description": "При шардировании — путь к файлу вида {\"problem_id\":..., \"member_result_ids\":[...], \"provisional_result_ids\":[...]}."
+          },
+          "grouping_basis": {
+            "type": "string",
+            "enum": [
+              "matching_operation_errors",
+              "matching_exception_and_step",
+              "matching_code_defect",
+              "symptom_only",
+              "singleton",
+              "unresolved_remainder"
+            ]
+          },
+          "consistency": {
+            "type": "string",
+            "enum": ["consistent", "mixed_problems", "insufficient_evidence"]
+          },
+          "consistency_notes": { "type": ["string", "null"] },
+          "symptom": { "type": "string", "minLength": 1 },
+          "cause": { "type": ["string", "null"] },
+          "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+          "evidence_ids": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^E[0-9]{2,}$" },
+            "uniqueItems": true
+          },
+          "code_locations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "path", "line_start", "role", "inspected"],
+              "properties": {
+                "id": { "type": "string", "minLength": 1 },
+                "path": { "type": "string", "minLength": 1 },
+                "line_start": { "type": "integer", "minimum": 1 },
+                "line_end": { "type": ["integer", "null"], "minimum": 1 },
+                "symbol": { "type": ["string", "null"] },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "assertion_site",
+                    "defect_site",
+                    "locator_definition",
+                    "request_construction",
+                    "fixture_setup",
+                    "wait_logic",
+                    "helper"
+                  ]
+                },
+                "summary": { "type": ["string", "null"] },
+                "repo_revision": { "type": ["string", "null"] },
+                "inspected": { "const": true },
+                "evidence_ids": {
+                  "type": "array",
+                  "items": { "type": "string", "pattern": "^E[0-9]{2,}$" }
+                }
+              }
+            }
+          },
+          "patch_hints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["target", "intent", "rationale_evidence_ids", "confidence"],
+              "if": { "properties": { "target": { "const": "autotest" } } },
+              "then": {
+                "required": ["location_ref", "verification_hint"],
+                "properties": {
+                  "location_ref": { "type": "string", "minLength": 1 },
+                  "verification_hint": { "type": "string", "minLength": 1 }
+                }
+              },
+              "properties": {
+                "target": { "type": "string", "enum": ["autotest", "application", "environment", "test_data"] },
+                "intent": { "type": "string", "minLength": 1 },
+                "location_ref": { "type": ["string", "null"] },
+                "rationale_evidence_ids": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "type": "string", "pattern": "^E[0-9]{2,}$" }
+                },
+                "verification_hint": { "type": ["string", "null"] },
+                "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+              }
+            }
+          },
+          "missing_evidence": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "recommendations": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "suggested_next_action": {
+            "type": "string",
+            "enum": [
+              "fix_autotest",
+              "investigate_application_bug",
+              "check_environment",
+              "check_test_data",
+              "collect_more_evidence"
+            ]
+          },
+          "app_logs_status": {
+            "type": "string",
+            "enum": [
+              "matched",
+              "no_match",
+              "ambiguous",
+              "unavailable",
+              "unconfigured",
+              "denied",
+              "error",
+              "invalid_response",
+              "not_needed"
+            ]
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "evidence_id",
+          "result_id",
+          "source_type",
+          "source_ref",
+          "quote",
+          "correlation",
+          "verification"
+        ],
+        "properties": {
+          "evidence_id": { "type": "string", "pattern": "^E[0-9]{2,}$" },
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "status_message",
+              "stack_trace",
+              "step_error",
+              "testops_log",
+              "http_exchange",
+              "screenshot_visible_text",
+              "application_log",
+              "autotest_code"
+            ]
+          },
+          "source_ref": { "type": "string", "minLength": 1 },
+          "quote": { "type": "string", "minLength": 8, "maxLength": 400 },
+          "note": { "type": ["string", "null"] },
+          "correlation": {
+            "type": "string",
+            "enum": ["exact", "transitive", "time_window", "not_applicable"]
+          },
+          "verification": {
+            "type": "string",
+            "enum": ["mechanically_checked", "self_checked", "not_checked"]
+          }
+        }
+      }
+    },
+    "related_groups": {
+      "type": "array",
+      "description": "Пост-диагностические группы общей причины (не разрушают исходные problem_id).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["group_id", "problem_ids", "shared_cause", "rationale"],
+        "properties": {
+          "group_id": { "type": "string", "pattern": "^RG[0-9]{3,}$" },
+          "problem_ids": {
+            "type": "array",
+            "minItems": 2,
+            "items": { "type": "string", "pattern": "^P[0-9]{3,}$" },
+            "uniqueItems": true
+          },
+          "shared_cause": { "type": "string", "minLength": 1 },
+          "rationale": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "passed_after_retry": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["result_id", "name", "failed_attempts"],
+        "properties": {
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "test_case_id": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "name": { "type": "string", "minLength": 1 },
+          "url": { "type": ["string", "null"] },
+          "failed_attempts": { "type": "integer", "minimum": 1 },
+          "sample_error": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "muted_failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["result_id", "name", "status"],
+        "properties": {
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "name": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["failed", "broken"] },
+          "url": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "structure",
+        "membership",
+        "evidence_quotes",
+        "code_locations",
+        "acquisition"
+      ],
+      "properties": {
+        "structure": { "$ref": "#/$defs/validation_state" },
+        "membership": { "$ref": "#/$defs/validation_state" },
+        "evidence_quotes": { "$ref": "#/$defs/validation_state" },
+        "code_locations": { "$ref": "#/$defs/validation_state" },
+        "acquisition": {
+          "type": "string",
+          "enum": ["complete", "partial", "unavailable"],
+          "description": "Наихудший статус из coverage.inventory и coverage.details (complete только если и инвентарь, и детали полны)."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "validation_state": {
+      "type": "string",
+      "enum": [
+        "mechanically_checked",
+        "self_checked",
+        "not_checked",
+        "failed",
+        "not_applicable"
+      ]
+    }
+  }
+}

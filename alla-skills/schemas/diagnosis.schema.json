@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alla-skills.local/schemas/diagnosis.schema.json",
+  "title": "Alla Problem Diagnosis",
+  "description": "Выходной артефакт скилла alla-diagnose по одной проблеме (diagnoses/PNNN.json).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "problem_id",
+    "title",
+    "category",
+    "consistency",
+    "symptom",
+    "cause",
+    "confidence",
+    "inspected_result_ids",
+    "evidence",
+    "code_locations",
+    "patch_hints",
+    "missing_evidence",
+    "recommendations",
+    "suggested_next_action"
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "category": { "const": "unknown" } } },
+      "then": {
+        "properties": {
+          "cause": { "type": "null" },
+          "missing_evidence": { "minItems": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "cause": { "type": "string", "minLength": 1 },
+          "inspected_result_ids": { "minItems": 1 },
+          "evidence": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "consistency": { "const": "mixed_problems" } } },
+      "then": {
+        "required": ["consistency_notes", "split_candidates"],
+        "properties": {
+          "consistency_notes": { "type": "string", "minLength": 1 },
+          "split_candidates": { "minItems": 2 }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "problem_id": { "type": "string", "pattern": "^P[0-9]{3,}$" },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Короткое понятное название проблемы на русском языке."
+    },
+    "category": {
+      "type": "string",
+      "enum": ["test", "application", "environment", "data", "unknown"]
+    },
+    "consistency": {
+      "type": "string",
+      "enum": ["consistent", "mixed_problems", "insufficient_evidence"]
+    },
+    "consistency_notes": { "type": ["string", "null"] },
+    "split_candidates": {
+      "type": "array",
+      "description": "Заполняется при consistency == mixed_problems: минимум 2 обнаруженные подгруппы для расщепления.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "suggested_category", "result_ids", "distinguishing_evidence"],
+        "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "suggested_category": {
+            "type": "string",
+            "enum": ["test", "application", "environment", "data", "unknown"]
+          },
+          "result_ids": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" }
+          },
+          "distinguishing_evidence": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "needs_more_details": {
+      "type": "array",
+      "description": "Запрос от изолированного воркера к оркестратору на безопасный централизованный добор MCP деталей для указанных result_id.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["result_id", "requested_level", "reason"],
+        "properties": {
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "requested_level": { "type": "string", "enum": ["L1", "L2", "L3"] },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "symptom": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Что увидел тест (1–2 коротких предложения простым русским языком)."
+    },
+    "cause": {
+      "type": ["string", "null"],
+      "description": "Установленная или обоснованно предполагаемая причина (строго null при category == unknown)."
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["high", "medium", "low"]
+    },
+    "inspected_result_ids": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+      "uniqueItems": true
+    },
+    "evidence": {
+      "type": "array",
+      "description": "Дословные цитаты (при category == unknown и полном отсутствии читаемых улик допустим пустой список).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "evidence_id",
+          "result_id",
+          "source_type",
+          "source_ref",
+          "quote",
+          "correlation",
+          "verification"
+        ],
+        "properties": {
+          "evidence_id": {
+            "type": "string",
+            "pattern": "^(P[0-9]{3,}-)?E[0-9]{2,}$",
+            "description": "Локальный ID в воркере (P001-E01) или глобальный ID (E001)."
+          },
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "status_message",
+              "stack_trace",
+              "step_error",
+              "testops_log",
+              "http_exchange",
+              "screenshot_visible_text",
+              "application_log",
+              "autotest_code"
+            ]
+          },
+          "source_ref": {
+            "type": "string",
+            "minLength": 1
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 400
+          },
+          "note": { "type": ["string", "null"] },
+          "correlation": {
+            "type": "string",
+            "enum": ["exact", "transitive", "time_window", "not_applicable"]
+          },
+          "verification": {
+            "type": "string",
+            "enum": ["mechanically_checked", "self_checked", "not_checked"]
+          }
+        }
+      }
+    },
+    "code_locations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "path", "line_start", "role", "inspected"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "line_start": { "type": "integer", "minimum": 1 },
+          "line_end": { "type": ["integer", "null"], "minimum": 1 },
+          "symbol": { "type": ["string", "null"] },
+          "role": {
+            "type": "string",
+            "enum": [
+              "assertion_site",
+              "defect_site",
+              "locator_definition",
+              "request_construction",
+              "fixture_setup",
+              "wait_logic",
+              "helper"
+            ]
+          },
+          "summary": { "type": ["string", "null"] },
+          "repo_revision": { "type": ["string", "null"] },
+          "inspected": { "const": true },
+          "evidence_ids": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^(P[0-9]{3,}-)?E[0-9]{2,}$" }
+          }
+        }
+      }
+    },
+    "patch_hints": {
+      "type": "array",
+      "description": "Декларативные подсказки для внешнего скилла правок (не исполняемый патч и не разрешение на правку).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "intent", "rationale_evidence_ids", "confidence"],
+        "if": { "properties": { "target": { "const": "autotest" } } },
+        "then": {
+          "required": ["location_ref", "verification_hint"],
+          "properties": {
+            "location_ref": { "type": "string", "minLength": 1 },
+            "verification_hint": { "type": "string", "minLength": 1 }
+          }
+        },
+        "properties": {
+          "target": { "type": "string", "enum": ["autotest", "application", "environment", "test_data"] },
+          "intent": { "type": "string", "minLength": 1 },
+          "location_ref": { "type": ["string", "null"] },
+          "rationale_evidence_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^(P[0-9]{3,}-)?E[0-9]{2,}$" }
+          },
+          "verification_hint": { "type": ["string", "null"] },
+          "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+        }
+      }
+    },
+    "missing_evidence": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "recommendations": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "suggested_next_action": {
+      "type": "string",
+      "enum": [
+        "fix_autotest",
+        "investigate_application_bug",
+        "check_environment",
+        "check_test_data",
+        "collect_more_evidence"
+      ]
+    },
+    "app_logs_calls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["request_id", "status"],
+        "properties": {
+          "request_id": { "type": "string", "minLength": 1 },
+          "status": {
+            "type": "string",
+            "enum": [
+              "matched",
+              "no_match",
+              "ambiguous",
+              "unavailable",
+              "unconfigured",
+              "denied",
+              "error",
+              "invalid_response",
+              "not_needed"
+            ]
+          },
+          "match_basis": { "type": ["string", "null"] },
+          "notes": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,60 @@
+# Пример проектной конфигурации: <корень-репозитория-автотестов>/.alla/config.yaml
+# Перекрывает базовый alla-skills/config/alla.yaml только для данного репозитория.
+
+schema_version: 1
+
+testops:
+  search_tool_hint: testops_find_testresults
+  default_project_id: 12
+  candidate_project_ids: [12, 15]
+  base_url: "https://testops.example.internal"
+
+workspace:
+  runs_dir: alla-runs
+  shard_threshold_active_failures: 100
+
+budgets:
+  inventory_page_size: 20
+  inventory_max_pages: 50
+  max_simultaneous_expanded_calls: 1
+  diagnostic_worker_concurrency: 3
+  initial_representatives_per_bucket: 3
+  max_representatives_on_split: 8
+  max_quotes_per_problem: 6
+  max_quote_chars: 320
+  reserve_context_percent: 25
+
+correlation:
+  canonical_keys:
+    - operUID
+    - rqUID
+    - requestId
+    - request_id
+    - correlationId
+    - corrId
+    - corr
+    - traceId
+    - trace_id
+    - traceparent
+  extra_keys:
+    - businessId
+    - paymentTxId
+
+integrations:
+  application_logs:
+    enabled: true
+    # Подставьте сюда реальное имя вашего внешнего скилла анализа логов приложения:
+    skill_name: "kibana-app-logs"
+    contract_version: "1.0"
+    triggers:
+      - bare_http_5xx
+      - timeout_without_service_log
+      - missing_operation_in_shared_log
+      - conflicting_root_causes
+    limits:
+      max_requests_per_problem: 2
+      max_events: 12
+      max_excerpt_chars: 4000
+      time_padding_seconds: 30
+    allow_time_only_search: false
+    require_read_only: true

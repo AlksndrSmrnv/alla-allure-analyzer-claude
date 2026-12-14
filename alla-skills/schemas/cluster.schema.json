@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alla-skills.local/schemas/cluster.schema.json",
+  "title": "Alla Problem Cluster (Work Unit)",
+  "description": "Промежуточный бакет симптомов или подтверждённая проблема (вход для alla-diagnose и выход alla-cluster).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "problem_id",
+    "level",
+    "grouping_basis",
+    "label",
+    "member_result_ids",
+    "provisional_result_ids",
+    "representative_result_ids"
+  ],
+  "anyOf": [
+    {
+      "properties": { "member_result_ids": { "minItems": 1 } }
+    },
+    {
+      "properties": { "provisional_result_ids": { "minItems": 1 } }
+    }
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "level": { "const": "problem" } } },
+      "then": {
+        "properties": {
+          "member_result_ids": { "minItems": 1 },
+          "representative_result_ids": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "problem_id": {
+      "type": "string",
+      "pattern": "^P[0-9]{3,}$",
+      "description": "Стабильный идентификатор проблемы в рамках данного прогона (P001, P002, ...)."
+    },
+    "level": {
+      "type": "string",
+      "enum": ["symptom_bucket", "problem", "unresolved_bucket"],
+      "description": "Уровень группировки: предварительный бакет симптомов, подтверждённая проблема или неразрешённый остаток."
+    },
+    "grouping_basis": {
+      "type": "string",
+      "enum": [
+        "matching_operation_errors",
+        "matching_exception_and_step",
+        "matching_code_defect",
+        "symptom_only",
+        "singleton",
+        "unresolved_remainder"
+      ]
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Краткая метка группы для навигации (текст ошибки, первая строка трейса или имя теста)."
+    },
+    "member_result_ids": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+      "uniqueItems": true,
+      "description": "Участники с прямыми проверенными основаниями для этой группы."
+    },
+    "provisional_result_ids": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+      "uniqueItems": true,
+      "description": "Участники того же symptom bucket, чьи детали/логи ещё не проверялись (нельзя выдавать за подтверждённых!)."
+    },
+    "representative_result_ids": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+      "uniqueItems": true,
+      "description": "Выбранные представители (typical, different, informative) для глубокого разбора."
+    },
+    "representative_roles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["result_id", "role", "rationale"],
+        "properties": {
+          "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+          "role": { "type": "string", "enum": ["typical", "different", "informative", "stratified_probe"] },
+          "rationale": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "near_problem_ids": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["problem_id", "split_reason"],
+        "properties": {
+          "problem_id": { "type": "string", "pattern": "^P[0-9]{3,}$" },
+          "split_reason": {
+            "type": "string",
+            "enum": [
+              "different_step",
+              "different_phase",
+              "different_log_error",
+              "different_business_code",
+              "different_resource",
+              "op_log_missing",
+              "generic_symptom_split"
+            ]
+          }
+        }
+      },
+      "description": "Близкие кластеры-кандидаты для пост-диагностической проверки на шаге relate."
+    },
+    "split_from": {
+      "type": ["string", "null"],
+      "pattern": "^P[0-9]{3,}$",
+      "description": "Исходный problem_id, если эта проблема получена расщеплением mixed_problems."
+    },
+    "stratification_notes": { "type": ["string", "null"] }
+  }
+}

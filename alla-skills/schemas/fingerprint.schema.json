@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alla-skills.local/schemas/fingerprint.schema.json",
+  "title": "Alla Active Failure Fingerprint",
+  "description": "Компактная нормализованная карточка одного активного упавшего теста (файл fingerprints/active.json — массив таких объектов).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result_id",
+    "name",
+    "status",
+    "phase",
+    "acquisition_level",
+    "acquisition_state"
+  ],
+  "properties": {
+    "result_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "description": "Безопасный уникальный ID результата теста в Allure TestOps (без разделителей пути)."
+    },
+    "test_case_id": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "name": { "type": "string", "minLength": 1 },
+    "full_name": { "type": ["string", "null"] },
+    "suite": { "type": ["string", "null"] },
+    "status": {
+      "type": "string",
+      "enum": ["failed", "broken"]
+    },
+    "url": { "type": ["string", "null"] },
+    "created_at": { "type": ["string", "null"] },
+    "duration_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "phase": {
+      "type": "string",
+      "enum": ["setup", "test", "teardown", "unknown"]
+    },
+    "failed_step_path": { "type": ["string", "null"] },
+    "secondary_failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["phase", "summary"],
+        "properties": {
+          "phase": { "type": "string", "enum": ["setup", "test", "teardown", "unknown"] },
+          "summary": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "normalized_message": { "type": ["string", "null"] },
+    "assertion": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "expected": { "type": ["string", "null"] },
+        "actual": { "type": ["string", "null"] }
+      }
+    },
+    "operation": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "type": ["string", "null"] },
+        "endpoint": { "type": ["string", "null"] },
+        "http_status": { "type": ["integer", "null"] },
+        "service": { "type": ["string", "null"] }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Хосты и host:port из сообщения/URL (пусто при сбое DNS)."
+        },
+        "locators": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "UI-локаторы с сохранением регистра символов."
+        },
+        "is_dns_failure": { "type": "boolean" }
+      }
+    },
+    "exception": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "outer": { "type": ["string", "null"] },
+        "root": { "type": ["string", "null"] }
+      }
+    },
+    "business_error_codes": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Нормализованные коды бизнес-ошибок ответа (например, errorcode=6, faultcode=12)."
+    },
+    "correlation_ids": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "value"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1 },
+          "value": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "operation_log_status": {
+      "type": "string",
+      "enum": ["matched", "missing", "no_shared_log", "not_inspected"]
+    },
+    "retries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hidden_attempts_count"],
+      "properties": {
+        "linked_by": {
+          "type": ["string", "null"],
+          "enum": ["historyId", "historyKey", "testCaseId+parameters+environment", null]
+        },
+        "hidden_attempts_count": { "type": "integer", "minimum": 0 },
+        "attempts_omitted": { "type": "integer", "minimum": 0 },
+        "same_as_final": { "type": ["boolean", "null"] },
+        "different_attempt_errors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "recent_attempts": {
+          "type": "array",
+          "maxItems": 5,
+          "description": "Последние до 5 скрытых попыток того же выполнения теста.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["result_id", "status"],
+            "properties": {
+              "result_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+              "status": { "type": "string", "minLength": 1 },
+              "created_at": { "type": ["string", "null"] },
+              "message_first_line": { "type": ["string", "null"] },
+              "same_as_final": { "type": ["boolean", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "has_screenshots": { "type": "boolean" },
+    "acquisition_level": {
+      "type": "string",
+      "enum": ["L0", "L1", "L2", "L3"]
+    },
+    "acquisition_state": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "truncated",
+        "spilled_accessible",
+        "spilled_inaccessible",
+        "unavailable",
+        "skipped_budget",
+        "skipped_unsafe"
+      ]
+    },
+    "evidence_ids": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}
