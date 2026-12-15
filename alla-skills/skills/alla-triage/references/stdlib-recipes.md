@@ -1119,7 +1119,7 @@ print(json.dumps({
 ## Рецепт 2: Безопасное извлечение из большого / spilled JSON ответа MCP (одиночный результат, выбранное вложение, второй проход сохранения или страница списка)
 
 **Аргументы:**
-- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json> <run_dir_or_dash> <expected_result_id> [comma_corr_keys]` *(сводка ≤ 8192 байт UTF-8; при передаче `<run_dir>` автоматически сохраняет ограниченную ≤ 1 МБ очищенную выдержку результата в неизменяемый `evidence/raw/<expected_result_id>-L1.json` / `-L2.json` / `-L3.json` (при новом содержимом того же уровня — версионированный `-v2.json`..`-v9.json`), очищенные текстовые вложения в `evidence/attachments/<expected_result_id>/` **в строгом порядке приоритета** — шаг падения с ошибкой/прямой корреляцией → прямое совпадение `correlation_id` результата/шага + ошибка в том же событии → прямое совпадение `correlation_id` результата/шага → 1-hop от прямого `correlation_id` → расширенные корреляции из других вложений → прочие ошибки → `own_attachment` → прочие — и скриншоты в `evidence/screenshots/<expected_result_id>/`)*
+- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json> <run_dir_or_dash> <expected_result_id> [--level L1|L2|L3] [comma_corr_keys]` *(сводка ≤ 8192 байт UTF-8; передавай `--level L3` при разборе ответа L3, чтобы `acquisition_level: "L3"` и `evidence/raw/<expected_result_id>-L3.json` фиксировались по факту запроса даже при 0 вложений или пустом логе, а наличие реальных непустых текстовых вложений отдельно отражалось в `has_text_attachments: true|false`; при передаче `<run_dir>` автоматически сохраняет ограниченную ≤ 1 МБ очищенную выдержку результата в неизменяемый `evidence/raw/<expected_result_id>-L1.json` / `-L2.json` / `-L3.json` (при новом содержимом того же уровня — версионированный `-v2.json`..`-v9.json`), очищенные текстовые вложения в `evidence/attachments/<expected_result_id>/` **в строгом порядке приоритета** — шаг падения с ошибкой/прямой корреляцией → прямое совпадение `correlation_id` результата/шага + ошибка в том же событии → прямое совпадение `correlation_id` результата/шага → 1-hop от прямого `correlation_id` → расширенные корреляции из других вложений → прочие ошибки → `own_attachment` → прочие — и скриншоты в `evidence/screenshots/<expected_result_id>/`)*
 - Выбранное текстовое вложение (`L3` drilldown, строго read-only — на диск ничего не пишет): `<spill_json> <run_dir_or_dash> <expected_result_id> --attachment <att_id_or_name> [offset_chars] [limit_chars] [search_query]` *(работает по префиксу до 10 МБ UTF-8, выдаёт очищенный от секретов фрагмент или совпадения поиска ≤ 16384 байт UTF-8; в режиме поиска `char_offset` — 0-индекс начала совпавшей строки, выдаётся не более одной записи на совпавшую строку; бинарные вложения, встроенные `<svg>` даже с BOM/комментариями, `data:` URI без текстового MIME или с бинарным хвостом и картинки отклоняются с явной ошибкой без дампа base64)*
 - Второй проход сохранения оставшихся текстовых вложений (`L3`, если в первом проходе сработал лимит 20 файлов / 25 МБ): `<spill_json> <run_dir> <expected_result_id> --save-attachments <id_or_name_or_glob,...> [extra_selector ...]` *(принимает ID, точные имена — все точные селекторы разрешаются глобально раньше любых glob-масок — или glob-маски через запятую / отдельными аргументами, например `"TR_*,*tariff*"`; заранее резервирует слот постоянного манифеста `evidence/raw/<expected_result_id>-saved-pass-<N>.json` до записи файлов и завершается с кодом `1` при невозможности записать манифест; возвращает `manifest_saved_to` в сводке ≤ 8192 байт)*
 - Страница списка (`L0` list-режим): `<spill_json> <run_dir_or_dash> [--list]` *(аргумент 3 опущен или равен `--list` — возвращает компактную очищенную сводку страницы и метаданные пагинации ≤ 4096 байт; для полной сборки `inventory/summary.json` передай этот же spill-файл напрямую в Рецепт 1)*
@@ -1725,6 +1725,36 @@ if not list_mode:
     if expected_id in (".", "..") or not SAFE_ID_RE.fullmatch(expected_id):
         print(json.dumps({"error": "unsafe expected_id"}))
         sys.exit(2)
+
+requested_level = None
+corr_arg = None
+if not list_mode and not att_mode and not save_mode:
+    rem_args = sys.argv[4:]
+    i_a = 0
+    while i_a < len(rem_args):
+        a_tok = rem_args[i_a]
+        if a_tok == "--level":
+            if i_a + 1 >= len(rem_args) or rem_args[i_a + 1] not in ("L1", "L2", "L3"):
+                print(json.dumps({"error": "invalid_level"}))
+                sys.exit(2)
+            requested_level = rem_args[i_a + 1]
+            i_a += 2
+        elif a_tok.startswith("--level="):
+            lv_v = a_tok.split("=", 1)[1]
+            if lv_v not in ("L1", "L2", "L3"):
+                print(json.dumps({"error": "invalid_level"}))
+                sys.exit(2)
+            requested_level = lv_v
+            i_a += 1
+        elif a_tok.startswith("--"):
+            print(json.dumps({"error": f"unknown_flag:{a_tok[:40]}"}))
+            sys.exit(2)
+        elif corr_arg is None:
+            corr_arg = a_tok
+            i_a += 1
+        else:
+            print(json.dumps({"error": "unexpected_extra_argument"}))
+            sys.exit(2)
 
 raw_save_args = []
 if save_mode:
@@ -2349,7 +2379,7 @@ if save_mode:
     sys.exit(1 if manifest_failed else 0)
 
 default_keys = "operUID,rqUID,requestId,request_id,correlationId,corrId,corr,traceId,trace_id,traceparent"
-corr_keys = [k.strip() for k in (sys.argv[4] if len(sys.argv) > 4 else default_keys).split(",") if k.strip()]
+corr_keys = [k.strip() for k in (corr_arg if corr_arg is not None else default_keys).split(",") if k.strip()]
 key_alt = "|".join(re.escape(k) for k in corr_keys)
 PAIR_RES = (
     re.compile(rf'(?:\\"|")({key_alt})(?:\\"|")\s*:\s*(?:\\"|")([A-Za-z0-9_.:/-]{{1,256}})(?:\\"|")', re.I),
@@ -2936,7 +2966,10 @@ has_l2_struct = (
     or bool(before_fx)
     or bool(after_fx)
 )
-det_level = "L3" if has_att_content else ("L2" if has_l2_struct else "L1")
+inferred_level = "L3" if has_att_content else ("L2" if has_l2_struct else "L1")
+lvl_ord = {"L1": 1, "L2": 2, "L3": 3}
+det_level = requested_level if (requested_level and lvl_ord[requested_level] >= lvl_ord[inferred_level]) else inferred_level
+has_text_attachments = bool(save_candidates)
 
 saved_text_count = 0
 saved_text_bytes = 0
@@ -2992,6 +3025,9 @@ if trusted_out is not None:
     details_snap = {
         "result_id": expected_id,
         "acquisition_level": det_level,
+        "requested_level": requested_level,
+        "inferred_level": inferred_level,
+        "has_text_attachments": has_text_attachments,
         "phase": phase,
         "failed_step_path": redact(primary_node[0])[:1000] if primary_node else None,
         "failed_step_message": step_msg,
@@ -3088,6 +3124,9 @@ if len(trace_lines) > 15 or len(step_trace_lines) > 8 or len(base_pairs) > 8 or 
 out = {
     "result_id": expected_id,
     "acquisition_level": det_level,
+    "requested_level": requested_level,
+    "inferred_level": inferred_level,
+    "has_text_attachments": has_text_attachments,
     "phase": phase,
     "details_saved_to": details_saved_to,
     "details_superseded_previous": details_superseded_previous,
@@ -3190,13 +3229,17 @@ sys.stdout.write(render_json(out))
 - полную валидацию обязательных полей внутри шардов (`results` и `evidence`, включая `name`, `source_type`, `source_ref`, `correlation`, `verification`), отсутствие дублей внутри `members_ref`, запрет непустых inline-списков в шард-режиме;
 - полную scope-aware проверку популяции (уникальность ID внутри `muted_failures` и `passed_after_retry`, отсутствие пересечений между ними и `results`, `passed >= passed_after_retry_count`, запрет `passed_after_retry > 0` при `hidden == 0`, сверку всех счётчиков и `active_result_ids` с `inventory/summary.json`);
 - владение **всех** ссылок `evidence_ids`, обязательный непустой `rationale_evidence_ids` (`minItems: 1`) у каждого `patch_hint`, обязательные `location_ref`/`verification_hint` и совпадение пути `autotest_code` доказательства с `location_ref.path` для `target: "autotest"`, универсальный guard против голых `HTTP 500` / `expected ... but was ...` при `application`/`data` независимо от `source_type`, `inspected: true`, `1 <= line_start <= line_end <= nlines`, уникальные `code_locations[].id`, `len(problem_ids) >= 2` в `related_groups`;
-- регистрозависимую проверку дословности цитат и строгую привязку снапшотов `evidence/<EID>.json` по **непустым** `(evidence_id, result_id, source_ref)` с выдачей строго допустимых схемой статусов (`mechanically_checked` / `not_checked` / `not_applicable` / `failed`).
+- регистрозависимую проверку дословности цитат и строгую привязку снапшотов `evidence/<EID>.json` по **непустым** `(evidence_id, result_id, source_ref)` с выдачей строго допустимых схемой статусов (`mechanically_checked` / `not_checked` / `not_applicable` / `failed`);
+- в дисковом режиме (без `--standalone`, а также при наличии `manifest.json` с `host_profile` `workspace`/`isolated`) при `active_failures > 0` обязательны `<run_dir>/fingerprints/active.json`, валидные `<run_dir>/diagnoses/P<NNN>.json` (для всех проблем кроме валидного `unresolved_remainder` по `reporting.md`) и канонический `<run_dir>/evidence/raw/<rid>-L3.json` (для L3-представителей): проверяет обязательный L3 независимо от финальной категории (поиск в логе/журнале, голый `HTTP 4xx`/`500` кроме `502`/`503`/`504`, таймаут, `unknown`, запрос L3 в `needs_more_details[]`), политику отказа **строго** из 2 статусов (`skipped_budget`/`skipped_unsafe` с запретом `skipped_unsafe` при наличии защиты хоста и запретом успешного L3 без защиты/`expand`; технические сбои `unavailable`/`spilled_inaccessible` проверяются отдельно с записью на каждый `result_id` в `manifest.warnings`), запрет оставлять незакрытые `needs_more_details[]` без допустимого отказа, точную привязку улики `source_type == "application_log"` к конкретному зарегистрированному вложению (из `-L3.json` или `-saved-pass-<N>.json`, с `check_sensitive=True` и общим лимитом чтения ≤ 32 МБ) независимо от категории (внешний лог или `status_message` не засчитываются; скриншоты `image` и `binary` не вызывают ложных срабатываний), отдельные строки отказов/сбоев на каждый результат в `coverage.limitations` с содержательной причиной по сути статуса и `coverage.details != "complete"` (`validation.acquisition != "complete"`).
 
 ```python
 import datetime, json, os, pathlib, re, sys
 
 MAX_SHARD_BYTES = 10 * 1024 * 1024
+MAX_FP_BYTES = 20 * 1024 * 1024
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_SHOT_BYTES = 6 * 1024 * 1024
+MAX_AGGREGATE_ATT_BYTES = 32 * 1024 * 1024
 SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 CANONICAL_EID_RE = re.compile(r"^E[0-9]{2,}$")
@@ -3229,6 +3272,38 @@ FAIL_STATUS_ENUM = frozenset({"failed", "broken"})
 REV_MATCH_ENUM = frozenset({"match", "mismatch", "unknown"})
 COL_SCOPE_ENUM = frozenset({"full_launch", "active_failures", "partial"})
 COMP_ENUM = frozenset({"complete", "partial", "unavailable"})
+ACQ_LEVEL_ENUM = frozenset({"L0", "L1", "L2", "L3"})
+ACQ_STATE_ENUM = frozenset({"complete", "partial", "truncated", "spilled_accessible", "spilled_inaccessible", "unavailable", "skipped_budget", "skipped_unsafe"})
+L3_REFUSAL_STATES = frozenset({"skipped_budget", "skipped_unsafe"})
+TECH_FAIL_STATES = frozenset({"unavailable", "spilled_inaccessible"})
+TEXT_ATT_KINDS = frozenset({"own_attachment", "shared_log", "ambiguous_multi_op", "truncated_unclassified"})
+NON_TEXT_ATT_KINDS = frozenset({"metadata_only", "image", "binary", "svg_excluded"})
+_RU_LOG_NOUN = r"(?<![A-Za-zА-Яа-яЁё0-9_])(?:лог(?:а|у|е|и|ов|ам|ами|ах|ом)?|журнал(?:а|у|е|ы|ов|ам|ами|ах|ом)?)(?![A-Za-zА-Яа-яЁё0-9_])"
+LOG_NOUN_RE = re.compile(rf"(?i)(?:(?<![A-Za-zА-Яа-яЁё0-9_])(?:log|logs|journal|audit)(?![A-Za-zА-Яа-яЁё0-9_])|{_RU_LOG_NOUN})")
+LOG_MISS_RE = re.compile(r"(?i)(?:не\s+найд|не\s+наш[её]л|не\s+нашл\w*|отсутств|не\s+содерж|не\s+обнаруж|пуст\w*|not\s+found|could\s+not\s+find|cannot\s+find|failed\s+to\s+find|unable\s+to\s+find|did(?:n't|\s+not)\s+find|missing|no\s+(?:matching\s+)?(?:record|entry|event|line|message)|does\s+not\s+contain|absent|empty)")
+ATTACHED_LOG_ME_RE = re.compile(rf"(?i)(?:(?:приложен\w*|вложен\w*|прочита\w*)[^.\n]{{0,30}}{_RU_LOG_NOUN}|attached\s+[^\n.]{{0,20}}\b(?:log|logs|journal)\b|attachment[^\n.]{{0,20}}\b(?:log|logs|journal)\b|\bL3\b)")
+ATTACHMENT_HINT_RE = re.compile(
+    rf"(?i)("
+    r"[A-Za-z0-9_.-]+\.(?:log|txt|json|xml|ndjson|out|err|csv|html)(?![A-Za-z0-9_])"
+    r"|[A-Za-z0-9_.-]*\*[A-Za-z0-9_.-]*"
+    r"|(?<![A-Za-z0-9_-])[A-Za-z]{1,16}[_-][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"
+    rf"|(?<![A-Za-zА-Яа-яЁё0-9_])(?:attachment|attachments|log|logs|journal|stderr|stdout|вложени[еяюй]|вложений|вложениях)(?![A-Za-zА-Яа-яЁё0-9_])|{_RU_LOG_NOUN}"
+    r")"
+)
+ENV_DIRECT_RE = re.compile(r"(?i)(?:UnknownHostException|ConnectException|Connection\s+refused|EAI_AGAIN|ENOTFOUND|no\s+such\s+host|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)")
+TIMEOUT_FAIL_RE = re.compile(r"(?i)(?:SocketTimeoutException|TimeoutException|Read\s+timed\s+out|timed?\s*out|таймаут)")
+NON_GATEWAY_HTTP_RE = re.compile(r"(?i)(?:expected(?:[ \t]+status(?:[ \t]+code)?)?[ \t]*:?[ \t]*<?\d{3}>?[ \t]+but[ \t]+was[ \t]*:?[ \t]*<?(4\d\d|500|501|505|5[1-9]\d)>?|\bhttp(?:/[0-9.]+)?[ \t]+(4\d\d|500|501|505|5[1-9]\d)\b|\bstatus(?:[ \t]*code)?[ \t]*[:=][ \t]*(4\d\d|500|501|505|5[1-9]\d)\b)")
+HTTP_ONLY_NAME_RE = re.compile(r"(?i)^(?:att-\d+-)?http[-_]?(?:req|request|resp|response)(?:\.[a-z0-9]+)*$")
+RUNNER_ONLY_NAME_RE = re.compile(r"(?i)^(?:att-\d+-)?(?:junit|pytest|testng|allure|gradle|maven|mvn|runner|console|webdriver|selenium|playwright|browser[-_]?console|test[-_]?runner)(?:[._-].*)?$")
+STATE_REASON_RES = {
+    "skipped_budget": re.compile(r"(?i)(?:бюджет|лимит|ограничен|контекст|токен|вызов|исчерпан|\b(?:budget|limit|quota|context|token|cap|exhausted)\b|\b\d+/\d+\b)"),
+    "skipped_unsafe": re.compile(r"(?i)(?:защит|небезопас|опасн|без\s+огранич|\b(?:bounded|spill|isolated|unsafe|protection|unbounded|minimal)\b)"),
+    "unavailable": re.compile(r"(?i)(?:недоступ|не\s+поддерж|ошибк|сбой|отсутств|\b(?:expand|unavailable|unsupported|error|failed|mcp)\b)"),
+    "spilled_inaccessible": re.compile(r"(?i)(?:нечитаем|недоступ|разбор|парс|бит\w*|\b(?:spill|inaccessible|unreadable|parse|corrupt)\b)"),
+    "truncated": re.compile(r"(?i)(?:обрез|усеч|неполн|лимит|вложени|\b(?:truncated|truncation|partial|limit|exceeded|unsaved|cap)\b)"),
+    "partial": re.compile(r"(?i)(?:обрез|усеч|неполн|лимит|вложени|\b(?:truncated|truncation|partial|limit|exceeded|unsaved|cap)\b)"),
+    "unresolved_remainder": re.compile(r"(?i)(?:бюджет|лимит|контекст|не\s+разобран|остаток|не\s+диагност|\b(?:budget|limit|context|unresolved|remainder|uninspected)\b)"),
+}
 
 def check_ancestors_no_symlink(raw_path):
     p = pathlib.Path(os.path.abspath(str(raw_path)))
@@ -3242,7 +3317,7 @@ def check_ancestors_no_symlink(raw_path):
 def within_root(trusted_root, target):
     return os.path.commonpath([str(trusted_root), str(target.resolve())]) == str(trusted_root)
 
-def safe_read_file(base_raw, rel_path, max_bytes, *, check_sensitive=False):
+def safe_check_file(base_raw, rel_path, max_bytes, *, check_sensitive=False):
     base_p = check_ancestors_no_symlink(base_raw)
     if not base_p.is_dir():
         raise ValueError("Untrusted base directory")
@@ -3259,8 +3334,13 @@ def safe_read_file(base_raw, rel_path, max_bytes, *, check_sensitive=False):
             raise ValueError(f"Symlink rejected: {rel_path}")
     if not cur.is_file() or not within_root(trusted, cur):
         raise ValueError(f"File not found inside root: {rel_path}")
-    if cur.stat().st_size > max_bytes:
+    sz = cur.stat().st_size
+    if sz > max_bytes:
         raise ValueError(f"File exceeds size cap ({max_bytes}B): {rel_path}")
+    return cur, sz
+
+def safe_read_file(base_raw, rel_path, max_bytes, *, check_sensitive=False):
+    cur, _ = safe_check_file(base_raw, rel_path, max_bytes, check_sensitive=check_sensitive)
     return cur.read_text(encoding="utf-8", errors="replace")
 
 def quote_in_source(quote, source_text):
@@ -3350,6 +3430,9 @@ elif scope["repo_dirty"] is not None and type(scope["repo_dirty"]) is not bool:
 for ck in ("inventory", "details", "diagnosis"):
     if cov.get(ck) not in COMP_ENUM:
         errors.append(f"invalid coverage.{ck}: {cov.get(ck)!r}")
+for lk in ("limitations", "warnings"):
+    if not isinstance(cov.get(lk), list) or not all(isinstance(x, str) for x in cov[lk]):
+        errors.append(f"invalid coverage.{lk}: expected list of strings")
 
 problems = data.get("problems") if isinstance(data.get("problems"), list) else []
 related = data.get("related_groups") if isinstance(data.get("related_groups"), list) else []
@@ -3534,6 +3617,7 @@ for idx, e in enumerate(evidence):
 
 # 5. Проблемы: структура, владение, шарды members_ref, вложенные evidence_ids, code_locations, patch_hints
 prob_map = {}
+prob_members_map = {}
 assigned_owner = {}
 code_checked = False
 for p in problems:
@@ -3611,6 +3695,7 @@ for p in problems:
     if p.get("total_affected_count") != len(both):
         errors.append(f"{pid}: total_affected_count={p.get('total_affected_count')} != {len(both)}")
     rep_list = p.get("representative_result_ids") if isinstance(p.get("representative_result_ids"), list) else []
+    prob_members_map[pid] = (list(m_list), list(pr_list), list(rep_list))
     reps = set(rep_list)
     if not reps.issubset(both):
         errors.append(f"{pid}: representative_result_ids not subset of problem members")
@@ -3789,7 +3874,9 @@ if val_obj.get("acquisition") != expected_acq:
 # 9. Валидация соседнего manifest.json по manifest.schema.json (если присутствует)
 manifest_status = "not_applicable"
 manifest_host_profile = None
-if (run_dir_raw / "manifest.json").exists():
+manifest_obj = None
+manifest_path = run_dir_raw / "manifest.json"
+if manifest_path.is_symlink() or manifest_path.exists():
     m_errs = []
     def _chk_obj(obj, req, allowed, ctx):
         if not isinstance(obj, dict):
@@ -3808,8 +3895,10 @@ if (run_dir_raw / "manifest.json").exists():
 
     try:
         m = json.loads(safe_read_file(run_dir_raw, "manifest.json", MAX_SHARD_BYTES))
-        if isinstance(m, dict) and isinstance(m.get("host_profile"), str):
-            manifest_host_profile = m["host_profile"]
+        if isinstance(m, dict):
+            manifest_obj = m
+            if isinstance(m.get("host_profile"), str):
+                manifest_host_profile = m["host_profile"]
         root_req = {"schema_version", "run_id", "created_at", "host_profile", "capabilities", "scope", "pagination_ledger", "warnings"}
         root_all = root_req | {"config_sources", "retired_problem_ids", "stages"}
         if _chk_obj(m, root_req, root_all, "root"):
@@ -3940,6 +4029,552 @@ elif not standalone_mode:
     errors.append("manifest.json: missing required sibling manifest in disk-backed run (use --standalone only for isolated fixtures)")
     manifest_status = "failed"
 
+# 9b. Обязательная эскалация L3, needs_more_details, происхождение application_log и coverage.limitations / acquisition
+disk_backed_run = (not standalone_mode) or (manifest_host_profile in ("workspace", "isolated"))
+
+has_prot = None
+expand_supported = None
+expand_explicitly_unsupported = None
+l3_capable = None
+if isinstance(manifest_obj, dict) and isinstance(manifest_obj.get("capabilities"), dict):
+    caps_m = manifest_obj["capabilities"]
+    ms_m = caps_m.get("mcp_search") if isinstance(caps_m.get("mcp_search"), dict) else {}
+    has_prot = any(caps_m.get(k) is True for k in ("bounded_responses", "spill_to_disk", "isolated_workers"))
+    exp_p = ms_m.get("expand_param")
+    expand_supported = (ms_m.get("available") is True) and isinstance(exp_p, str) and bool(exp_p.strip())
+    expand_explicitly_unsupported = (ms_m.get("available") is False) or ("expand_param" in ms_m and not (isinstance(exp_p, str) and bool(exp_p.strip())))
+    l3_capable = has_prot and expand_supported
+
+def _tok_in(tok, text):
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", text))
+
+def _has_state_reason(line, state_tok, tokens):
+    rem = line
+    for t in tokens:
+        rem = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", " ", rem)
+    rx = STATE_REASON_RES.get(state_tok)
+    if rx is None:
+        return sum(ch.isalnum() for ch in rem) >= 4
+    return bool(rx.search(rem))
+
+def _has_log_search_signal(sig_texts, me_texts):
+    for t in sig_texts:
+        if isinstance(t, str) and t.strip() and LOG_NOUN_RE.search(t) and LOG_MISS_RE.search(t):
+            return True
+    for m in me_texts:
+        if isinstance(m, str) and m.strip():
+            if ATTACHED_LOG_ME_RE.search(m) or (LOG_NOUN_RE.search(m) and LOG_MISS_RE.search(m)):
+                return True
+    return False
+
+def _has_ambiguous_l0_signal(sig_texts):
+    for t in sig_texts:
+        if not isinstance(t, str) or not t.strip():
+            continue
+        if ENV_DIRECT_RE.search(t):
+            continue
+        if NON_GATEWAY_HTTP_RE.search(t) or TIMEOUT_FAIL_RE.search(t) or BARE_ERROR_RE.match(t.strip()):
+            return True
+    return False
+
+fp_map = {}
+fp_loaded = False
+fp_dir = run_dir_raw / "fingerprints"
+fp_file = fp_dir / "active.json"
+if fp_dir.is_symlink() or fp_file.is_symlink():
+    errors.append("fingerprints/active.json is a symlink")
+elif fp_file.exists():
+    try:
+        fps_raw = json.loads(safe_read_file(run_dir_raw, "fingerprints/active.json", MAX_FP_BYTES))
+        if not isinstance(fps_raw, list):
+            errors.append("fingerprints/active.json must be a JSON list")
+        else:
+            fp_loaded = True
+            for fp_idx, fp in enumerate(fps_raw):
+                if not isinstance(fp, dict):
+                    errors.append(f"fingerprints/active.json[{fp_idx}] must be an object")
+                    continue
+                frid = fp.get("result_id")
+                if not isinstance(frid, str) or not SAFE_ID_RE.fullmatch(frid):
+                    errors.append(f"fingerprints/active.json[{fp_idx}] invalid result_id: {frid!r}")
+                    continue
+                if frid in fp_map:
+                    errors.append(f"fingerprints/active.json duplicate result_id: {frid}")
+                    continue
+                if fp.get("acquisition_level") not in ACQ_LEVEL_ENUM:
+                    errors.append(f"fingerprints/active.json[{frid}] invalid acquisition_level: {fp.get('acquisition_level')!r}")
+                if fp.get("acquisition_state") not in ACQ_STATE_ENUM:
+                    errors.append(f"fingerprints/active.json[{frid}] invalid acquisition_state: {fp.get('acquisition_state')!r}")
+                fp_map[frid] = fp
+    except Exception as exc:
+        errors.append(f"fingerprints/active.json error: {exc}")
+elif disk_backed_run and active > 0:
+    errors.append("fingerprints/active.json: missing required fingerprints file in disk-backed run (use --standalone only for isolated fixtures)")
+
+def _validate_diag_obj(pid_d, d_obj, p_obj):
+    if d_obj.get("schema_version") != "1.0":
+        errors.append(f"diagnoses/{pid_d}.json: invalid or missing schema_version")
+    if d_obj.get("problem_id") != pid_d:
+        errors.append(f"diagnoses/{pid_d}.json: problem_id mismatch ({d_obj.get('problem_id')!r})")
+    d_cat = d_obj.get("category")
+    if d_cat not in CAT_ENUM:
+        errors.append(f"diagnoses/{pid_d}.json: invalid or missing category {d_cat!r}")
+    elif d_cat != p_obj.get("category"):
+        errors.append(f"diagnoses/{pid_d}.json: category ({d_cat}) != triage problem category ({p_obj.get('category')})")
+    if d_obj.get("consistency") not in CONS_ENUM:
+        errors.append(f"diagnoses/{pid_d}.json: invalid or missing consistency")
+    if d_obj.get("confidence") not in CONF_ENUM:
+        errors.append(f"diagnoses/{pid_d}.json: invalid or missing confidence")
+    if d_obj.get("suggested_next_action") not in NEXT_ACTION_ENUM:
+        errors.append(f"diagnoses/{pid_d}.json: invalid or missing suggested_next_action")
+    if not isinstance(d_obj.get("title"), str) or not d_obj["title"].strip():
+        errors.append(f"diagnoses/{pid_d}.json: missing non-empty title")
+    if not isinstance(d_obj.get("symptom"), str) or not d_obj["symptom"].strip():
+        errors.append(f"diagnoses/{pid_d}.json: missing non-empty symptom")
+    if "cause" not in d_obj:
+        errors.append(f"diagnoses/{pid_d}.json: missing required key cause")
+    elif d_cat == "unknown" and d_obj["cause"] is not None:
+        errors.append(f"diagnoses/{pid_d}.json: category=unknown requires cause=null")
+    elif d_cat in CAT_ENUM and d_cat != "unknown" and (not isinstance(d_obj["cause"], str) or not d_obj["cause"].strip()):
+        errors.append(f"diagnoses/{pid_d}.json: category={d_cat} requires non-empty cause")
+    for dk in ("inspected_result_ids", "evidence", "code_locations", "patch_hints", "missing_evidence"):
+        if not isinstance(d_obj.get(dk), list):
+            errors.append(f"diagnoses/{pid_d}.json: missing or invalid list {dk}")
+    if d_cat == "unknown":
+        if isinstance(d_obj.get("missing_evidence"), list) and not d_obj["missing_evidence"]:
+            errors.append(f"diagnoses/{pid_d}.json: category=unknown requires non-empty missing_evidence")
+    elif d_cat in CAT_ENUM:
+        if isinstance(d_obj.get("inspected_result_ids"), list) and not d_obj["inspected_result_ids"]:
+            errors.append(f"diagnoses/{pid_d}.json: category={d_cat} requires non-empty inspected_result_ids")
+        if isinstance(d_obj.get("evidence"), list) and not d_obj["evidence"]:
+            errors.append(f"diagnoses/{pid_d}.json: category={d_cat} requires non-empty evidence")
+    if d_obj.get("consistency") == "mixed_problems":
+        if not isinstance(d_obj.get("consistency_notes"), str) or not d_obj["consistency_notes"].strip():
+            errors.append(f"diagnoses/{pid_d}.json: mixed_problems requires non-empty consistency_notes")
+        sc_d = d_obj.get("split_candidates")
+        if not isinstance(sc_d, list) or len(sc_d) < 2:
+            errors.append(f"diagnoses/{pid_d}.json: mixed_problems requires split_candidates with >=2 items")
+    if "needs_more_details" in d_obj and not isinstance(d_obj["needs_more_details"], list):
+        errors.append(f"diagnoses/{pid_d}.json: needs_more_details must be a list (not null)")
+    if not isinstance(d_obj.get("recommendations"), list) or not d_obj["recommendations"]:
+        errors.append(f"diagnoses/{pid_d}.json: recommendations must be non-empty list")
+
+diag_map = {}
+diag_dir = run_dir_raw / "diagnoses"
+if diag_dir.is_symlink():
+    errors.append("diagnoses directory is a symlink")
+else:
+    for pid, p in prob_map.items():
+        diag_file = diag_dir / f"{pid}.json"
+        if diag_file.is_symlink():
+            errors.append(f"diagnoses/{pid}.json is a symlink")
+            continue
+        if diag_file.exists():
+            try:
+                diag_obj = json.loads(safe_read_file(run_dir_raw, f"diagnoses/{pid}.json", MAX_SHARD_BYTES))
+                if not isinstance(diag_obj, dict):
+                    errors.append(f"diagnoses/{pid}.json must be a JSON object")
+                else:
+                    _validate_diag_obj(pid, diag_obj, p)
+                    diag_map[pid] = diag_obj
+            except Exception as exc:
+                errors.append(f"diagnoses/{pid}.json error: {exc}")
+        elif disk_backed_run and p.get("grouping_basis") != "unresolved_remainder":
+            errors.append(f"diagnoses/{pid}.json: missing required diagnosis file in disk-backed run (use --standalone only for isolated fixtures)")
+
+ev_root_dir = run_dir_raw / "evidence"
+raw_ev_dir = ev_root_dir / "raw"
+att_root_dir = ev_root_dir / "attachments"
+shot_root_dir = ev_root_dir / "screenshots"
+raw_dir_ok = not (ev_root_dir.is_symlink() or raw_ev_dir.is_symlink())
+if raw_ev_dir.is_symlink():
+    errors.append("evidence/raw directory is a symlink")
+if att_root_dir.is_symlink():
+    errors.append("evidence/attachments directory is a symlink")
+if shot_root_dir.is_symlink():
+    errors.append("evidence/screenshots directory is a symlink")
+
+att_bytes_used = 0
+def _load_registered_l3(rid):
+    global att_bytes_used
+    meta = {"canonical_snap": False, "snaps": [], "app_log_records": [], "has_unbacked_app_log": False}
+    if not (raw_dir_ok and raw_ev_dir.is_dir()):
+        return meta
+    canon_name = f"{rid}-L3.json"
+    canon_file = raw_ev_dir / canon_name
+    if canon_file.is_symlink():
+        errors.append(f"evidence/raw/{canon_name} is a symlink")
+        return meta
+    if not canon_file.exists():
+        for v in range(2, 10):
+            vf = raw_ev_dir / f"{rid}-L3-v{v}.json"
+            if vf.is_symlink() or vf.exists():
+                errors.append(f"evidence/raw/{rid}-L3-v{v}.json present without required canonical evidence/raw/{canon_name}")
+                break
+        return meta
+    cand_names = [canon_name] + [f"{rid}-L3-v{v}.json" for v in range(2, 10)]
+    registered_by_path = {}
+    unbacked_app_log = False
+    for cn in cand_names:
+        cf = raw_ev_dir / cn
+        if cf.is_symlink():
+            errors.append(f"evidence/raw/{cn} is a symlink")
+            continue
+        if not cf.exists():
+            continue
+        try:
+            sn = json.loads(safe_read_file(run_dir_raw, f"evidence/raw/{cn}", MAX_SHARD_BYTES))
+        except Exception as exc:
+            errors.append(f"evidence/raw/{cn} error: {exc}")
+            continue
+        if not isinstance(sn, dict) or str(sn.get("result_id")) != rid:
+            errors.append(f"evidence/raw/{cn}: invalid L3 snapshot or result_id mismatch")
+            continue
+        if sn.get("acquisition_level") != "L3":
+            errors.append(f"evidence/raw/{cn}: acquisition_level must be 'L3', got {sn.get('acquisition_level')!r}")
+            continue
+        if not isinstance(sn.get("all_attachments"), list):
+            errors.append(f"evidence/raw/{cn}: missing required all_attachments list")
+            continue
+        if "has_text_attachments" in sn and type(sn["has_text_attachments"]) is not bool:
+            errors.append(f"evidence/raw/{cn}: has_text_attachments must be boolean")
+        if "requested_level" in sn and sn["requested_level"] is not None and sn["requested_level"] not in ("L1", "L2", "L3"):
+            errors.append(f"evidence/raw/{cn}: invalid requested_level {sn['requested_level']!r}")
+        if cn == canon_name:
+            meta["canonical_snap"] = True
+        meta["snaps"].append(sn)
+        for a in sn["all_attachments"]:
+            if not isinstance(a, dict):
+                errors.append(f"evidence/raw/{cn}: all_attachments entry must be object")
+                continue
+            ak = a.get("kind")
+            anm = str(a.get("name") or "").strip()
+            aaid = str(a.get("attachment_id") or "").strip()
+            sv_to = a.get("saved_to")
+            if ak not in (TEXT_ATT_KINDS | NON_TEXT_ATT_KINDS):
+                errors.append(f"evidence/raw/{cn}: unknown attachment kind {ak!r} for {anm or aaid}")
+                continue
+            if ak == "image":
+                if isinstance(sv_to, str) and sv_to.strip():
+                    if not sv_to.startswith(f"evidence/screenshots/{rid}/"):
+                        errors.append(f"evidence/raw/{cn}: image saved_to must be under evidence/screenshots/{rid}/, got {sv_to!r}")
+                    else:
+                        try:
+                            safe_check_file(run_dir_raw, sv_to, MAX_SHOT_BYTES, check_sensitive=True)
+                        except Exception as exc:
+                            errors.append(f"evidence/raw/{cn}: invalid screenshot saved_to {sv_to!r}: {exc}")
+                continue
+            if ak in NON_TEXT_ATT_KINDS:
+                if isinstance(sv_to, str) and sv_to.strip():
+                    errors.append(f"evidence/raw/{cn}: non-text attachment ({ak}) must not have saved_to {sv_to!r}")
+                continue
+            is_app_log = (not HTTP_ONLY_NAME_RE.match(anm)) and (not RUNNER_ONLY_NAME_RE.match(anm))
+            if isinstance(sv_to, str) and sv_to.strip():
+                if not sv_to.startswith(f"evidence/attachments/{rid}/"):
+                    errors.append(f"evidence/raw/{cn}: text saved_to must be under evidence/attachments/{rid}/, got {sv_to!r}")
+                else:
+                    registered_by_path[sv_to] = {"aid": aaid, "name": anm, "kind": ak, "saved_to": sv_to, "is_app_log": is_app_log}
+            elif is_app_log:
+                unbacked_app_log = True
+
+    # Also load registered attachments from second-pass manifests evidence/raw/<rid>-saved-pass-<N>.json
+    for pass_n in range(1, 100):
+        pm_name = f"{rid}-saved-pass-{pass_n}.json"
+        pm_file = raw_ev_dir / pm_name
+        if pm_file.is_symlink():
+            errors.append(f"evidence/raw/{pm_name} is a symlink")
+            continue
+        if not pm_file.exists():
+            continue
+        try:
+            pm = json.loads(safe_read_file(run_dir_raw, f"evidence/raw/{pm_name}", MAX_SHARD_BYTES))
+            if not isinstance(pm, dict) or str(pm.get("result_id")) != rid:
+                errors.append(f"evidence/raw/{pm_name}: invalid saved-pass manifest or result_id mismatch")
+                continue
+            for lst_k, p_key in (("saved", "saved_to"), ("skipped_existing", "existing_path")):
+                for entry_p in (pm.get(lst_k) if isinstance(pm.get(lst_k), list) else []):
+                    if not isinstance(entry_p, dict):
+                        continue
+                    if lst_k == "skipped_existing" and entry_p.get("same_content") is not True:
+                        continue
+                    sv_p = entry_p.get(p_key)
+                    if not isinstance(sv_p, str) or not sv_p.strip():
+                        continue
+                    if not sv_p.startswith(f"evidence/attachments/{rid}/"):
+                        errors.append(f"evidence/raw/{pm_name}: unsafe attachment path {sv_p!r}")
+                        continue
+                    enm = str(entry_p.get("name") or "").strip()
+                    eaid = str(entry_p.get("attachment_id") or "").strip()
+                    prev_rec = registered_by_path.get(sv_p)
+                    is_al = prev_rec["is_app_log"] if prev_rec else (not HTTP_ONLY_NAME_RE.match(enm) and not RUNNER_ONLY_NAME_RE.match(enm))
+                    registered_by_path[sv_p] = {
+                        "aid": eaid or (prev_rec["aid"] if prev_rec else ""),
+                        "name": enm or (prev_rec["name"] if prev_rec else pathlib.Path(sv_p).name),
+                        "kind": prev_rec["kind"] if prev_rec else "own_attachment",
+                        "saved_to": sv_p,
+                        "is_app_log": is_al,
+                    }
+        except Exception as exc:
+            errors.append(f"evidence/raw/{pm_name} error: {exc}")
+
+    # Validate & read registered text paths with sensitive-path check and aggregate memory cap (not cached globally)
+    for sv_p, rec in registered_by_path.items():
+        try:
+            _, f_sz = safe_check_file(run_dir_raw, sv_p, MAX_SHARD_BYTES, check_sensitive=True)
+            if att_bytes_used + f_sz > MAX_AGGREGATE_ATT_BYTES:
+                errors.append(f"aggregate attachment validation byte cap ({MAX_AGGREGATE_ATT_BYTES}B) exceeded at {sv_p}")
+                continue
+            txt = safe_read_file(run_dir_raw, sv_p, MAX_SHARD_BYTES, check_sensitive=True)
+            att_bytes_used += f_sz
+        except Exception as exc:
+            errors.append(f"registered attachment error ({sv_p}): {exc}")
+            continue
+        if rec["is_app_log"] and sum(ch.isalnum() for ch in txt) >= 8:
+            rec_with_txt = dict(rec)
+            rec_with_txt["text"] = txt
+            meta["app_log_records"].append(rec_with_txt)
+    if unbacked_app_log and not meta["app_log_records"]:
+        meta["has_unbacked_app_log"] = True
+    return meta
+
+def _extract_att_ref_id(sref):
+    s = str(sref or "").strip()
+    m_p = re.match(r"^(evidence/attachments/[A-Za-z0-9_.-]+/[^\s·:(]+)(?:$|\s+·\s+|\s+\(|:\d+)", s)
+    if m_p:
+        return ("path", m_p.group(1).lower())
+    m_a = re.match(r"(?i)^(?:attachment|вложение)\s+(.+)$", s)
+    if not m_a:
+        return (None, "")
+    body = m_a.group(1).strip()
+    body = re.split(r"\s+·\s+", body, maxsplit=1)[0].strip()
+    body = re.sub(r"\s+\((?:lines?|строк[аи]?|стр\.?)\b[^)]*\)\s*$", "", body, flags=re.I)
+    body = re.sub(r":\d+(?:[-–]\d+)?$", "", body)
+    body = body.strip().strip("\"'`")
+    return ("name", body.lower()) if body else (None, "")
+
+def _ev_bound_to_record(ev, rec):
+    ref_kind, ref_val = _extract_att_ref_id(ev.get("source_ref"))
+    if not ref_val:
+        return False
+    rel_l = rec["saved_to"].lower()
+    base_l = pathlib.Path(rec["saved_to"]).name.lower()
+    nm_l = rec["name"].lower()
+    aid_l = rec["aid"].lower()
+    if ref_kind == "path":
+        ref_match = (ref_val == rel_l)
+    else:
+        ref_match = ref_val in {x for x in (rel_l, base_l, nm_l, aid_l) if x}
+    if not ref_match:
+        return False
+    return quote_in_source(ev.get("quote", ""), rec["text"])
+
+required_limitations = []
+required_warnings = []
+for pid, p in prob_map.items():
+    m_list_p, pr_list_p, rep_list_p = prob_members_map.get(pid, ([], [], []))
+    both_p = set(m_list_p) | set(pr_list_p)
+    check_ids = rep_list_p if rep_list_p else (m_list_p if m_list_p else pr_list_p)
+    cat_p = p.get("category")
+    gb_p = p.get("grouping_basis")
+    diag_obj = diag_map.get(pid)
+    p_evs = [ev_map[eid] for eid in (p.get("evidence_ids") if isinstance(p.get("evidence_ids"), list) else []) if eid in ev_map]
+    if gb_p == "unresolved_remainder":
+        ur_errs = []
+        if cat_p != "unknown":
+            ur_errs.append(f"{pid}: unresolved_remainder requires category='unknown', got {cat_p!r}")
+        if p.get("consistency") != "insufficient_evidence":
+            ur_errs.append(f"{pid}: unresolved_remainder requires consistency='insufficient_evidence'")
+        if p.get("cause") is not None:
+            ur_errs.append(f"{pid}: unresolved_remainder requires cause=null")
+        if p.get("confidence") != "low":
+            ur_errs.append(f"{pid}: unresolved_remainder requires confidence='low'")
+        if p.get("evidence_ids"):
+            ur_errs.append(f"{pid}: unresolved_remainder requires empty evidence_ids")
+        if not p.get("missing_evidence"):
+            ur_errs.append(f"{pid}: unresolved_remainder requires non-empty missing_evidence")
+        if p.get("app_logs_status") != "not_needed":
+            ur_errs.append(f"{pid}: unresolved_remainder requires app_logs_status='not_needed', got {p.get('app_logs_status')!r}")
+        if diag_obj is not None:
+            ur_errs.append(f"{pid}: unresolved_remainder cannot coexist with diagnoses/{pid}.json")
+        errors.extend(ur_errs)
+        required_limitations.append((pid, None, "unresolved_remainder"))
+        if not ur_errs:
+            continue
+
+    diag_req_l3_rids = set()
+    if isinstance(diag_obj, dict) and diag_obj.get("needs_more_details") is not None:
+        nmd = diag_obj["needs_more_details"]
+        if not isinstance(nmd, list):
+            errors.append(f"diagnoses/{pid}.json: needs_more_details must be a list")
+        else:
+            for n_idx, req in enumerate(nmd):
+                if not isinstance(req, dict):
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] must be an object")
+                    continue
+                extra_n = set(req) - {"result_id", "requested_level", "reason"}
+                if extra_n:
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] has unexpected keys {sorted(extra_n)}")
+                req_rid = req.get("result_id")
+                req_lvl = req.get("requested_level")
+                req_rsn = req.get("reason")
+                if not isinstance(req_rid, str) or not SAFE_ID_RE.fullmatch(req_rid):
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] invalid result_id {req_rid!r}")
+                    continue
+                if req_rid not in both_p:
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] references foreign result_id {req_rid}")
+                if req_lvl not in ("L1", "L2", "L3"):
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] invalid requested_level {req_lvl!r}")
+                    continue
+                if not isinstance(req_rsn, str) or not req_rsn.strip():
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] requires non-empty reason")
+                elif req_lvl == "L3" and not ATTACHMENT_HINT_RE.search(req_rsn):
+                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] L3 reason must name or identify the target log/attachment")
+                if req_lvl == "L3":
+                    diag_req_l3_rids.add(req_rid)
+                if fp_loaded:
+                    fp_req = fp_map.get(req_rid)
+                    if fp_req is None:
+                        errors.append(f"{pid}: needs_more_details result_id {req_rid} missing from fingerprints/active.json")
+                        continue
+                    st_r = fp_req.get("acquisition_state")
+                    if st_r == "skipped_unsafe" and has_prot is True:
+                        errors.append(f"{pid}/{req_rid}: acquisition_state='skipped_unsafe' contradicts manifest.capabilities (L3 protection is enabled)")
+                    if st_r in L3_REFUSAL_STATES:
+                        required_limitations.append((pid, req_rid, st_r))
+                    else:
+                        errors.append(f"{pid}: pending needs_more_details ({req_lvl}) for {req_rid} remains unresolved without permitted refusal (skipped_budget/skipped_unsafe); got state={st_r!r}")
+                else:
+                    required_limitations.append((pid, req_rid, "skipped_budget"))
+
+    sig_texts = [p.get("symptom") or ""]
+    if isinstance(diag_obj, dict):
+        sig_texts.append(diag_obj.get("symptom") or "")
+    me_texts = list(p.get("missing_evidence") or [])
+    if isinstance(diag_obj, dict) and isinstance(diag_obj.get("missing_evidence"), list):
+        me_texts.extend(diag_obj["missing_evidence"])
+    if fp_loaded:
+        for rid in check_ids:
+            fp_s = fp_map.get(rid)
+            if isinstance(fp_s, dict):
+                sig_texts.append(fp_s.get("normalized_message") or "")
+                sig_texts.append(fp_s.get("failed_step_path") or "")
+    log_search_triggered = _has_log_search_signal(sig_texts, me_texts)
+    ambiguous_l0_triggered = _has_ambiguous_l0_signal(sig_texts)
+    mandatory_l3 = (cat_p == "unknown") or log_search_triggered or ambiguous_l0_triggered or bool(diag_req_l3_rids)
+
+    if fp_loaded:
+        for rid in check_ids:
+            fp_it = fp_map.get(rid)
+            if fp_it is None:
+                errors.append(f"{pid}: representative {rid} missing from fingerprints/active.json")
+                continue
+            lvl = fp_it.get("acquisition_level")
+            st = fp_it.get("acquisition_state")
+            if st == "skipped_unsafe" and has_prot is True:
+                errors.append(f"{pid}/{rid}: acquisition_state='skipped_unsafe' contradicts manifest.capabilities (L3 protection is enabled)")
+            if lvl == "L3" and st not in L3_REFUSAL_STATES and l3_capable is False:
+                errors.append(f"{pid}/{rid}: acquisition_level='L3' (state={st}) contradicts manifest.capabilities (has_prot={has_prot}, expand_supported={expand_supported})")
+            if st in L3_REFUSAL_STATES:
+                required_limitations.append((pid, rid, st))
+            elif st in TECH_FAIL_STATES:
+                required_limitations.append((pid, rid, st))
+                required_warnings.append((pid, rid, st))
+            elif st == "truncated" or (lvl == "L3" and st == "partial"):
+                required_limitations.append((pid, rid, st))
+
+            if mandatory_l3 or (rid in diag_req_l3_rids):
+                if st in L3_REFUSAL_STATES:
+                    pass
+                elif st == "unavailable":
+                    if lvl != "L3" and expand_explicitly_unsupported is not True:
+                        errors.append(f"{pid}/{rid}: 'unavailable' at {lvl} cannot bypass mandatory L3 without expand_param=null/unavailable MCP; run L3 or record skipped_budget/skipped_unsafe")
+                elif st == "spilled_inaccessible":
+                    if lvl != "L3" or l3_capable is False:
+                        errors.append(f"{pid}/{rid}: 'spilled_inaccessible' at {lvl} cannot bypass mandatory L3; run L3 or record skipped_budget/skipped_unsafe")
+                elif lvl != "L3":
+                    if l3_capable is True:
+                        errors.append(f"{pid}: mandatory L3 required for {rid} (category={cat_p}, level={lvl}, state={st}); run L3 or record skipped_budget")
+                    else:
+                        errors.append(f"{pid}: mandatory L3 at {lvl} for {rid} requires permitted refusal state (skipped_unsafe/skipped_budget), got {st!r}")
+
+            if lvl == "L3" and st not in (L3_REFUSAL_STATES | TECH_FAIL_STATES):
+                a_meta = _load_registered_l3(rid)
+                if disk_backed_run and not a_meta["canonical_snap"]:
+                    errors.append(f"{pid}/{rid}: acquisition_level='L3' requires canonical evidence/raw/{rid}-L3.json in disk-backed run")
+                if fp_it.get("operation_log_status") != "missing":
+                    if a_meta["app_log_records"]:
+                        rep_has_bound_log = any(
+                            e.get("source_type") == "application_log"
+                            and e.get("result_id") == rid
+                            and any(_ev_bound_to_record(e, rec) for rec in a_meta["app_log_records"])
+                            for e in p_evs
+                        )
+                        if not rep_has_bound_log:
+                            errors.append(f"{pid}/{rid}: attached TestOps application log(s) at L3 require source_type='application_log' evidence verbatim-bound to a registered saved attachment of {rid}")
+                    elif a_meta["has_unbacked_app_log"]:
+                        errors.append(f"{pid}/{rid}: L3 snapshot lists application log attachment(s) without saved file on disk (save via Recipe 2 or --save-attachments)")
+                a_meta["app_log_records"].clear()
+
+seen_req_lims = []
+for item_l in required_limitations:
+    if item_l not in seen_req_lims:
+        seen_req_lims.append(item_l)
+if seen_req_lims:
+    if cov.get("details") == "complete":
+        summary_inc = ", ".join(f"{p}/{r or '-'}:{s}" for p, r, s in seen_req_lims[:5])
+        errors.append(f"coverage.details cannot be 'complete' with skipped/incomplete details: {summary_inc}")
+    lims = cov.get("limitations") if isinstance(cov.get("limitations"), list) else []
+    all_req_rids = {r for _, r, _ in seen_req_lims if r}
+    used_lim_idxs = set()
+    used_lim_norms = set()
+    for pid_l, rid_l, st_l in seen_req_lims:
+        need_toks = [pid_l, st_l] + ([rid_l] if rid_l else [])
+        other_rids = (all_req_rids - {rid_l}) if rid_l else set()
+        matched_idx = None
+        matched_norm = None
+        for idx_l, ln in enumerate(lims):
+            if idx_l in used_lim_idxs or not isinstance(ln, str):
+                continue
+            ln_norm = re.sub(r"\s+", " ", ln).strip().lower()
+            if ln_norm in used_lim_norms:
+                continue
+            if not all(_tok_in(t, ln) for t in need_toks):
+                continue
+            if other_rids and any(_tok_in(orid, ln) for orid in other_rids):
+                continue
+            if _has_state_reason(ln, st_l, need_toks):
+                matched_idx = idx_l
+                matched_norm = ln_norm
+                break
+        if matched_idx is None:
+            errors.append(f"coverage.limitations missing distinct specific entry for {pid_l} (result={rid_l or '-'}, state={st_l}) with substantive reason")
+        else:
+            used_lim_idxs.add(matched_idx)
+            used_lim_norms.add(matched_norm)
+
+if required_warnings and isinstance(manifest_obj, dict):
+    m_warns = manifest_obj.get("warnings") if isinstance(manifest_obj.get("warnings"), list) else []
+    seen_req_w = []
+    for item_w in required_warnings:
+        if item_w not in seen_req_w:
+            seen_req_w.append(item_w)
+    used_warn_idxs = set()
+    for pid_w, rid_w, st_w in seen_req_w:
+        matched_w_idx = next(
+            (
+                idx_w for idx_w, wn in enumerate(m_warns)
+                if idx_w not in used_warn_idxs
+                and isinstance(wn, str)
+                and _tok_in(st_w, wn)
+                and _tok_in(rid_w, wn)
+            ),
+            None,
+        )
+        if matched_w_idx is None:
+            errors.append(f"manifest.warnings missing distinct technical failure entry for {pid_w}/{rid_w} ({st_w})")
+        else:
+            used_warn_idxs.add(matched_w_idx)
+
 # 10. Реальная проверка цитат с привязкой к непустым (evidence_id, result_id, source_ref)
 ev_dir = run_dir_raw / "evidence"
 if ev_dir.is_symlink():
@@ -3947,7 +4582,7 @@ if ev_dir.is_symlink():
     has_any_ev_snap = False
 else:
     has_any_ev_snap = ev_dir.is_dir() and any(ev_dir.glob("E*.json"))
-require_quote_snapshots = (not standalone_mode) or (manifest_host_profile in ("workspace", "isolated")) or has_any_ev_snap
+require_quote_snapshots = disk_backed_run or has_any_ev_snap
 
 quotes_verified = 0
 verified_eids = set()

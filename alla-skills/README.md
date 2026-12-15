@@ -78,7 +78,8 @@ integrations:
 |---|---|
 | Зелёный прогон (500 passed) | Нет лишних вызовов `expand`; зелёный отчёт только при `completeness == complete` + `passed_after_retry` |
 | 30–50 одинаковых `HTTP 500` с 3 разными причинами | Стратифицированная выборка; `mixed_problems` / расщепление; непроверенные тесты остаются `provisional`, без ложного вывода на всю группу |
-| Голый `expected <200> but was <500>` без логов | Категория `unknown`, конкретный `missing_evidence` |
+| Голый `expected <200> but was <500>` без логов | Категория `unknown` (только после проверки доступного L3 или зафиксированного отказа), конкретный `missing_evidence` |
+| Тест искал запись в логе/журнале и не нашёл (или без лога не отделить `environment` от `data`/`test`) при доступном L3 | Обязательный добор L3 (`expand: ["scenario", "fixtures", "attachments"]`), улика `source_type: application_log` с цитатой из приложенного лога; при отказе — только `skipped_budget`/`skipped_unsafe` с причиной, строка в `coverage.limitations` и `validation.acquisition != complete` |
 | `HTTP 502` / `503` / `504` | Категория `environment`, без угадывания, прокси или сервис вернул ответ |
 | Бизнес-коды `errorCode: 6` vs `12` при одном ассерте | Разные проблемы |
 | Общий лог без своей операции (`op_log_missing`) | Не наследует диагноз другого теста; в `missing_evidence` указан лог операции |
