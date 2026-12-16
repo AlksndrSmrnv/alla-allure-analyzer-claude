@@ -7,8 +7,8 @@
 - Запускай одноразово через shell, **только если Python 3.8+ доступен и разрешён хостом**.
 - **Никаких сохраняемых скриптов** внутри `alla-skills/` или репозитория автотестов.
 - **Никакой сети, установки пакетов и записи вне `alla-runs/<project>/<launch>/<run-id>/`**.
-- **Никакого `eval`/`exec`** над данными из TestOps; все рецепты проверяют на симлинки **и предков корня, и каждый сегмент пути** до `resolve()` и `mkdir()`, используют `os.path.commonpath` (Python 3.8+) и `open(..., "xb")` (`O_EXCL`), а также выполняют key-aware рекурсивное маскирование секретов во всех полях. *Граница гарантии:* статические проверки симлинков и `O_EXCL` защищают от предсуществующих симлинков и перезаписи в доверенном, эксклюзивно контролируемом `<run_dir>` (check-then-use; защита от конкурентной подмены директорий другим локальным процессом обеспечивается изоляцией окружения хоста).
-- Если Python недоступен или запрещён — используй **Fallback без Python** под каждым рецептом и честно отмечай `validation.*: "self_checked"`.
+- **Никакого `eval`/`exec`** над данными из TestOps; все рецепты проверяют на симлинки **и предков корня, и каждый сегмент пути** до `resolve()` и `mkdir()`, используют `os.path.commonpath` (Python 3.8+), `open(..., "xb")` (`O_EXCL`) или атомарную замену через временный файл `O_EXCL|O_NOFOLLOW` + `os.replace` с проверкой `st_nlink == 1` (в Рецепте 5), а также выполняют key-aware маскирование секретов. *Граница гарантии:* статические проверки симлинков, `st_nlink == 1` и `O_EXCL` защищают от предсуществующих симлинков, жёстких ссылок и перезаписи в доверенном, эксклюзивно контролируемом `<run_dir>` (check-then-use; защита от конкурентной подмены директорий другим локальным процессом обеспечивается изоляцией окружения хоста).
+- Если Python недоступен или запрещён — используй **Fallback без Python** под каждым рецептом и честно отмечай `validation.{structure,membership,evidence_quotes,code_locations}: "self_checked"` (а `validation.acquisition` — наихудший статус полноты `complete`/`partial`/`unavailable`).
 
 ## Навигация по рецептам (читай только нужный раздел!)
 
@@ -16,10 +16,11 @@
 
 | Раздел | Когда нужен |
 |---|---|
-| Рецепт 1 | Крупный прогон (`>20` результатов) или сброшенные хостом spill-файлы страниц L0: дедупликация, связывание повторов, извлечение `launch_metadata`, сохранение очищенных `evidence/raw/<id>-L0.json` и запись `inventory/summary.json` |
-| Рецепт 2 | Хост сбросил большой ответ MCP во временный spill-файл: безопасное ограниченное извлечение (сводка + `evidence/raw/<id>-L1|L2|L3.json` + приоритетное сохранение вложений, `--attachment` drilldown, `--save-attachments` второй проход с манифестом `-saved-pass-N.json` или страница списка `--list`) |
-| Рецепт 3 | Шаг 6 (профили `workspace`/`isolated`): механическая проверка инвариантов `triage-result.json` и соседнего `manifest.json` |
+| Рецепт 1 | Дисковый прогон (особенно `>20` результатов или spill-файлы страниц L0): дедупликация, связывание повторов, извлечение `launch_metadata`, сохранение очищенных `evidence/raw/<id>-L0.json` и запись `inventory/summary.json` (нужен Рецепту 5; на малом прогоне `summary.json` можно сформировать и вручную в том же формате) |
+| Рецепт 2 | Разбор ответа MCP (`L1`/`L2`/`L3`, spill-файл или inline JSON через `stdin` `-`, в т.ч. пустой `@BeforeAll`): безопасное ограниченное извлечение (сводка + `evidence/raw/<id>-L1|L2|L3.json` + приоритетное сохранение вложений, `--attachment` drilldown, `--save-attachments` второй проход с манифестом `-saved-pass-N.json` или страница списка `--list`) |
+| Рецепт 3 | Шаг 6 (профили `workspace`/`isolated`): механическая проверка инвариантов `triage-result.json` и соседнего `manifest.json` (с указанием подпунктов `[11.1]`–`[11.8]`) |
 | Рецепт 4 | Крупный прогон (`>20` активных падений): предварительный бакетинг и стратифицированная выборка для `alla-cluster` |
+| Рецепт 5 | Шаг 6 (профили `workspace`/`isolated`, требует `inventory/summary.json`): детерминированная сборка канонического `triage-result.json` (и байт-ограниченных `shards/` свыше порога), ремаппинг локальных `P<NNN>-E<NN>` → глобальные `E001`.. во всех трёх ссылках с дедупликацией по `(result_id, source_ref, quote)`, строгая автогенерация очищенных `evidence/<EID>.json` по типу источника и заполнение `results[]`/`passed_after_retry`/`muted_failures` из инвентаря |
 
 ---
 
@@ -3355,12 +3356,13 @@ sys.exit(1 if details_write_failed else 0)
 - полную scope-aware проверку популяции (уникальность ID внутри `muted_failures` и `passed_after_retry`, отсутствие пересечений между ними и `results`, `passed >= passed_after_retry_count`, запрет `passed_after_retry > 0` при `hidden == 0`, сверку всех счётчиков и `active_result_ids` с `inventory/summary.json`);
 - владение **всех** ссылок `evidence_ids`, обязательный непустой `rationale_evidence_ids` (`minItems: 1`) у каждого `patch_hint`, обязательные `location_ref`/`verification_hint` и совпадение пути `autotest_code` доказательства с `location_ref.path` для `target: "autotest"`, универсальный guard против голых `HTTP 500` / `expected ... but was ...` при `application`/`data` независимо от `source_type`, `inspected: true`, `1 <= line_start <= line_end <= nlines`, уникальные `code_locations[].id`, `len(problem_ids) >= 2` в `related_groups`;
 - регистрозависимую проверку дословности цитат и строгую привязку снапшотов `evidence/<EID>.json` по **непустым** `(evidence_id, result_id, source_ref)` с выдачей строго допустимых схемой статусов (`mechanically_checked` / `not_checked` / `not_applicable` / `failed`);
-- в дисковом режиме (без `--standalone`, а также при наличии `manifest.json` с `host_profile` `workspace`/`isolated`) при `active_failures > 0` обязательны `<run_dir>/fingerprints/active.json`, валидные `<run_dir>/diagnoses/P<NNN>.json` (для всех проблем кроме валидного `unresolved_remainder` по `reporting.md`) и канонический `<run_dir>/evidence/raw/<rid>-L3.json` (для L3-представителей; включая пустые `@BeforeAll`/setup-ответы, создаваемые Рецептом 2 с `--level L3` через spill-файл или `stdin` `-`): проверяет обязательный L3 независимо от финальной категории (поиск в логе/журнале, голый `HTTP 4xx`/`500` кроме `502`/`503`/`504`, таймаут, `unknown`, запрос L3 в `needs_more_details[]`), политику отказа **строго** из 2 статусов (`skipped_budget`/`skipped_unsafe` с запретом `skipped_unsafe` при наличии защиты хоста и запретом успешного L3 без защиты/`expand`; технические сбои `unavailable`/`spilled_inaccessible` проверяются отдельно с записью на каждый `result_id` в `manifest.warnings`), запрет оставлять незакрытые `needs_more_details[]` без допустимого отказа, позитивную классификацию реальных логов приложения (исключая служебные маркеры `Action`/сбора логов подов, дампы БД/SQL, HTML, тела `TrRq`/`TrRs`, HTTP и логи раннера, а также здоровые `INFO`-логи других сервисов, общие логи с `operation_matched: false` или честно отмеченные `operation_log_status == "missing"`), точную привязку `source_type == "application_log"` для улик успешно собранных L3-представителей к релевантному зарегистрированному вложению (с каноническим форматом и диапазоном строк `source_ref`, понятными ошибками формата, незарегистрированного файла, `operation_matched: false` и кросс-файлового несовпадения, с `check_sensitive=True` и общим лимитом чтения ≤ 32 МБ), отдельные строки отказов/сбоев на каждый результат в `coverage.limitations` и `coverage.details != "complete"` (`validation.acquisition != "complete"`).
+- в дисковом режиме (без `--standalone`, а также при наличии `manifest.json` с `host_profile` `workspace`/`isolated`) при `active_failures > 0` проверяет все подпункты инварианта 11 (`[11.1]`–`[11.8]` из [security-and-invariants.md](security-and-invariants.md), с указанием точного `[11.x]` в каждом сообщении об ошибке): доказательность `application`/`data` (`[11.1]`), контракт `unknown`/`unresolved_remainder` (`[11.2]`), обязательный L3 и политику отказа `skipped_budget`/`skipped_unsafe` + `manifest.warnings` для техсбоев (`[11.3]`), наличие и валидность `fingerprints/active.json`, `diagnoses/P<NNN>.json` и канонического `evidence/raw/<rid>-L3.json` (`[11.4]`), закрытие `needs_more_details[]` (`[11.5]`), позитивную классификацию и событийно-коррелированную привязку `application_log` с каноническим `source_ref` (`[11.6]`), структурную проверку `coverage.limitations` (отдельная строка с `problem_id`, `result_id`, статусом и непустой причиной — без скрытых списков ключевых слов!) + `coverage.details != "complete"` и `validation.acquisition` (`[11.7]`), а также целостность `manifest.json` (`[11.8]`).
 
 ```python
 import datetime, json, os, pathlib, re, sys
 
 MAX_SHARD_BYTES = 10 * 1024 * 1024
+MAX_EVIDENCE_SNAP_BYTES = 256 * 1024
 MAX_FP_BYTES = 20 * 1024 * 1024
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_SHOT_BYTES = 6 * 1024 * 1024
@@ -3369,6 +3371,7 @@ SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 CANONICAL_EID_RE = re.compile(r"^E[0-9]{2,}$")
 PROBLEM_ID_RE = re.compile(r"^P[0-9]{3,}$")
+RG_ID_RE = re.compile(r"^RG[0-9]{3,}$")
 SHARD_REF_RE = re.compile(r"^shards/[A-Za-z0-9][A-Za-z0-9_.-]*\.json$")
 ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
 BARE_ERROR_RE = re.compile(
@@ -3393,6 +3396,7 @@ GROUPING_ENUM = frozenset({"matching_operation_errors", "matching_exception_and_
 NEXT_ACTION_ENUM = frozenset({"fix_autotest", "investigate_application_bug", "check_environment", "check_test_data", "collect_more_evidence"})
 APP_LOGS_STATUS_ENUM = frozenset({"matched", "no_match", "ambiguous", "unavailable", "unconfigured", "denied", "error", "invalid_response", "not_needed"})
 PATCH_TARGET_ENUM = frozenset({"autotest", "application", "environment", "test_data"})
+CODE_ROLE_ENUM = frozenset({"assertion_site", "defect_site", "locator_definition", "request_construction", "fixture_setup", "wait_logic", "helper"})
 FAIL_STATUS_ENUM = frozenset({"failed", "broken"})
 REV_MATCH_ENUM = frozenset({"match", "mismatch", "unknown"})
 COL_SCOPE_ENUM = frozenset({"full_launch", "active_failures", "partial"})
@@ -3419,7 +3423,7 @@ ATTACHMENT_HINT_RE = re.compile(
 )
 ENV_DIRECT_RE = re.compile(r"(?i)(?:UnknownHostException|ConnectException|Connection\s+refused|EAI_AGAIN|ENOTFOUND|no\s+such\s+host|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)")
 TIMEOUT_FAIL_RE = re.compile(r"(?i)(?:SocketTimeoutException|TimeoutException|Read\s+timed\s+out|timed?\s*out|таймаут)")
-NON_GATEWAY_HTTP_RE = re.compile(r"(?i)(?:expected(?:[ \t]+status(?:[ \t]+code)?)?[ \t]*:?[ \t]*<?\d{3}>?[ \t]+but[ \t]+was[ \t]*:?[ \t]*<?(4\d\d|500|501|505|5[1-9]\d)>?|\bhttp(?:/[0-9.]+)?[ \t]+(4\d\d|500|501|505|5[1-9]\d)\b|\bstatus(?:[ \t]*code)?[ \t]*[:=][ \t]*(4\d\d|500|501|505|5[1-9]\d)\b)")
+NON_GATEWAY_HTTP_RE = re.compile(r"(?i)(?:expected(?:[ \t]+status(?:[ \t]+code)?)?[ \t]*:?[ \t]*<?\d{3}>?[ \t]+but[ \t]+was[ \t]*:?[ \t]*<?(4\d\d|500|501|50[5-9]|5[1-9]\d)>?|\bhttp(?:/[0-9.]+)?[ \t]+(4\d\d|500|501|50[5-9]|5[1-9]\d)\b|\bstatus(?:[ \t]*code)?[ \t]*[:=][ \t]*(4\d\d|500|501|50[5-9]|5[1-9]\d)\b)")
 HTTP_ONLY_NAME_RE = re.compile(r"(?i)^(?:att-\d+-)?http[-_]?(?:req|request|resp|response)(?:\.[a-z0-9]+)*$")
 RUNNER_ONLY_NAME_RE = re.compile(r"(?i)^(?:att-\d+-)?(?:junit|pytest|testng|allure|gradle|maven|mvn|runner|console|webdriver|selenium|playwright|browser[-_]?console|test[-_]?runner)(?:[._-].*)?$")
 ACTION_MARKER_RE = re.compile(r"(?i)(?:^(?:att-\d+-)?action(?:\s*\([^)]*\))?(?:\.txt)?$|(?<![A-Za-zА-Яа-яЁё0-9_-])(?:marker|маркер)(?![A-Za-zА-Яа-яЁё0-9_-])|(?<![A-Za-zА-Яа-яЁё0-9_-])(?:pod|log|logs)[-_ ]?collector(?![-_ ]?(?:service|app|backend|server|worker)|[A-Za-z0-9_])|сбор\s+логов|collect(?:ing)?\s+(?:pod\s+)?logs|(?<![A-Za-zА-Яа-яЁё0-9_-])action(?![A-Za-zА-Яа-яЁё0-9_-]).*(?:сбор|collect|pod|log|лог)|(?:сбор|collect|pod|log|лог).*(?<![A-Za-zА-Яа-яЁё0-9_-])action(?![A-Za-zА-Яа-яЁё0-9_-]))")
@@ -3444,15 +3448,102 @@ LINE_RANGE_SPEC_RE = re.compile(r"(?i)^(?:строк[аи]|стр\.?|lines?)\s+(
 MALFORMED_ATT_REF_RE = re.compile(r"(?i)(?:^\s*(?:attachment|вложени[ея]?)\s*[:=-]|^\s*(?:att(?:achment)?[-_]\d+|вложение[-_]\d+)|evidence/attachments/)")
 CORR_BASE_KEYS = ("operUID", "rqUID", "requestId", "request_id", "correlationId", "corrId", "corr", "traceId", "trace_id", "traceparent")
 THREAD_TOK_RE = re.compile(r"(?i)(?:\[([A-Za-z0-9_.:/-]*\d[A-Za-z0-9_.:/-]*)\]|\b((?:http-nio-\d+-exec-\d+|worker-\d+|thread-\d+|default\s+task-\d+|pool-\d+-thread-\d+))\b)")
-STATE_REASON_RES = {
-    "skipped_budget": re.compile(r"(?i)(?:бюджет|лимит|ограничен|контекст|токен|вызов|исчерпан|\b(?:budget|limit|quota|context|token|cap|exhausted)\b|\b\d+/\d+\b)"),
-    "skipped_unsafe": re.compile(r"(?i)(?:защит|небезопас|опасн|без\s+огранич|\b(?:bounded|spill|isolated|unsafe|protection|unbounded|minimal)\b)"),
-    "unavailable": re.compile(r"(?i)(?:недоступ|не\s+поддерж|ошибк|сбой|отсутств|\b(?:expand|unavailable|unsupported|error|failed|mcp)\b)"),
-    "spilled_inaccessible": re.compile(r"(?i)(?:нечитаем|недоступ|разбор|парс|бит\w*|\b(?:spill|inaccessible|unreadable|parse|corrupt)\b)"),
-    "truncated": re.compile(r"(?i)(?:обрез|усеч|неполн|лимит|вложени|\b(?:truncated|truncation|partial|limit|exceeded|unsaved|cap)\b)"),
-    "partial": re.compile(r"(?i)(?:обрез|усеч|неполн|лимит|вложени|\b(?:truncated|truncation|partial|limit|exceeded|unsaved|cap)\b)"),
-    "unresolved_remainder": re.compile(r"(?i)(?:бюджет|лимит|контекст|не\s+разобран|остаток|не\s+диагност|\b(?:budget|limit|context|unresolved|remainder|uninspected)\b)"),
-}
+LIM_WRAPPER_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-zА-Яа-яЁё0-9_])(?:"
+    r"result_id|problem_id|results?|problems?|state|status|reason|for|rid|pid|id"
+    r"|результат(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
+    r"|проблем(?:а|ы|е|у|ой)?"
+    r"|статус(?:а|у|ом|е)?"
+    r"|причин(?:а|ы|е|у|ой)?"
+    r"|для"
+    r")(?![A-Za-zА-Яа-яЁё0-9_])"
+)
+BARE_REF_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:P[0-9]{3,}|RG[0-9]{3,}|E[0-9]{2,})(?![A-Za-z0-9_-])")
+CONTRADICTORY_RAW_REF_RE = re.compile(r"(?i)^(?:attachment\b|вложение\b|evidence/attachments/|screenshot\b|скриншот\b|loki\b|kibana\b|opensearch\b)")
+EXPLICIT_RAW_FILE_RE = re.compile(r"(evidence/raw/[A-Za-z0-9_.-]+\.json)")
+EXPLICIT_LVL_RE = re.compile(r"(?<![A-Za-z0-9_])(L[0-3])(?![A-Za-z0-9_])", re.I)
+_BARE_UNIT = (
+    r"(?:"
+    r"(?:(?:java\.lang\.AssertionError|org\.opentest4j\.AssertionFailedError|AssertionError)[ \t]*:[ \t]*)?"
+    r"(?:1[ \t]+expectation[ \t]+failed\.?[ \t]*)?"
+    r"(?:status[ \t]+code[ \t]+is[ \t]+not[ \t]+\d+[ \t]*(?:\([^)\r\n]*\)[ \t]*)?==>[ \t]*)?"
+    r"expected(?:[ \t]+status(?:[ \t]+code)?)?[ \t]*:?[ \t]*(?:<[^<>\r\n]+>|[^\s<>\r\n;]+)[ \t]+but[ \t]+was[ \t]*:?[ \t]*(?:<[^<>\r\n]+>|[^\s<>\r\n;]+)\.?"
+    r"|(?:http(?:/[0-9.]+)?[ \t]+)?(?:status(?:[ \t]*code)?[ \t]*[:=]?[ \t]*)?[45]\d\d"
+    r"(?:[ \t]+(?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Bad Request|Unauthorized|Forbidden|Not Found|Method Not Allowed|Conflict|Unprocessable Entity|Too Many Requests|Not Implemented|HTTP Version Not Supported))?\.?"
+    r")"
+)
+BARE_ERROR_REPEAT_RE = re.compile(rf"^{_BARE_UNIT}(?:[\s,;|•·./…—–-]+{_BARE_UNIT})*$", re.I)
+
+def _is_bare_error_quote(quote):
+    if not isinstance(quote, str):
+        return True
+    cleaned = re.sub(r"\[REDACTED\]", " ", quote)
+    segs = []
+    for raw_seg in re.split(r"[\r\n]+|\.\.\.|…|[;|]+", cleaned):
+        s = re.sub(r"\s+", " ", raw_seg).strip()
+        if s and s not in segs:
+            segs.append(s)
+    if not segs:
+        return True
+    return all(bool(BARE_ERROR_RE.match(seg) or BARE_ERROR_REPEAT_RE.fullmatch(seg)) for seg in segs)
+
+def norm_code_path(path_s):
+    if not isinstance(path_s, str):
+        return ""
+    p_norm = path_s.strip().replace("\\", "/")
+    while p_norm.startswith("./"):
+        p_norm = p_norm[2:]
+    return p_norm
+
+def _parse_code_line_range(spec):
+    m = LINE_RANGE_SPEC_RE.fullmatch(spec.strip())
+    if not m:
+        return None
+    s_ln = int(m.group(1))
+    e_ln = int(m.group(2)) if m.group(2) is not None else s_ln
+    return (s_ln, e_ln)
+
+def extract_code_ref(src_ref):
+    if not isinstance(src_ref, str):
+        return ("", None)
+    s = src_ref.strip()
+    lr = None
+    if "·" in s:
+        left, right = s.rsplit("·", 1)
+        lr_p = _parse_code_line_range(right.strip())
+        if lr_p is not None:
+            lr = lr_p
+            s = left.strip()
+    m_par = re.search(r"\s+\(([^()]+)\)\s*$", s)
+    if m_par and lr is None:
+        lr_p = _parse_code_line_range(m_par.group(1).strip())
+        if lr_p is not None:
+            lr = lr_p
+            s = s[: m_par.start()].strip()
+    m_frag = re.search(r"#([^\s/]+)$", s)
+    if m_frag:
+        frag = m_frag.group(1)
+        m_fl = re.fullmatch(r"L(\d{1,9})(?:[-–]L?(\d{1,9}))?", frag, re.I)
+        if m_fl:
+            if lr is None:
+                s_ln = int(m_fl.group(1))
+                e_ln = int(m_fl.group(2)) if m_fl.group(2) is not None else s_ln
+                lr = (s_ln, e_ln)
+            s = s[: m_frag.start()].strip()
+        elif re.match(r"L\d", frag, re.I):
+            return ("", None)
+        else:
+            s = s[: m_frag.start()].strip()
+    m_col = re.search(r":(\d{1,9})(?:[-–](\d{1,9}))?$", s)
+    if m_col and lr is None:
+        s_ln = int(m_col.group(1))
+        e_ln = int(m_col.group(2)) if m_col.group(2) is not None else s_ln
+        lr = (s_ln, e_ln)
+        s = s[: m_col.start()].strip()
+    return (norm_code_path(s), lr)
+
+def extract_code_ref_path(src_ref):
+    return extract_code_ref(src_ref)[0]
 
 def check_ancestors_no_symlink(raw_path):
     p = pathlib.Path(os.path.abspath(str(raw_path)))
@@ -3555,7 +3646,7 @@ for vk in ("structure", "membership", "evidence_quotes", "code_locations"):
     if val_obj.get(vk) not in VAL_STATE_ENUM:
         errors.append(f"invalid validation.{vk}: {val_obj.get(vk)!r}")
 if val_obj.get("acquisition") not in COMP_ENUM:
-    errors.append(f"invalid validation.acquisition: {val_obj.get('acquisition')!r}")
+    errors.append(f"[11.7] invalid validation.acquisition: {val_obj.get('acquisition')!r}")
 if "project_id" not in scope:
     errors.append("missing required key: scope.project_id")
 elif scope.get("project_id") is not None and (not isinstance(scope.get("project_id"), str) or not SAFE_ID_RE.fullmatch(scope["project_id"])):
@@ -3578,10 +3669,12 @@ elif scope["repo_dirty"] is not None and type(scope["repo_dirty"]) is not bool:
     errors.append(f"invalid scope.repo_dirty: expected boolean or null, got {scope['repo_dirty']!r}")
 for ck in ("inventory", "details", "diagnosis"):
     if cov.get(ck) not in COMP_ENUM:
-        errors.append(f"invalid coverage.{ck}: {cov.get(ck)!r}")
+        pfx_c = "[11.7] " if ck == "details" else ""
+        errors.append(f"{pfx_c}invalid coverage.{ck}: {cov.get(ck)!r}")
 for lk in ("limitations", "warnings"):
     if not isinstance(cov.get(lk), list) or not all(isinstance(x, str) for x in cov[lk]):
-        errors.append(f"invalid coverage.{lk}: expected list of strings")
+        pfx_l = "[11.7] " if lk == "limitations" else ""
+        errors.append(f"{pfx_l}invalid coverage.{lk}: expected list of strings")
 
 problems = data.get("problems") if isinstance(data.get("problems"), list) else []
 related = data.get("related_groups") if isinstance(data.get("related_groups"), list) else []
@@ -3675,6 +3768,14 @@ for idx, r in enumerate(results):
         errors.append(f"result {rid} missing required non-empty name")
     if r.get("status") not in ("failed", "broken"):
         errors.append(f"result {rid} has non-failure status: {r.get('status')!r}")
+    if "test_case_id" in r and r["test_case_id"] is not None and (not isinstance(r["test_case_id"], str) or not SAFE_ID_RE.fullmatch(r["test_case_id"])):
+        errors.append(f"result {rid} invalid test_case_id: {r['test_case_id']!r}")
+    if "full_name" in r and r["full_name"] is not None and not isinstance(r["full_name"], str):
+        errors.append(f"result {rid} full_name must be string or null")
+    if "hidden_attempts" in r and (type(r["hidden_attempts"]) is not int or r["hidden_attempts"] < 0):
+        errors.append(f"result {rid} hidden_attempts must be int >= 0, got {r['hidden_attempts']!r}")
+    if "retry_same_as_final" in r and r["retry_same_as_final"] is not None and type(r["retry_same_as_final"]) is not bool:
+        errors.append(f"result {rid} retry_same_as_final must be boolean or null")
     if rid in res_map:
         errors.append(f"duplicate result_id in results[]: {rid}")
     res_map[rid] = r
@@ -3720,6 +3821,16 @@ for idx, x in enumerate(par_list):
         errors.append(f"duplicate result_id in passed_after_retry[]: {rid}")
     else:
         par_ids.add(rid)
+    if isinstance(x, dict):
+        if not isinstance(x.get("name"), str) or not x["name"].strip():
+            errors.append(f"passed_after_retry[{idx}]: missing name")
+        fa = x.get("failed_attempts")
+        if type(fa) is not int or fa < 1:
+            errors.append(f"passed_after_retry[{idx}]: failed_attempts must be int >= 1, got {fa!r}")
+        if "test_case_id" in x and x["test_case_id"] is not None and (not isinstance(x["test_case_id"], str) or not SAFE_ID_RE.fullmatch(x["test_case_id"])):
+            errors.append(f"passed_after_retry[{idx}]: invalid test_case_id {x['test_case_id']!r}")
+        if "sample_error" in x and x["sample_error"] is not None and not isinstance(x["sample_error"], str):
+            errors.append(f"passed_after_retry[{idx}]: sample_error must be string or null")
 if muted_ids & par_ids:
     errors.append(f"muted_failures overlaps passed_after_retry: {sorted(muted_ids & par_ids)}")
 if set(res_map) & (muted_ids | par_ids):
@@ -3759,9 +3870,18 @@ for idx, e in enumerate(evidence):
         errors.append(f"{eid}: invalid or missing correlation")
     if e.get("verification") not in VERIF_ENUM:
         errors.append(f"{eid}: invalid or missing verification")
-    alnum = sum(ch.isalnum() for ch in str(e.get("quote", "")))
-    if alnum < 8:
-        errors.append(f"{eid}: quote too short ({alnum} alnum chars)")
+    if "note" in e and e["note"] is not None and not isinstance(e["note"], str):
+        errors.append(f"{eid}: note must be string or null")
+    q_str = e.get("quote")
+    if not isinstance(q_str, str):
+        errors.append(f"{eid}: quote must be string")
+    else:
+        unred_q = re.sub(r"\[REDACTED\]", "", q_str)
+        alnum = sum(ch.isalnum() for ch in unred_q)
+        if alnum < 8:
+            errors.append(f"{eid}: quote too short ({alnum} unredacted alnum chars)")
+        if len(q_str) > 400:
+            errors.append(f"{eid}: quote exceeds maxLength 400 ({len(q_str)} chars)")
     ev_map[eid] = e
 
 # 5. Проблемы: структура, владение, шарды members_ref, вложенные evidence_ids, code_locations, patch_hints
@@ -3792,19 +3912,24 @@ for p in problems:
         errors.append(f"{pid}: invalid suggested_next_action {p.get('suggested_next_action')!r}")
     if "app_logs_status" in p and p.get("app_logs_status") not in APP_LOGS_STATUS_ENUM:
         errors.append(f"{pid}: invalid app_logs_status {p.get('app_logs_status')!r}")
+    if "consistency_notes" in p and p["consistency_notes"] is not None and not isinstance(p["consistency_notes"], str):
+        errors.append(f"{pid}: consistency_notes must be string or null")
     for req_plist in ("member_result_ids", "provisional_result_ids", "representative_result_ids", "evidence_ids", "code_locations", "patch_hints", "missing_evidence"):
         if not isinstance(p.get(req_plist), list):
             errors.append(f"{pid}: missing or invalid list {req_plist}")
     if "members_ref" not in p:
         errors.append(f"{pid}: missing required key members_ref")
     if "cause" not in p:
-        errors.append(f"{pid}: missing required key cause")
+        pfx_cu = "[11.2] " if p.get("category") == "unknown" else ""
+        errors.append(f"{pfx_cu}{pid}: missing required key cause")
     if not isinstance(p.get("title"), str) or not p["title"].strip():
         errors.append(f"{pid}: missing title")
     if not isinstance(p.get("symptom"), str) or not p["symptom"].strip():
         errors.append(f"{pid}: missing symptom")
-    if not isinstance(p.get("recommendations"), list) or not p["recommendations"]:
-        errors.append(f"{pid}: recommendations must be non-empty list")
+    if not isinstance(p.get("recommendations"), list) or not p["recommendations"] or not all(isinstance(r, str) and r.strip() for r in p["recommendations"]):
+        errors.append(f"{pid}: recommendations must be non-empty list of non-empty strings")
+    if isinstance(p.get("missing_evidence"), list) and not all(isinstance(m, str) and m.strip() for m in p["missing_evidence"]):
+        errors.append(f"{pid}: missing_evidence entries must be non-empty strings")
     if shards is not None:
         if (isinstance(p.get("member_result_ids"), list) and p["member_result_ids"]) or (isinstance(p.get("provisional_result_ids"), list) and p["provisional_result_ids"]):
             errors.append(f"{pid}: sharded mode forbids non-empty inline membership")
@@ -3844,6 +3969,11 @@ for p in problems:
     if p.get("total_affected_count") != len(both):
         errors.append(f"{pid}: total_affected_count={p.get('total_affected_count')} != {len(both)}")
     rep_list = p.get("representative_result_ids") if isinstance(p.get("representative_result_ids"), list) else []
+    if len(rep_list) != len(set(rep_list)):
+        errors.append(f"{pid}: duplicate entries inside representative_result_ids")
+    for rr in rep_list:
+        if not isinstance(rr, str) or not SAFE_ID_RE.fullmatch(rr):
+            errors.append(f"{pid}: invalid representative_result_id {rr!r}")
     prob_members_map[pid] = (list(m_list), list(pr_list), list(rep_list))
     reps = set(rep_list)
     if not reps.issubset(both):
@@ -3868,9 +3998,9 @@ for p in problems:
     cat = p.get("category")
     if cat == "unknown":
         if p.get("cause") is not None:
-            errors.append(f"{pid}: category=unknown requires cause=null")
+            errors.append(f"[11.2] {pid}: category=unknown requires cause=null")
         if not p.get("missing_evidence"):
-            errors.append(f"{pid}: category=unknown requires non-empty missing_evidence")
+            errors.append(f"[11.2] {pid}: category=unknown requires non-empty missing_evidence")
     else:
         if not p.get("cause"):
             errors.append(f"{pid}: category={cat} requires non-empty cause")
@@ -3879,27 +4009,9 @@ for p in problems:
         if cat in ("application", "data"):
             non_shot = [e for e in p_evs if e.get("source_type") != "screenshot_visible_text"]
             if not non_shot:
-                errors.append(f"{pid}: category={cat} cannot rely solely on screenshots")
-            elif all(BARE_ERROR_RE.match(e.get("quote", "")) for e in non_shot):
-                errors.append(f"{pid}: category={cat} cannot rely solely on bare assertion or bare HTTP status")
-
-    def norm_code_path(path_s):
-        if not isinstance(path_s, str):
-            return ""
-        p_norm = path_s.strip().replace("\\", "/")
-        while p_norm.startswith("./"):
-            p_norm = p_norm[2:]
-        return p_norm
-
-    def extract_code_ref_path(src_ref):
-        if not isinstance(src_ref, str):
-            return ""
-        s = src_ref.strip()
-        s = re.split(r"\s+·\s+", s, maxsplit=1)[0].strip()
-        s = re.sub(r"\s+\((?:lines?|строк[аи]?|стр\.?)\b[^)]*\)\s*$", "", s, flags=re.I)
-        s = re.sub(r"#[^\s/]+$", "", s)
-        s = re.sub(r":\d+(?:[-–]\d+)?$", "", s)
-        return norm_code_path(s)
+                errors.append(f"[11.1] {pid}: category={cat} cannot rely solely on screenshots")
+            elif all(_is_bare_error_quote(e.get("quote", "")) for e in non_shot):
+                errors.append(f"[11.1] {pid}: category={cat} cannot rely solely on bare assertion or bare HTTP status")
 
     loc_map = {}
     loc_list = p.get("code_locations") if isinstance(p.get("code_locations"), list) else []
@@ -3908,6 +4020,9 @@ for p in problems:
             errors.append(f"{pid}: code_location must be object")
             continue
         code_checked = True
+        extra_cl = set(loc) - {"id", "path", "line_start", "line_end", "symbol", "role", "summary", "repo_revision", "inspected", "evidence_ids"}
+        if extra_cl:
+            errors.append(f"{pid}: code_location has unexpected keys {sorted(extra_cl)}")
         lid = loc.get("id")
         if not isinstance(lid, str) or not lid.strip():
             errors.append(f"{pid}: code_location missing valid non-empty string id: {lid!r}")
@@ -3915,19 +4030,24 @@ for p in problems:
             errors.append(f"{pid}: duplicate code_location id {lid}")
         else:
             loc_map[lid] = loc
+        if loc.get("role") not in CODE_ROLE_ENUM:
+            errors.append(f"{pid}: code_location {lid} invalid or missing role: {loc.get('role')!r}")
+        if not isinstance(loc.get("path"), str) or not loc["path"].strip():
+            errors.append(f"{pid}: code_location {lid} missing non-empty path")
+            continue
         if loc.get("inspected") is not True:
             errors.append(f"{pid}: code_location {lid} must have inspected=true")
         for eid in (loc.get("evidence_ids") if isinstance(loc.get("evidence_ids"), list) else []):
             check_ev_ownership(eid, f"code_location {lid}")
         ls, le = loc.get("line_start"), loc.get("line_end")
-        if not isinstance(ls, int) or ls < 1:
+        if type(ls) is not int or ls < 1:
             errors.append(f"{pid}: invalid line_start {ls} in {loc.get('path')}")
-        elif le is not None and (not isinstance(le, int) or le < ls):
+        elif le is not None and (type(le) is not int or le < ls):
             errors.append(f"{pid}: reversed/invalid line range {ls}..{le} in {loc.get('path')}")
         try:
             text = safe_read_file(repo_raw, loc["path"], MAX_SOURCE_BYTES, check_sensitive=True)
             nlines = len(text.splitlines())
-            if isinstance(ls, int) and (ls > nlines or (isinstance(le, int) and le > nlines)):
+            if type(ls) is int and (ls > nlines or (type(le) is int and le > nlines)):
                 errors.append(f"{pid}: line out of range in {loc['path']} (max {nlines})")
         except Exception as exc:
             errors.append(f"{pid}: code_location error: {exc}")
@@ -3937,13 +4057,22 @@ for p in problems:
         if not isinstance(hint, dict):
             errors.append(f"{pid}: patch_hint must be object")
             continue
+        extra_h = set(hint) - {"target", "intent", "location_ref", "rationale_evidence_ids", "verification_hint", "confidence"}
+        if extra_h:
+            errors.append(f"{pid}: patch_hint has unexpected keys {sorted(extra_h)}")
         if hint.get("target") not in PATCH_TARGET_ENUM:
             errors.append(f"{pid}: invalid patch_hint target {hint.get('target')!r}")
+        if not isinstance(hint.get("intent"), str) or not hint["intent"].strip():
+            errors.append(f"{pid}: patch_hint requires non-empty intent")
+        if hint.get("confidence") not in CONF_ENUM:
+            errors.append(f"{pid}: invalid or missing patch_hint confidence {hint.get('confidence')!r}")
         if hint.get("target") == "autotest":
             if not isinstance(hint.get("location_ref"), str) or not hint["location_ref"].strip():
                 errors.append(f"{pid}: autotest patch_hint requires non-empty location_ref")
             if not isinstance(hint.get("verification_hint"), str) or not hint["verification_hint"].strip():
                 errors.append(f"{pid}: autotest patch_hint requires non-empty verification_hint")
+        elif "verification_hint" in hint and hint["verification_hint"] is not None and not isinstance(hint["verification_hint"], str):
+            errors.append(f"{pid}: patch_hint verification_hint must be string or null")
         loc_ref = hint.get("location_ref")
         if loc_ref is not None and not isinstance(loc_ref, str):
             errors.append(f"{pid}: patch_hint location_ref must be string or null, got {type(loc_ref).__name__}")
@@ -3995,30 +4124,51 @@ for rid, r in res_map.items():
 
 # 7. Целостность related_groups[]
 seen_in_rg = set()
-for rg in related:
-    pids = rg.get("problem_ids", [])
-    if len(pids) < 2 or len(pids) != len(set(pids)):
-        errors.append(f"{rg.get('group_id')}: requires >=2 unique problem_ids")
+seen_rg_ids = set()
+for rg_idx, rg in enumerate(related):
+    if not isinstance(rg, dict):
+        errors.append(f"related_groups[{rg_idx}]: must be object")
+        continue
+    extra_rg = set(rg) - {"group_id", "problem_ids", "shared_cause", "rationale"}
+    if extra_rg:
+        errors.append(f"related_groups[{rg_idx}]: unexpected keys {sorted(extra_rg)}")
+    gid = rg.get("group_id")
+    if not isinstance(gid, str) or not RG_ID_RE.fullmatch(gid):
+        errors.append(f"related_groups[{rg_idx}]: invalid or missing group_id (expected ^RG[0-9]{{3,}}$): {gid!r}")
+        gid_lbl = f"related_groups[{rg_idx}]"
+    else:
+        if gid in seen_rg_ids:
+            errors.append(f"duplicate related_groups group_id: {gid}")
+        seen_rg_ids.add(gid)
+        gid_lbl = gid
+    if not isinstance(rg.get("shared_cause"), str) or not rg["shared_cause"].strip():
+        errors.append(f"{gid_lbl}: missing required non-empty shared_cause")
+    if not isinstance(rg.get("rationale"), str) or not rg["rationale"].strip():
+        errors.append(f"{gid_lbl}: missing required non-empty rationale")
+    pids = rg.get("problem_ids")
+    if not isinstance(pids, list) or len(pids) < 2 or len(pids) != len(set(pids)):
+        errors.append(f"{gid_lbl}: requires >=2 unique problem_ids")
+        continue
     rg_cats = set()
     for pid in pids:
         if pid not in prob_map:
-            errors.append(f"{rg['group_id']}: unknown problem_id {pid}")
+            errors.append(f"{gid_lbl}: unknown problem_id {pid}")
             continue
         if pid in seen_in_rg:
             errors.append(f"problem_id {pid} in multiple related_groups")
         seen_in_rg.add(pid)
         p = prob_map[pid]
         if p.get("category") == "unknown" or p.get("consistency") == "mixed_problems":
-            errors.append(f"{rg['group_id']}: ineligible problem {pid} ({p.get('category')}/{p.get('consistency')})")
+            errors.append(f"{gid_lbl}: ineligible problem {pid} ({p.get('category')}/{p.get('consistency')})")
         rg_cats.add(p.get("category"))
     if len(rg_cats) > 1:
-        errors.append(f"{rg['group_id']}: mixes categories {sorted(rg_cats)}")
+        errors.append(f"{gid_lbl}: mixes categories {sorted(rg_cats)}")
 
 # 8. Согласованность validation.acquisition
 rank = {"unavailable": 0, "partial": 1, "complete": 2}
 expected_acq = min((cov.get("inventory", "unavailable"), cov.get("details", "unavailable")), key=lambda x: rank.get(x, 0))
 if val_obj.get("acquisition") != expected_acq:
-    errors.append(f"validation.acquisition={val_obj.get('acquisition')} != expected {expected_acq}")
+    errors.append(f"[11.7] validation.acquisition={val_obj.get('acquisition')} != expected {expected_acq}")
 
 # 9. Валидация соседнего manifest.json по manifest.schema.json (если присутствует)
 manifest_status = "not_applicable"
@@ -4172,10 +4322,10 @@ if manifest_path.is_symlink() or manifest_path.exists():
                             m_errs.append(f"manifest.stages.{sk} invalid: {st[sk]!r}")
     except Exception as exc:
         m_errs.append(f"manifest.json error: {exc}")
-    errors.extend(m_errs)
+    errors.extend(f"[11.8] {me}" for me in m_errs)
     manifest_status = "mechanically_checked" if not m_errs else "failed"
 elif not standalone_mode:
-    errors.append("manifest.json: missing required sibling manifest in disk-backed run (use --standalone only for isolated fixtures)")
+    errors.append("[11.8] manifest.json: missing required sibling manifest in disk-backed run (use --standalone only for isolated fixtures)")
     manifest_status = "failed"
 
 # 9b. Обязательная эскалация L3, needs_more_details, происхождение application_log и coverage.limitations / acquisition
@@ -4195,16 +4345,16 @@ if isinstance(manifest_obj, dict) and isinstance(manifest_obj.get("capabilities"
     l3_capable = has_prot and expand_supported
 
 def _tok_in(tok, text):
-    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", text))
+    return bool(re.search(rf"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_.]\.){re.escape(tok)}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_.])", text))
 
-def _has_state_reason(line, state_tok, tokens):
+def _has_nonempty_reason(line, tokens):
     rem = line
     for t in tokens:
-        rem = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", " ", rem)
-    rx = STATE_REASON_RES.get(state_tok)
-    if rx is None:
-        return sum(ch.isalnum() for ch in rem) >= 4
-    return bool(rx.search(rem))
+        rem = re.sub(rf"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_.]\.){re.escape(t)}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_.])", " ", rem)
+    rem = BARE_REF_ID_RE.sub(" ", rem)
+    rem = LIM_WRAPPER_WORD_RE.sub(" ", rem)
+    alnum = [ch.lower() for ch in rem if ch.isalnum()]
+    return len(alnum) >= 4 and len(set(alnum)) >= 3
 
 def _has_log_search_signal(sig_texts, me_texts):
     for t in sig_texts:
@@ -4234,105 +4384,118 @@ fp_loaded = False
 fp_dir = run_dir_raw / "fingerprints"
 fp_file = fp_dir / "active.json"
 if fp_dir.is_symlink() or fp_file.is_symlink():
-    errors.append("fingerprints/active.json is a symlink")
+    errors.append("[11.4] fingerprints/active.json is a symlink")
 elif fp_file.exists():
     try:
         fps_raw = json.loads(safe_read_file(run_dir_raw, "fingerprints/active.json", MAX_FP_BYTES))
         if not isinstance(fps_raw, list):
-            errors.append("fingerprints/active.json must be a JSON list")
+            errors.append("[11.4] fingerprints/active.json must be a JSON list")
         else:
             fp_loaded = True
             for fp_idx, fp in enumerate(fps_raw):
                 if not isinstance(fp, dict):
-                    errors.append(f"fingerprints/active.json[{fp_idx}] must be an object")
+                    errors.append(f"[11.4] fingerprints/active.json[{fp_idx}] must be an object")
                     continue
                 frid = fp.get("result_id")
                 if not isinstance(frid, str) or not SAFE_ID_RE.fullmatch(frid):
-                    errors.append(f"fingerprints/active.json[{fp_idx}] invalid result_id: {frid!r}")
+                    errors.append(f"[11.4] fingerprints/active.json[{fp_idx}] invalid result_id: {frid!r}")
                     continue
                 if frid in fp_map:
-                    errors.append(f"fingerprints/active.json duplicate result_id: {frid}")
+                    errors.append(f"[11.4] fingerprints/active.json duplicate result_id: {frid}")
                     continue
                 if fp.get("acquisition_level") not in ACQ_LEVEL_ENUM:
-                    errors.append(f"fingerprints/active.json[{frid}] invalid acquisition_level: {fp.get('acquisition_level')!r}")
+                    errors.append(f"[11.4] fingerprints/active.json[{frid}] invalid acquisition_level: {fp.get('acquisition_level')!r}")
                 if fp.get("acquisition_state") not in ACQ_STATE_ENUM:
-                    errors.append(f"fingerprints/active.json[{frid}] invalid acquisition_state: {fp.get('acquisition_state')!r}")
+                    errors.append(f"[11.4] fingerprints/active.json[{frid}] invalid acquisition_state: {fp.get('acquisition_state')!r}")
                 fp_map[frid] = fp
     except Exception as exc:
-        errors.append(f"fingerprints/active.json error: {exc}")
+        errors.append(f"[11.4] fingerprints/active.json error: {exc}")
 elif disk_backed_run and active > 0:
-    errors.append("fingerprints/active.json: missing required fingerprints file in disk-backed run (use --standalone only for isolated fixtures)")
+    errors.append("[11.4] fingerprints/active.json: missing required fingerprints file in disk-backed run (use --standalone only for isolated fixtures)")
 
 def _validate_diag_obj(pid_d, d_obj, p_obj):
     if d_obj.get("schema_version") != "1.0":
-        errors.append(f"diagnoses/{pid_d}.json: invalid or missing schema_version")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: invalid or missing schema_version")
     if d_obj.get("problem_id") != pid_d:
-        errors.append(f"diagnoses/{pid_d}.json: problem_id mismatch ({d_obj.get('problem_id')!r})")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: problem_id mismatch ({d_obj.get('problem_id')!r})")
     d_cat = d_obj.get("category")
     if d_cat not in CAT_ENUM:
-        errors.append(f"diagnoses/{pid_d}.json: invalid or missing category {d_cat!r}")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: invalid or missing category {d_cat!r}")
     elif d_cat != p_obj.get("category"):
-        errors.append(f"diagnoses/{pid_d}.json: category ({d_cat}) != triage problem category ({p_obj.get('category')})")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: category ({d_cat}) != triage problem category ({p_obj.get('category')})")
     if d_obj.get("consistency") not in CONS_ENUM:
-        errors.append(f"diagnoses/{pid_d}.json: invalid or missing consistency")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: invalid or missing consistency")
     if d_obj.get("confidence") not in CONF_ENUM:
-        errors.append(f"diagnoses/{pid_d}.json: invalid or missing confidence")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: invalid or missing confidence")
     if d_obj.get("suggested_next_action") not in NEXT_ACTION_ENUM:
-        errors.append(f"diagnoses/{pid_d}.json: invalid or missing suggested_next_action")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: invalid or missing suggested_next_action")
     if not isinstance(d_obj.get("title"), str) or not d_obj["title"].strip():
-        errors.append(f"diagnoses/{pid_d}.json: missing non-empty title")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: missing non-empty title")
     if not isinstance(d_obj.get("symptom"), str) or not d_obj["symptom"].strip():
-        errors.append(f"diagnoses/{pid_d}.json: missing non-empty symptom")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: missing non-empty symptom")
     if "cause" not in d_obj:
-        errors.append(f"diagnoses/{pid_d}.json: missing required key cause")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: missing required key cause")
     elif d_cat == "unknown" and d_obj["cause"] is not None:
-        errors.append(f"diagnoses/{pid_d}.json: category=unknown requires cause=null")
+        errors.append(f"[11.2] diagnoses/{pid_d}.json: category=unknown requires cause=null")
     elif d_cat in CAT_ENUM and d_cat != "unknown" and (not isinstance(d_obj["cause"], str) or not d_obj["cause"].strip()):
-        errors.append(f"diagnoses/{pid_d}.json: category={d_cat} requires non-empty cause")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: category={d_cat} requires non-empty cause")
     for dk in ("inspected_result_ids", "evidence", "code_locations", "patch_hints", "missing_evidence"):
         if not isinstance(d_obj.get(dk), list):
-            errors.append(f"diagnoses/{pid_d}.json: missing or invalid list {dk}")
+            errors.append(f"[11.4] diagnoses/{pid_d}.json: missing or invalid list {dk}")
     if d_cat == "unknown":
         if isinstance(d_obj.get("missing_evidence"), list) and not d_obj["missing_evidence"]:
-            errors.append(f"diagnoses/{pid_d}.json: category=unknown requires non-empty missing_evidence")
+            errors.append(f"[11.2] diagnoses/{pid_d}.json: category=unknown requires non-empty missing_evidence")
     elif d_cat in CAT_ENUM:
         if isinstance(d_obj.get("inspected_result_ids"), list) and not d_obj["inspected_result_ids"]:
-            errors.append(f"diagnoses/{pid_d}.json: category={d_cat} requires non-empty inspected_result_ids")
+            errors.append(f"[11.4] diagnoses/{pid_d}.json: category={d_cat} requires non-empty inspected_result_ids")
         if isinstance(d_obj.get("evidence"), list) and not d_obj["evidence"]:
-            errors.append(f"diagnoses/{pid_d}.json: category={d_cat} requires non-empty evidence")
+            errors.append(f"[11.4] diagnoses/{pid_d}.json: category={d_cat} requires non-empty evidence")
+    if isinstance(d_obj.get("inspected_result_ids"), list):
+        m_d, pr_d, _ = prob_members_map.get(pid_d, ([], [], []))
+        both_d = set(m_d) | set(pr_d)
+        seen_ins = set()
+        for ins_rid in d_obj["inspected_result_ids"]:
+            if not isinstance(ins_rid, str) or not SAFE_ID_RE.fullmatch(ins_rid):
+                errors.append(f"[11.4] diagnoses/{pid_d}.json: invalid inspected_result_id {ins_rid!r}")
+            elif ins_rid in seen_ins:
+                errors.append(f"[11.4] diagnoses/{pid_d}.json: duplicate inspected_result_id {ins_rid}")
+            else:
+                seen_ins.add(ins_rid)
+                if both_d and ins_rid not in both_d:
+                    errors.append(f"[11.4] diagnoses/{pid_d}.json: inspected_result_id {ins_rid} does not belong to {pid_d}")
     if d_obj.get("consistency") == "mixed_problems":
         if not isinstance(d_obj.get("consistency_notes"), str) or not d_obj["consistency_notes"].strip():
-            errors.append(f"diagnoses/{pid_d}.json: mixed_problems requires non-empty consistency_notes")
+            errors.append(f"[11.4] diagnoses/{pid_d}.json: mixed_problems requires non-empty consistency_notes")
         sc_d = d_obj.get("split_candidates")
         if not isinstance(sc_d, list) or len(sc_d) < 2:
-            errors.append(f"diagnoses/{pid_d}.json: mixed_problems requires split_candidates with >=2 items")
+            errors.append(f"[11.4] diagnoses/{pid_d}.json: mixed_problems requires split_candidates with >=2 items")
     if "needs_more_details" in d_obj and not isinstance(d_obj["needs_more_details"], list):
-        errors.append(f"diagnoses/{pid_d}.json: needs_more_details must be a list (not null)")
+        errors.append(f"[11.5] diagnoses/{pid_d}.json: needs_more_details must be a list (not null)")
     if not isinstance(d_obj.get("recommendations"), list) or not d_obj["recommendations"]:
-        errors.append(f"diagnoses/{pid_d}.json: recommendations must be non-empty list")
+        errors.append(f"[11.4] diagnoses/{pid_d}.json: recommendations must be non-empty list")
 
 diag_map = {}
 diag_dir = run_dir_raw / "diagnoses"
 if diag_dir.is_symlink():
-    errors.append("diagnoses directory is a symlink")
+    errors.append("[11.4] diagnoses directory is a symlink")
 else:
     for pid, p in prob_map.items():
         diag_file = diag_dir / f"{pid}.json"
         if diag_file.is_symlink():
-            errors.append(f"diagnoses/{pid}.json is a symlink")
+            errors.append(f"[11.4] diagnoses/{pid}.json is a symlink")
             continue
         if diag_file.exists():
             try:
                 diag_obj = json.loads(safe_read_file(run_dir_raw, f"diagnoses/{pid}.json", MAX_SHARD_BYTES))
                 if not isinstance(diag_obj, dict):
-                    errors.append(f"diagnoses/{pid}.json must be a JSON object")
+                    errors.append(f"[11.4] diagnoses/{pid}.json must be a JSON object")
                 else:
                     _validate_diag_obj(pid, diag_obj, p)
                     diag_map[pid] = diag_obj
             except Exception as exc:
-                errors.append(f"diagnoses/{pid}.json error: {exc}")
+                errors.append(f"[11.4] diagnoses/{pid}.json error: {exc}")
         elif disk_backed_run and p.get("grouping_basis") != "unresolved_remainder":
-            errors.append(f"diagnoses/{pid}.json: missing required diagnosis file in disk-backed run (use --standalone only for isolated fixtures)")
+            errors.append(f"[11.4] diagnoses/{pid}.json: missing required diagnosis file in disk-backed run (use --standalone only for isolated fixtures)")
 
 ev_root_dir = run_dir_raw / "evidence"
 raw_ev_dir = ev_root_dir / "raw"
@@ -4340,11 +4503,11 @@ att_root_dir = ev_root_dir / "attachments"
 shot_root_dir = ev_root_dir / "screenshots"
 raw_dir_ok = not (ev_root_dir.is_symlink() or raw_ev_dir.is_symlink())
 if raw_ev_dir.is_symlink():
-    errors.append("evidence/raw directory is a symlink")
+    errors.append("[11.4] evidence/raw directory is a symlink")
 if att_root_dir.is_symlink():
-    errors.append("evidence/attachments directory is a symlink")
+    errors.append("[11.4] evidence/attachments directory is a symlink")
 if shot_root_dir.is_symlink():
-    errors.append("evidence/screenshots directory is a symlink")
+    errors.append("[11.4] evidence/screenshots directory is a symlink")
 
 def _is_non_app_log_name(anm):
     return bool(
@@ -4568,13 +4731,13 @@ def _load_registered_l3(rid, fp_item=None):
     canon_name = f"{rid}-L3.json"
     canon_file = raw_ev_dir / canon_name
     if canon_file.is_symlink():
-        errors.append(f"evidence/raw/{canon_name} is a symlink")
+        errors.append(f"[11.4] evidence/raw/{canon_name} is a symlink")
         return meta
     if not canon_file.exists():
         for v in range(2, 10):
             vf = raw_ev_dir / f"{rid}-L3-v{v}.json"
             if vf.is_symlink() or vf.exists():
-                errors.append(f"evidence/raw/{rid}-L3-v{v}.json present without required canonical evidence/raw/{canon_name}")
+                errors.append(f"[11.4] evidence/raw/{rid}-L3-v{v}.json present without required canonical evidence/raw/{canon_name}")
                 break
         return meta
     cand_names = [canon_name] + [f"{rid}-L3-v{v}.json" for v in range(2, 10)]
@@ -4595,30 +4758,30 @@ def _load_registered_l3(rid, fp_item=None):
     for cn in cand_names:
         cf = raw_ev_dir / cn
         if cf.is_symlink():
-            errors.append(f"evidence/raw/{cn} is a symlink")
+            errors.append(f"[11.4] evidence/raw/{cn} is a symlink")
             continue
         if not cf.exists():
             continue
         try:
             sn = json.loads(safe_read_file(run_dir_raw, f"evidence/raw/{cn}", MAX_SHARD_BYTES))
         except Exception as exc:
-            errors.append(f"evidence/raw/{cn} error: {exc}")
+            errors.append(f"[11.4] evidence/raw/{cn} error: {exc}")
             continue
         if not isinstance(sn, dict) or str(sn.get("result_id")) != rid:
-            errors.append(f"evidence/raw/{cn}: invalid L3 snapshot or result_id mismatch")
+            errors.append(f"[11.4] evidence/raw/{cn}: invalid L3 snapshot or result_id mismatch")
             continue
         if sn.get("acquisition_level") != "L3":
-            errors.append(f"evidence/raw/{cn}: acquisition_level must be 'L3', got {sn.get('acquisition_level')!r}")
+            errors.append(f"[11.4] evidence/raw/{cn}: acquisition_level must be 'L3', got {sn.get('acquisition_level')!r}")
             continue
         if not isinstance(sn.get("all_attachments"), list):
-            errors.append(f"evidence/raw/{cn}: missing required all_attachments list")
+            errors.append(f"[11.4] evidence/raw/{cn}: missing required all_attachments list")
             continue
         if "has_text_attachments" in sn and type(sn["has_text_attachments"]) is not bool:
-            errors.append(f"evidence/raw/{cn}: has_text_attachments must be boolean")
+            errors.append(f"[11.4] evidence/raw/{cn}: has_text_attachments must be boolean")
         if "empty_l3_details" in sn and type(sn["empty_l3_details"]) is not bool:
-            errors.append(f"evidence/raw/{cn}: empty_l3_details must be boolean")
+            errors.append(f"[11.4] evidence/raw/{cn}: empty_l3_details must be boolean")
         if "requested_level" in sn and sn["requested_level"] is not None and sn["requested_level"] not in ("L1", "L2", "L3"):
-            errors.append(f"evidence/raw/{cn}: invalid requested_level {sn['requested_level']!r}")
+            errors.append(f"[11.4] evidence/raw/{cn}: invalid requested_level {sn['requested_level']!r}")
         if cn == canon_name:
             meta["canonical_snap"] = True
         meta["snaps"].append(sn)
@@ -4633,28 +4796,28 @@ def _load_registered_l3(rid, fp_item=None):
                 extract_by_aid[str(ex_it["attachment_id"])] = ex_it
         for a in sn["all_attachments"]:
             if not isinstance(a, dict):
-                errors.append(f"evidence/raw/{cn}: all_attachments entry must be object")
+                errors.append(f"[11.4] evidence/raw/{cn}: all_attachments entry must be object")
                 continue
             ak = a.get("kind")
             anm = str(a.get("name") or "").strip()
             aaid = str(a.get("attachment_id") or "").strip()
             sv_to = a.get("saved_to")
             if ak not in (TEXT_ATT_KINDS | NON_TEXT_ATT_KINDS):
-                errors.append(f"evidence/raw/{cn}: unknown attachment kind {ak!r} for {anm or aaid}")
+                errors.append(f"[11.4] evidence/raw/{cn}: unknown attachment kind {ak!r} for {anm or aaid}")
                 continue
             if ak == "image":
                 if isinstance(sv_to, str) and sv_to.strip():
                     if not sv_to.startswith(f"evidence/screenshots/{rid}/"):
-                        errors.append(f"evidence/raw/{cn}: image saved_to must be under evidence/screenshots/{rid}/, got {sv_to!r}")
+                        errors.append(f"[11.4] evidence/raw/{cn}: image saved_to must be under evidence/screenshots/{rid}/, got {sv_to!r}")
                     else:
                         try:
                             safe_check_file(run_dir_raw, sv_to, MAX_SHOT_BYTES, check_sensitive=True)
                         except Exception as exc:
-                            errors.append(f"evidence/raw/{cn}: invalid screenshot saved_to {sv_to!r}: {exc}")
+                            errors.append(f"[11.4] evidence/raw/{cn}: invalid screenshot saved_to {sv_to!r}: {exc}")
                 continue
             if ak in NON_TEXT_ATT_KINDS:
                 if isinstance(sv_to, str) and sv_to.strip():
-                    errors.append(f"evidence/raw/{cn}: non-text attachment ({ak}) must not have saved_to {sv_to!r}")
+                    errors.append(f"[11.4] evidence/raw/{cn}: non-text attachment ({ak}) must not have saved_to {sv_to!r}")
                 continue
             is_app_cand = _is_app_log_name_candidate(anm, ak)
             cat_meta = {
@@ -4671,7 +4834,7 @@ def _load_registered_l3(rid, fp_item=None):
                 catalog_by_name.setdefault(anm.lower(), []).append(cat_meta)
             if isinstance(sv_to, str) and sv_to.strip():
                 if not sv_to.startswith(f"evidence/attachments/{rid}/"):
-                    errors.append(f"evidence/raw/{cn}: text saved_to must be under evidence/attachments/{rid}/, got {sv_to!r}")
+                    errors.append(f"[11.4] evidence/raw/{cn}: text saved_to must be under evidence/attachments/{rid}/, got {sv_to!r}")
                 else:
                     registered_by_path[sv_to] = dict(cat_meta, saved_to=sv_to)
                     if cn != canon_name:
@@ -4690,14 +4853,14 @@ def _load_registered_l3(rid, fp_item=None):
         pm_name = f"{rid}-saved-pass-{pass_n}.json"
         pm_file = raw_ev_dir / pm_name
         if pm_file.is_symlink():
-            errors.append(f"evidence/raw/{pm_name} is a symlink")
+            errors.append(f"[11.4] evidence/raw/{pm_name} is a symlink")
             continue
         if not pm_file.exists():
             continue
         try:
             pm = json.loads(safe_read_file(run_dir_raw, f"evidence/raw/{pm_name}", MAX_SHARD_BYTES))
             if not isinstance(pm, dict) or str(pm.get("result_id")) != rid:
-                errors.append(f"evidence/raw/{pm_name}: invalid saved-pass manifest or result_id mismatch")
+                errors.append(f"[11.4] evidence/raw/{pm_name}: invalid saved-pass manifest or result_id mismatch")
                 continue
             for lst_k, p_key in (("saved", "saved_to"), ("skipped_existing", "existing_path")):
                 for entry_p in (pm.get(lst_k) if isinstance(pm.get(lst_k), list) else []):
@@ -4709,7 +4872,7 @@ def _load_registered_l3(rid, fp_item=None):
                     if not isinstance(sv_p, str) or not sv_p.strip():
                         continue
                     if not sv_p.startswith(f"evidence/attachments/{rid}/"):
-                        errors.append(f"evidence/raw/{pm_name}: unsafe attachment path {sv_p!r}")
+                        errors.append(f"[11.4] evidence/raw/{pm_name}: unsafe attachment path {sv_p!r}")
                         continue
                     enm = str(entry_p.get("name") or "").strip()
                     eaid = str(entry_p.get("attachment_id") or "").strip()
@@ -4737,7 +4900,7 @@ def _load_registered_l3(rid, fp_item=None):
                     if rec_name:
                         pass2_saved_names.add(rec_name.lower())
         except Exception as exc:
-            errors.append(f"evidence/raw/{pm_name} error: {exc}")
+            errors.append(f"[11.4] evidence/raw/{pm_name} error: {exc}")
 
     corr_res = _build_corr_res([k for k, _ in op_pairs]) if op_pairs else BASE_CORR_RES
     meta["op_pairs"] = op_pairs
@@ -4748,12 +4911,12 @@ def _load_registered_l3(rid, fp_item=None):
         try:
             _, f_sz = safe_check_file(run_dir_raw, sv_p, MAX_SHARD_BYTES, check_sensitive=True)
             if att_bytes_used + f_sz > MAX_AGGREGATE_ATT_BYTES:
-                errors.append(f"aggregate attachment validation byte cap ({MAX_AGGREGATE_ATT_BYTES}B) exceeded at {sv_p}")
+                errors.append(f"[11.4] aggregate attachment validation byte cap ({MAX_AGGREGATE_ATT_BYTES}B) exceeded at {sv_p}")
                 continue
             txt = safe_read_file(run_dir_raw, sv_p, MAX_SHARD_BYTES, check_sensitive=True)
             att_bytes_used += f_sz
         except Exception as exc:
-            errors.append(f"registered attachment error ({sv_p}): {exc}")
+            errors.append(f"[11.4] registered attachment error ({sv_p}): {exc}")
             continue
         rec_kind = rec["kind"] or _classify_text_kind(txt, corr_res)
         rec_is_ac = rec["is_app_cand"] if rec["is_app_cand"] is not None else _is_app_log_name_candidate(rec["name"], rec_kind)
@@ -4980,47 +5143,47 @@ def _diagnose_att_source_ref(pid_d, rid_d, ev, all_recs, op_pairs, corr_res, *, 
     q = ev.get("quote", "")
     ref_kind, ref_val, lr = _extract_att_ref(sref)
     if ref_kind == "malformed":
-        return f"{pid_d}/{rid_d} ({eid_d}): malformed attachment source_ref {sref!r}; expected 'attachment <exact_name> [· строки N–M]' or 'evidence/attachments/{rid_d}/<file> [· строки N–M]'"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): malformed attachment source_ref {sref!r}; expected 'attachment <exact_name> [· строки N–M]' or 'evidence/attachments/{rid_d}/<file> [· строки N–M]'"
     quote_hits = [r for r in all_recs if quote_in_source(q, r["text"])]
     if ref_kind == "none":
         if MALFORMED_ATT_REF_RE.search(sref):
-            return f"{pid_d}/{rid_d} ({eid_d}): malformed attachment source_ref {sref!r}; expected 'attachment <exact_name> [· строки N–M]' or 'evidence/attachments/{rid_d}/<file> [· строки N–M]'"
+            return f"[11.6] {pid_d}/{rid_d} ({eid_d}): malformed attachment source_ref {sref!r}; expected 'attachment <exact_name> [· строки N–M]' or 'evidence/attachments/{rid_d}/<file> [· строки N–M]'"
         hinted = [r for r in quote_hits if _sref_hints_attachment(sref, r, already_bound, has_rel_logs)]
         if hinted:
             hit = hinted[0]
-            return f"{pid_d}/{rid_d} ({eid_d}): invalid attachment source_ref format {sref!r} — quote matches registered attachment {hit['name']!r} ({hit['saved_to']}); use canonical 'attachment {hit['name']} · строки ...' or '{hit['saved_to']}'"
+            return f"[11.6] {pid_d}/{rid_d} ({eid_d}): invalid attachment source_ref format {sref!r} — quote matches registered attachment {hit['name']!r} ({hit['saved_to']}); use canonical 'attachment {hit['name']} · строки ...' or '{hit['saved_to']}'"
         return None
     name_hits = [r for r in all_recs if _ref_matches_record(ref_kind, ref_val, r)]
     if not name_hits:
         reg_list = ", ".join(r["name"] for r in all_recs[:5]) or "none"
-        return f"{pid_d}/{rid_d} ({eid_d}): attachment source_ref {sref!r} references unregistered attachment {ref_val!r} for {rid_d} (registered: {reg_list})"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): attachment source_ref {sref!r} references unregistered attachment {ref_val!r} for {rid_d} (registered: {reg_list})"
     matched_with_quote = [r for r in name_hits if quote_in_source(q, r["text"])]
     if not matched_with_quote:
         if quote_hits:
-            return f"{pid_d}/{rid_d} ({eid_d}): source_ref {sref!r} points to {name_hits[0]['name']!r}, but quote was found only in {quote_hits[0]['name']!r} (cross-file mismatch)"
-        return f"{pid_d}/{rid_d} ({eid_d}): quote not found verbatim in referenced attachment {name_hits[0]['name']!r} ({name_hits[0]['saved_to']})"
+            return f"[11.6] {pid_d}/{rid_d} ({eid_d}): source_ref {sref!r} points to {name_hits[0]['name']!r}, but quote was found only in {quote_hits[0]['name']!r} (cross-file mismatch)"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): quote not found verbatim in referenced attachment {name_hits[0]['name']!r} ({name_hits[0]['saved_to']})"
     in_bounds = [r for r in matched_with_quote if _line_range_ok(lr, r)]
     if not in_bounds:
         r0 = matched_with_quote[0]
-        return f"{pid_d}/{rid_d} ({eid_d}): source_ref {sref!r} has invalid line range {lr[0]}-{lr[1]} for {r0['name']!r} (valid 1..{r0['total_lines']})"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): source_ref {sref!r} has invalid line range {lr[0]}-{lr[1]} for {r0['name']!r} (valid 1..{r0['total_lines']})"
     in_slice = [(r, _cited_line_indices(q, r, lr)) for r in in_bounds]
     in_slice = [(r, idxs) for r, idxs in in_slice if idxs]
     if not in_slice:
         r0 = in_bounds[0]
         if lr is not None:
-            return f"{pid_d}/{rid_d} ({eid_d}): quote not found within cited lines {lr[0]}-{lr[1]} of {r0['name']!r}"
-        return f"{pid_d}/{rid_d} ({eid_d}): quote not found verbatim in referenced attachment {r0['name']!r} ({r0['saved_to']})"
+            return f"[11.6] {pid_d}/{rid_d} ({eid_d}): quote not found within cited lines {lr[0]}-{lr[1]} of {r0['name']!r}"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): quote not found verbatim in referenced attachment {r0['name']!r} ({r0['saved_to']})"
     valid_op = [r for r, idxs in in_slice if r["is_valid_app_log_target"] and (not r["op_unmatched"]) and _lines_match_operation(r, idxs, q, op_pairs, corr_res)]
     if valid_op:
         return None
     unmatched_bound = [r for r, _ in in_slice if r["op_unmatched"]]
     if unmatched_bound:
-        return f"{pid_d}/{rid_d} ({eid_d}): source_type='application_log' references shared attachment {unmatched_bound[0]['name']!r} with operation_matched=false (do not quote foreign operations)"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): source_type='application_log' references shared attachment {unmatched_bound[0]['name']!r} with operation_matched=false (do not quote foreign operations)"
     foreign_op = [r for r, idxs in in_slice if r["is_valid_app_log_target"] and not _lines_match_operation(r, idxs, q, op_pairs, corr_res)]
     if foreign_op:
-        return f"{pid_d}/{rid_d} ({eid_d}): source_type='application_log' cites foreign or uncorrelated operation in multi-operation attachment {foreign_op[0]['name']!r}"
+        return f"[11.6] {pid_d}/{rid_d} ({eid_d}): source_type='application_log' cites foreign or uncorrelated operation in multi-operation attachment {foreign_op[0]['name']!r}"
     non_app = in_slice[0][0]
-    return f"{pid_d}/{rid_d} ({eid_d}): source_type='application_log' references non-application-log attachment {non_app['name']!r}; use testops_log/http_exchange or omit application_log when no failing-service log is attached"
+    return f"[11.6] {pid_d}/{rid_d} ({eid_d}): source_type='application_log' references non-application-log attachment {non_app['name']!r}; use testops_log/http_exchange or omit application_log when no failing-service log is attached"
 
 required_limitations = []
 required_warnings = []
@@ -5035,21 +5198,21 @@ for pid, p in prob_map.items():
     if gb_p == "unresolved_remainder":
         ur_errs = []
         if cat_p != "unknown":
-            ur_errs.append(f"{pid}: unresolved_remainder requires category='unknown', got {cat_p!r}")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires category='unknown', got {cat_p!r}")
         if p.get("consistency") != "insufficient_evidence":
-            ur_errs.append(f"{pid}: unresolved_remainder requires consistency='insufficient_evidence'")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires consistency='insufficient_evidence'")
         if p.get("cause") is not None:
-            ur_errs.append(f"{pid}: unresolved_remainder requires cause=null")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires cause=null")
         if p.get("confidence") != "low":
-            ur_errs.append(f"{pid}: unresolved_remainder requires confidence='low'")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires confidence='low'")
         if p.get("evidence_ids"):
-            ur_errs.append(f"{pid}: unresolved_remainder requires empty evidence_ids")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires empty evidence_ids")
         if not p.get("missing_evidence"):
-            ur_errs.append(f"{pid}: unresolved_remainder requires non-empty missing_evidence")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires non-empty missing_evidence")
         if p.get("app_logs_status") != "not_needed":
-            ur_errs.append(f"{pid}: unresolved_remainder requires app_logs_status='not_needed', got {p.get('app_logs_status')!r}")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires app_logs_status='not_needed', got {p.get('app_logs_status')!r}")
         if diag_obj is not None:
-            ur_errs.append(f"{pid}: unresolved_remainder cannot coexist with diagnoses/{pid}.json")
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder cannot coexist with diagnoses/{pid}.json")
         errors.extend(ur_errs)
         required_limitations.append((pid, None, "unresolved_remainder"))
         if not ur_errs:
@@ -5059,44 +5222,44 @@ for pid, p in prob_map.items():
     if isinstance(diag_obj, dict) and diag_obj.get("needs_more_details") is not None:
         nmd = diag_obj["needs_more_details"]
         if not isinstance(nmd, list):
-            errors.append(f"diagnoses/{pid}.json: needs_more_details must be a list")
+            errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details must be a list")
         else:
             for n_idx, req in enumerate(nmd):
                 if not isinstance(req, dict):
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] must be an object")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] must be an object")
                     continue
                 extra_n = set(req) - {"result_id", "requested_level", "reason"}
                 if extra_n:
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] has unexpected keys {sorted(extra_n)}")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] has unexpected keys {sorted(extra_n)}")
                 req_rid = req.get("result_id")
                 req_lvl = req.get("requested_level")
                 req_rsn = req.get("reason")
                 if not isinstance(req_rid, str) or not SAFE_ID_RE.fullmatch(req_rid):
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] invalid result_id {req_rid!r}")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] invalid result_id {req_rid!r}")
                     continue
                 if req_rid not in both_p:
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] references foreign result_id {req_rid}")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] references foreign result_id {req_rid}")
                 if req_lvl not in ("L1", "L2", "L3"):
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] invalid requested_level {req_lvl!r}")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] invalid requested_level {req_lvl!r}")
                     continue
                 if not isinstance(req_rsn, str) or not req_rsn.strip():
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] requires non-empty reason")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] requires non-empty reason")
                 elif req_lvl == "L3" and not ATTACHMENT_HINT_RE.search(req_rsn):
-                    errors.append(f"diagnoses/{pid}.json: needs_more_details[{n_idx}] L3 reason must name or identify the target log/attachment")
+                    errors.append(f"[11.5] diagnoses/{pid}.json: needs_more_details[{n_idx}] L3 reason must name or identify the target log/attachment (e.g., '*.log'/'*.txt'/'*.json', glob '*mask*', ID like 'TR_42', or 'log'/'attachment'/'лог'/'вложение')")
                 if req_lvl == "L3":
                     diag_req_l3_rids.add(req_rid)
                 if fp_loaded:
                     fp_req = fp_map.get(req_rid)
                     if fp_req is None:
-                        errors.append(f"{pid}: needs_more_details result_id {req_rid} missing from fingerprints/active.json")
+                        errors.append(f"[11.4] {pid}: needs_more_details result_id {req_rid} missing from fingerprints/active.json")
                         continue
                     st_r = fp_req.get("acquisition_state")
                     if st_r == "skipped_unsafe" and has_prot is True:
-                        errors.append(f"{pid}/{req_rid}: acquisition_state='skipped_unsafe' contradicts manifest.capabilities (L3 protection is enabled)")
+                        errors.append(f"[11.3] {pid}/{req_rid}: acquisition_state='skipped_unsafe' contradicts manifest.capabilities (L3 protection is enabled)")
                     if st_r in L3_REFUSAL_STATES:
                         required_limitations.append((pid, req_rid, st_r))
                     else:
-                        errors.append(f"{pid}: pending needs_more_details ({req_lvl}) for {req_rid} remains unresolved without permitted refusal (skipped_budget/skipped_unsafe); got state={st_r!r}")
+                        errors.append(f"[11.5] {pid}: pending needs_more_details ({req_lvl}) for {req_rid} remains unresolved without permitted refusal (skipped_budget/skipped_unsafe); got state={st_r!r}")
                 else:
                     required_limitations.append((pid, req_rid, "skipped_budget"))
 
@@ -5120,14 +5283,14 @@ for pid, p in prob_map.items():
         for rid in check_ids:
             fp_it = fp_map.get(rid)
             if fp_it is None:
-                errors.append(f"{pid}: representative {rid} missing from fingerprints/active.json")
+                errors.append(f"[11.4] {pid}: representative {rid} missing from fingerprints/active.json")
                 continue
             lvl = fp_it.get("acquisition_level")
             st = fp_it.get("acquisition_state")
             if st == "skipped_unsafe" and has_prot is True:
-                errors.append(f"{pid}/{rid}: acquisition_state='skipped_unsafe' contradicts manifest.capabilities (L3 protection is enabled)")
+                errors.append(f"[11.3] {pid}/{rid}: acquisition_state='skipped_unsafe' contradicts manifest.capabilities (L3 protection is enabled)")
             if lvl == "L3" and st not in L3_REFUSAL_STATES and l3_capable is False:
-                errors.append(f"{pid}/{rid}: acquisition_level='L3' (state={st}) contradicts manifest.capabilities (has_prot={has_prot}, expand_supported={expand_supported})")
+                errors.append(f"[11.3] {pid}/{rid}: acquisition_level='L3' (state={st}) contradicts manifest.capabilities (has_prot={has_prot}, expand_supported={expand_supported})")
             if st in L3_REFUSAL_STATES:
                 required_limitations.append((pid, rid, st))
             elif st in TECH_FAIL_STATES:
@@ -5141,20 +5304,20 @@ for pid, p in prob_map.items():
                     pass
                 elif st == "unavailable":
                     if lvl != "L3" and expand_explicitly_unsupported is not True:
-                        errors.append(f"{pid}/{rid}: 'unavailable' at {lvl} cannot bypass mandatory L3 without expand_param=null/unavailable MCP; run L3 or record skipped_budget/skipped_unsafe")
+                        errors.append(f"[11.3] {pid}/{rid}: 'unavailable' at {lvl} cannot bypass mandatory L3 without expand_param=null/unavailable MCP; run L3 or record skipped_budget/skipped_unsafe")
                 elif st == "spilled_inaccessible":
                     if lvl != "L3" or l3_capable is False:
-                        errors.append(f"{pid}/{rid}: 'spilled_inaccessible' at {lvl} cannot bypass mandatory L3; run L3 or record skipped_budget/skipped_unsafe")
+                        errors.append(f"[11.3] {pid}/{rid}: 'spilled_inaccessible' at {lvl} cannot bypass mandatory L3; run L3 or record skipped_budget/skipped_unsafe")
                 elif lvl != "L3":
                     if l3_capable is True:
-                        errors.append(f"{pid}: mandatory L3 required for {rid} (category={cat_p}, level={lvl}, state={st}); run L3 or record skipped_budget")
+                        errors.append(f"[11.3] {pid}: mandatory L3 required for {rid} (category={cat_p}, level={lvl}, state={st}); run L3 or record skipped_budget")
                     else:
-                        errors.append(f"{pid}: mandatory L3 at {lvl} for {rid} requires permitted refusal state (skipped_unsafe/skipped_budget), got {st!r}")
+                        errors.append(f"[11.3] {pid}: mandatory L3 at {lvl} for {rid} requires permitted refusal state (skipped_unsafe/skipped_budget), got {st!r}")
 
             if lvl == "L3" and st not in (L3_REFUSAL_STATES | TECH_FAIL_STATES):
                 a_meta = _load_registered_l3(rid, fp_it)
                 if disk_backed_run and not a_meta["canonical_snap"]:
-                    errors.append(f"{pid}/{rid}: acquisition_level='L3' requires canonical evidence/raw/{rid}-L3.json in disk-backed run")
+                    errors.append(f"[11.4] {pid}/{rid}: acquisition_level='L3' requires canonical evidence/raw/{rid}-L3.json in disk-backed run")
                 diag_app_logs = [r for r in a_meta["app_log_records"] if (not r["op_unmatched"]) and r["has_diag"]]
                 def _unbacked_is_diag(u):
                     if u.get("cat_has_diag") is True:
@@ -5205,14 +5368,14 @@ for pid, p in prob_map.items():
                             and (LOG_MISS_RE.search(re.sub(r"\s+", " ", m)) or MISSING_LOG_DOC_RE.search(re.sub(r"\s+", " ", m)))
                             for m in me_p
                         ):
-                            errors.append(f"{pid}/{rid}: operation_log_status='missing' with attached application log(s) requires missing_evidence documenting the absent failing-service log/operation")
+                            errors.append(f"[11.6] {pid}/{rid}: operation_log_status='missing' with attached application log(s) requires missing_evidence documenting the absent failing-service log/operation (mention a log/journal/file e.g. 'лог'/'log'/'*.log' and absence e.g. 'не приложен'/'отсутствует'/'не сохранены'/'missing'/'no_match')")
                 else:
                     if relevant_app_logs and not rep_has_bound_log and not ref_diag_errs:
                         rel_names = ", ".join(r["name"] for r in relevant_app_logs[:4])
-                        errors.append(f"{pid}/{rid}: attached TestOps application log(s) at L3 ({rel_names}) require source_type='application_log' evidence verbatim-bound to a registered saved attachment of {rid} (matching relevant log, or operation_log_status='missing' if the failing service's log is absent)")
+                        errors.append(f"[11.6] {pid}/{rid}: attached TestOps application log(s) at L3 ({rel_names}) require source_type='application_log' evidence verbatim-bound to a registered saved attachment of {rid} (matching relevant log, or operation_log_status='missing' if the failing service's log is absent)")
                     elif relevant_unbacked and not rep_has_bound_log:
                         ub_names = ", ".join(u["name"] or u["aid"] for u in relevant_unbacked[:4])
-                        errors.append(f"{pid}/{rid}: L3 snapshot lists application log attachment(s) without saved file on disk ({ub_names}; save via Recipe 2 or --save-attachments)")
+                        errors.append(f"[11.6] {pid}/{rid}: L3 snapshot lists application log attachment(s) without saved file on disk ({ub_names}; save via Recipe 2 or --save-attachments)")
                 a_meta["all_text_records"].clear()
                 a_meta["app_log_records"].clear()
                 a_meta["valid_app_log_targets"].clear()
@@ -5224,7 +5387,7 @@ for item_l in required_limitations:
 if seen_req_lims:
     if cov.get("details") == "complete":
         summary_inc = ", ".join(f"{p}/{r or '-'}:{s}" for p, r, s in seen_req_lims[:5])
-        errors.append(f"coverage.details cannot be 'complete' with skipped/incomplete details: {summary_inc}")
+        errors.append(f"[11.7] coverage.details cannot be 'complete' with skipped/incomplete details: {summary_inc}")
     lims = cov.get("limitations") if isinstance(cov.get("limitations"), list) else []
     all_req_rids = {r for _, r, _ in seen_req_lims if r}
     used_lim_idxs = set()
@@ -5244,15 +5407,22 @@ if seen_req_lims:
                 continue
             if other_rids and any(_tok_in(orid, ln) for orid in other_rids):
                 continue
-            if _has_state_reason(ln, st_l, need_toks):
+            if _has_nonempty_reason(ln, need_toks):
                 matched_idx = idx_l
                 matched_norm = ln_norm
                 break
         if matched_idx is None:
-            errors.append(f"coverage.limitations missing distinct specific entry for {pid_l} (result={rid_l or '-'}, state={st_l}) with substantive reason")
+            rid_hint = f"'{rid_l}', " if rid_l else ""
+            errors.append(f"[11.7] coverage.limitations missing distinct entry for {pid_l} (result={rid_l or '-'}, state={st_l}): expected a separate line containing '{pid_l}', {rid_hint}'{st_l}' and a non-empty reason (≥4 alnum chars, ≥3 distinct after stripping IDs/state)")
         else:
             used_lim_idxs.add(matched_idx)
             used_lim_norms.add(matched_norm)
+
+if cov.get("diagnosis") == "complete" and (
+    (type(cov.get("provisional_count")) is int and cov["provisional_count"] > 0)
+    or any(p.get("grouping_basis") == "unresolved_remainder" for p in prob_map.values())
+):
+    errors.append("[11.7] coverage.diagnosis cannot be 'complete' with provisional or unresolved_remainder assignments")
 
 if required_warnings and isinstance(manifest_obj, dict):
     m_warns = manifest_obj.get("warnings") if isinstance(manifest_obj.get("warnings"), list) else []
@@ -5273,7 +5443,7 @@ if required_warnings and isinstance(manifest_obj, dict):
             None,
         )
         if matched_w_idx is None:
-            errors.append(f"manifest.warnings missing distinct technical failure entry for {pid_w}/{rid_w} ({st_w})")
+            errors.append(f"[11.3] manifest.warnings missing distinct technical failure entry for {pid_w}/{rid_w} ({st_w})")
         else:
             used_warn_idxs.add(matched_w_idx)
 
@@ -5299,13 +5469,137 @@ for eid, ev in ev_map.items():
             quote_errors = True
             continue
         try:
-            snap = json.loads(safe_read_file(run_dir_raw, snap_rel, MAX_SHARD_BYTES))
-            if snap.get("evidence_id") != eid or snap.get("result_id") != ev_rid or snap.get("source_ref") != ev_ref:
+            snap = json.loads(safe_read_file(run_dir_raw, snap_rel, MAX_EVIDENCE_SNAP_BYTES))
+            if not isinstance(snap, dict) or set(snap.keys()) != {"evidence_id", "result_id", "source_ref", "source_text"}:
+                errors.append(f"{eid}: snapshot {snap_rel} must be a 4-key object (evidence_id, result_id, source_ref, source_text)")
+                quote_errors = True
+            elif snap.get("evidence_id") != eid or snap.get("result_id") != ev_rid or snap.get("source_ref") != ev_ref or not isinstance(snap.get("source_text"), str):
                 errors.append(f"{eid}: snapshot identity/provenance mismatch in {snap_rel}")
                 quote_errors = True
             elif not quote_in_source(ev["quote"], snap.get("source_text", "")):
                 errors.append(f"{eid}: quote not found in {snap_rel}")
                 quote_errors = True
+            elif ev.get("source_type") == "autotest_code":
+                rel_code_p, code_lr = extract_code_ref(ev_ref)
+                if not rel_code_p:
+                    errors.append(f"{eid}: invalid autotest_code source_ref {ev_ref!r}")
+                    quote_errors = True
+                else:
+                    try:
+                        repo_txt = safe_read_file(repo_raw, rel_code_p, MAX_SOURCE_BYTES, check_sensitive=True)
+                        scoped_repo = repo_txt
+                        if code_lr is not None:
+                            r_lines = repo_txt.splitlines()
+                            if code_lr[0] < 1 or code_lr[1] < code_lr[0] or code_lr[1] > len(r_lines):
+                                errors.append(f"{eid}: autotest_code line range {code_lr[0]}-{code_lr[1]} out of bounds for {rel_code_p!r} (max {len(r_lines)})")
+                                quote_errors = True
+                                continue
+                            scoped_repo = "\n".join(r_lines[code_lr[0] - 1 : code_lr[1]])
+                        unred_lit = re.sub(r"\[REDACTED\]|\.\.\.|…", "", ev["quote"])
+                        if sum(ch.isalnum() for ch in unred_lit) < 8:
+                            errors.append(f"{eid}: autotest_code quote lacks >=8 unredacted literal alnum chars")
+                            quote_errors = True
+                        else:
+                            q_check = ev["quote"].replace("[REDACTED]", "...") if "[REDACTED]" in ev["quote"] else ev["quote"]
+                            if not quote_in_source(q_check, scoped_repo):
+                                errors.append(f"{eid}: autotest_code quote not found in repo file {rel_code_p!r}" + (f" lines {code_lr[0]}-{code_lr[1]}" if code_lr else ""))
+                                quote_errors = True
+                            else:
+                                quotes_verified += 1
+                                verified_eids.add(eid)
+                    except Exception as exc:
+                        errors.append(f"{eid}: autotest_code repo provenance error ({rel_code_p}): {exc}")
+                        quote_errors = True
+            elif ev.get("source_type") in ("status_message", "stack_trace", "step_error"):
+                ev_st = ev.get("source_type")
+                ref_s = ev_ref.strip()
+                ref_l = ref_s.lower()
+                if CONTRADICTORY_RAW_REF_RE.search(ref_s):
+                    errors.append(f"{eid}: contradictory source_ref {ev_ref!r} for source_type={ev_st!r}")
+                    quote_errors = True
+                elif (ev_st == "status_message" and ("statusdetails.trace" in ref_l or "failed_step_trace" in ref_l)) or (ev_st == "stack_trace" and ("statusdetails.message" in ref_l or "failed_step_message" in ref_l)):
+                    errors.append(f"{eid}: contradictory field reference {ev_ref!r} for source_type={ev_st!r}")
+                    quote_errors = True
+                else:
+                    m_rf = EXPLICIT_RAW_FILE_RE.search(ref_s)
+                    lvls_in_ref = {lv.upper() for lv in EXPLICIT_LVL_RE.findall(ref_s)}
+                    if len(lvls_in_ref) > 1:
+                        errors.append(f"{eid}: contradictory acquisition levels {sorted(lvls_in_ref)} in source_ref {ev_ref!r}")
+                        quote_errors = True
+                        continue
+                    def _raw_fields_for(st_k, rl):
+                        if "failed_step_message" in rl:
+                            return (("failed_step_message",), False)
+                        if "failed_step_trace" in rl:
+                            return (("failed_step_trace",), False)
+                        if "secondary_failures" in rl:
+                            return ((), st_k == "step_error")
+                        if "statusdetails.message" in rl:
+                            return (("message",), False)
+                        if "statusdetails.trace" in rl:
+                            return (("trace",), False)
+                        if st_k == "status_message":
+                            return (("message", "failed_step_message") if "step" in rl else ("message",), False)
+                        if st_k == "stack_trace":
+                            return (("trace", "failed_step_trace"), False)
+                        allow_s = not any(k in rl for k in ("statusdetails", "failed_step_message", "failed_step_trace"))
+                        return (("failed_step_message", "failed_step_trace", "failed_step") + (("message", "trace") if "statusdetails" in rl else ()), allow_s)
+                    def _quote_in_raw_obj(robj, st_k, rl, q_val):
+                        flds, a_sec = _raw_fields_for(st_k, rl)
+                        for fk in flds:
+                            v = robj.get(fk)
+                            if isinstance(v, str) and quote_in_source(q_val, v):
+                                return True
+                        if a_sec:
+                            for sf in (robj.get("secondary_failures") if isinstance(robj.get("secondary_failures"), list) else []):
+                                if isinstance(sf, dict) and isinstance(sf.get("summary"), str) and quote_in_source(q_val, sf["summary"]):
+                                    return True
+                        return False
+                    if m_rf:
+                        raw_rel = m_rf.group(1)
+                        try:
+                            raw_obj = json.loads(safe_read_file(run_dir_raw, raw_rel, MAX_SHARD_BYTES))
+                            if not isinstance(raw_obj, dict) or str(raw_obj.get("result_id")) != ev_rid:
+                                errors.append(f"{eid}: referenced raw file {raw_rel!r} result_id mismatch")
+                                quote_errors = True
+                            elif lvls_in_ref and str(raw_obj.get("acquisition_level") or "").upper() not in lvls_in_ref:
+                                errors.append(f"{eid}: referenced raw file {raw_rel!r} acquisition_level contradicts {sorted(lvls_in_ref)}")
+                                quote_errors = True
+                            elif not _quote_in_raw_obj(raw_obj, ev_st, ref_l, ev["quote"]):
+                                errors.append(f"{eid}: quote not found in allowed fields of referenced raw file {raw_rel!r}")
+                                quote_errors = True
+                            else:
+                                quotes_verified += 1
+                                verified_eids.add(eid)
+                        except Exception as exc:
+                            errors.append(f"{eid}: referenced raw file error ({raw_rel}): {exc}")
+                            quote_errors = True
+                    elif lvls_in_ref and raw_dir_ok and raw_ev_dir.is_dir():
+                        req_lvl = next(iter(lvls_in_ref))
+                        cands_l = [f"{ev_rid}-{req_lvl}.json"] + [f"{ev_rid}-{req_lvl}-v{v}.json" for v in range(2, 10)]
+                        existing_l = [cn for cn in cands_l if (raw_ev_dir / cn).exists() and not (raw_ev_dir / cn).is_symlink()]
+                        if not existing_l:
+                            errors.append(f"{eid}: source_ref {ev_ref!r} cites {req_lvl} but no evidence/raw/{ev_rid}-{req_lvl}*.json exists")
+                            quote_errors = True
+                        else:
+                            matched_l = False
+                            for cn in existing_l:
+                                try:
+                                    robj = json.loads(safe_read_file(run_dir_raw, f"evidence/raw/{cn}", MAX_SHARD_BYTES))
+                                    if isinstance(robj, dict) and str(robj.get("result_id")) == ev_rid and str(robj.get("acquisition_level") or req_lvl).upper() == req_lvl and _quote_in_raw_obj(robj, ev_st, ref_l, ev["quote"]):
+                                        matched_l = True
+                                        break
+                                except Exception:
+                                    pass
+                            if not matched_l:
+                                errors.append(f"{eid}: quote not found in allowed fields of {req_lvl} raw snapshot for {ev_rid}")
+                                quote_errors = True
+                            else:
+                                quotes_verified += 1
+                                verified_eids.add(eid)
+                    else:
+                        quotes_verified += 1
+                        verified_eids.add(eid)
             else:
                 quotes_verified += 1
                 verified_eids.add(eid)
@@ -5468,3 +5762,1715 @@ print(json.dumps({"total_active": len(fps), "bucket_count": len(out_buckets), "b
 ```
 
 **Fallback без Python:** группируй падения батчами по 10–20 записей по таблице hard gates из [`../../alla-cluster/references/clustering-rubric.md`](../../alla-cluster/references/clustering-rubric.md) и проверяй, что ни один `result_id` не потерян и не продублирован.
+
+---
+
+## Рецепт 5: Детерминированная сборка канонического `triage-result.json`, `evidence/<EID>.json` и шардов (`alla-triage`)
+
+**Аргументы:** `<run_dir> [repo_root] [--base-url <https://host[:port]>] [--shard-threshold <N>] [--limitation <text> ...] [--limitations-file <rel_json_in_run_dir>] [--details-status <complete|partial|unavailable>] [--diagnosis-status <complete|partial|unavailable>]` *(по умолчанию `shard_threshold=100`; требует в `<run_dir>` файлы `manifest.json`, `inventory/summary.json`, `fingerprints/active.json` при `active_failures > 0`, активные `problems/P*.json`, `diagnoses/P*.json` для всех не-`unresolved_remainder` групп и опциональный `related-groups.json`)*
+**Когда полезен:** Шаг 6 в профилях `workspace`/`isolated` — детерминированно собирает канонический `triage-result.json` (или канонические байт-ограниченные `shards/` при `active_failures > shard_threshold`), исключает `manifest.retired_problem_ids`, переназначает воркер-локальные `P<NNN>-E<NN>` в глобальные `E001`, `E002`, … с дедупликацией по каноническому ключу `(result_id, source_ref, quote)` (падает при конфликте `source_type`), подставляет глобальные ID во все три места (`problems[].evidence_ids`, `code_locations[].evidence_ids`, `patch_hints[].rationale_evidence_ids`), редактирует секреты и строго по `source_type`/`source_ref` генерирует компактные `evidence/<EID>.json` (без перекрёстного подбора из чужих источников; скриншоты/внешние логи без предсохранённого снимка выводит в `unresolved_evidence_snapshots`), строит URL только от явного `--base-url`, заполняет `results[]`, `passed_after_retry[]` и `muted_failures[]` из `inventory/summary.json`, сворачивает `app_logs_calls` → `app_logs_status`, и вычисляет `coverage` и `validation.acquisition` (ставя `structure`/`membership`/`code_locations`/`evidence_quotes` в `"not_checked"` до запуска Рецепта 3).
+
+```python
+import datetime, json, os, pathlib, re, stat, sys
+
+MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_FP_BYTES = 20 * 1024 * 1024
+MAX_SHARD_JSON_BYTES = 8 * 1024 * 1024
+MAX_EVIDENCE_SNAP_BYTES = 256 * 1024
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_CODE_SNAP_CHARS = 8192
+MAX_GENERAL_SNAP_CHARS = 131072
+SHARD_CHUNK_SIZE = 100
+SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+PROBLEM_ID_RE = re.compile(r"^P[0-9]{3,}$")
+RG_ID_RE = re.compile(r"^RG[0-9]{3,}$")
+ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d{1,5})?$")
+URL_ORIGIN_RE = re.compile(r"^(https?://[A-Za-z0-9.-]+(?::\d{1,5})?)(?:/|$)")
+SENSITIVE_NAME_RE = re.compile(r"(?i)(^\.env(\.|$)|\.pem$|\.key$|id_rsa|secret|credential)")
+APP_LOGS_ORDER = ("ambiguous", "denied", "invalid_response", "error", "unavailable", "unconfigured", "no_match", "not_needed")
+INCOMPLETE_REP_STATES = frozenset({"skipped_budget", "skipped_unsafe", "unavailable", "spilled_inaccessible", "truncated"})
+COMP_RANK = {"unavailable": 0, "partial": 1, "complete": 2}
+SOURCE_TYPES = frozenset({"status_message", "stack_trace", "step_error", "testops_log", "http_exchange", "screenshot_visible_text", "application_log", "autotest_code"})
+CORR_RANK = {"exact": 3, "transitive": 2, "time_window": 1, "not_applicable": 0}
+CAT_ENUM = frozenset({"test", "application", "environment", "data", "unknown"})
+CONS_ENUM = frozenset({"consistent", "mixed_problems", "insufficient_evidence"})
+CONF_ENUM = frozenset({"high", "medium", "low"})
+GROUPING_ENUM = frozenset({"matching_operation_errors", "matching_exception_and_step", "matching_code_defect", "symptom_only", "singleton", "unresolved_remainder"})
+NEXT_ACTION_ENUM = frozenset({"fix_autotest", "investigate_application_bug", "check_environment", "check_test_data", "collect_more_evidence"})
+PATCH_TARGET_ENUM = frozenset({"autotest", "application", "environment", "test_data"})
+CODE_ROLE_ENUM = frozenset({"assertion_site", "defect_site", "locator_definition", "request_construction", "fixture_setup", "wait_logic", "helper"})
+FAIL_STATUS_ENUM = frozenset({"failed", "broken"})
+LINE_RANGE_SPEC_RE = re.compile(r"(?i)^(?:строк[аи]|стр\.?|lines?)\s+(\d{1,9})(?:\s*[-–]\s*(\d{1,9}))?$")
+LIM_WRAPPER_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-zА-Яа-яЁё0-9_])(?:"
+    r"result_id|problem_id|results?|problems?|state|status|reason|for|rid|pid|id"
+    r"|результат(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
+    r"|проблем(?:а|ы|е|у|ой)?"
+    r"|статус(?:а|у|ом|е)?"
+    r"|причин(?:а|ы|е|у|ой)?"
+    r"|для"
+    r")(?![A-Za-zА-Яа-яЁё0-9_])"
+)
+BARE_REF_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:P[0-9]{3,}|RG[0-9]{3,}|E[0-9]{2,})(?![A-Za-z0-9_-])")
+CONTRADICTORY_RAW_REF_RE = re.compile(r"(?i)^(?:attachment\b|вложение\b|evidence/attachments/|screenshot\b|скриншот\b|loki\b|kibana\b|opensearch\b)")
+EXPLICIT_RAW_FILE_RE = re.compile(r"(evidence/raw/[A-Za-z0-9_.-]+\.json)")
+EXPLICIT_LVL_RE = re.compile(r"(?<![A-Za-z0-9_])(L[0-3])(?![A-Za-z0-9_])", re.I)
+def _redact_keep_nl(m):
+    return "[REDACTED]" + ("\n" * m.group(0).count("\n"))
+
+def _redact_xml_keep_nl(m):
+    return m.group(1) + "[REDACTED]" + ("\n" * m.group(2).count("\n")) + m.group(3)
+
+YAML_BLOCK_RE = re.compile(r"^[|>][+-]?\d*[+-]?$")
+SECRET_RES = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), _redact_keep_nl),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), _redact_keep_nl),
+    (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]+\Z"), r"\1[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://[^/\s:@]*:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
+    (re.compile(r"(?i)(<[A-Za-z0-9_.:-]*(?:password|passwd|secret|token|api[-_]?key|credential)[A-Za-z0-9_.-]*>)([\s\S]{1,4096}?)(</[A-Za-z0-9_.:-]+>)"), _redact_xml_keep_nl),
+)
+KV_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:"
+    r"(authorization|proxy-authorization|set-cookie|cookie)(?![A-Za-z0-9_-])(?:\\{0,8}[\"'])?[ \t]*[:=][ \t]*"
+    r"|((?:password|passwd|secret|credentials?|private[-_]?key|api[-_]?key|token)[A-Za-z0-9_-]{0,32}"
+    r"|(?<![A-Za-z0-9])auth(?:[-_]?(?:header|value|data|key|secret|token|pass(?:word)?|cred(?:ential)?s?))?)"
+    r"(?![A-Za-z0-9_-])(?:\\{0,8}[\"'])?(?:[ \t]*:[ \t]*[A-Za-z0-9_.<>\[\]?]+(?:[ \t]*\|[ \t]*[A-Za-z0-9_.<>\[\]?]+){0,3}[ \t]*=[ \t]*|[ \t]*[:=][ \t]*)"
+    r")"
+)
+FULL_LINE_KEYS = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
+AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "apikey", "api-key", "oauth", "ntlm", "negotiate", "bot", "key", "aws4-hmac-sha256"})
+
+def fail(msg, code=1):
+    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+    sys.exit(code)
+
+def clean_utf8(text):
+    if not isinstance(text, str):
+        return ""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+def _line_indent(text, idx):
+    ls = text.rfind("\n", 0, idx) + 1
+    k = ls
+    while k < len(text) and text[k] in " \t":
+        k += 1
+    return k - ls
+
+def _consume_indented_lines(text, start_i, base_ind, n):
+    i = start_i
+    consumed = False
+    while i < n:
+        if text[i : i + 2] == "\r\n":
+            nl_next = i + 2
+        elif text[i] in "\r\n":
+            nl_next = i + 1
+        else:
+            break
+        if nl_next >= n:
+            break
+        k = nl_next
+        while k < n and text[k] in " \t":
+            k += 1
+        if k >= n or text[k] in "\r\n":
+            break
+        if (k - nl_next) <= base_ind:
+            break
+        while k < n and text[k] not in "\r\n":
+            k += 1
+        i = k
+        consumed = True
+    return i, consumed
+
+def _scan_one_quoted(text, start, n):
+    ch = text[start]
+    esc = (ch == "\\")
+    qch = '"' if esc else ch
+    q_tok = '\\"' if esc else qch
+    i = start + len(q_tok)
+    while i < n:
+        if text[i] in "\r\n":
+            break
+        if esc and text[i : i + 2] == '\\"':
+            i += 2
+            break
+        if (not esc) and text[i] == "\\" and i + 1 < n:
+            if text[i + 1 : i + 3] == "\r\n":
+                i += 3
+                continue
+            i += 2
+            continue
+        if (not esc) and text[i] == qch:
+            i += 1
+            break
+        i += 1
+    return i, q_tok
+
+def redact_kv_values(text):
+    out, pos, n = [], 0, len(text)
+    while pos < n:
+        m = KV_SECRET_KEY_RE.search(text, pos)
+        if not m:
+            break
+        key_l = (m.group(1) or m.group(2)).lower()
+        val_start = m.end()
+        out.append(text[pos:val_start])
+        if val_start >= n or text[val_start] in ",;}]":
+            pos = val_start
+            continue
+        ch = text[val_start]
+        if key_l in FULL_LINE_KEYS and ch not in ("'", '"') and not (ch == "\\" and val_start + 1 < n and text[val_start + 1] == '"'):
+            i = val_start
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            out.append("[REDACTED]")
+            pos = i
+            continue
+        if text.startswith("[REDACTED]", val_start):
+            out.append("[REDACTED]")
+            pos = val_start + 10
+            continue
+        if ch in "\r\n" or (ch == "\\" and val_start + 1 < n and text[val_start + 1] in "\r\n"):
+            base_ind = _line_indent(text, m.start())
+            start_i = val_start + (1 if ch == "\\" else 0)
+            i, consumed = _consume_indented_lines(text, start_i, base_ind, n)
+            if consumed:
+                out.append("[REDACTED]" + ("\n" * text[val_start:i].count("\n")))
+                pos = i
+            else:
+                pos = val_start
+            continue
+        if text[val_start : val_start + 3] in ('"""', "'''"):
+            tq = text[val_start : val_start + 3]
+            end_tq = text.find(tq, val_start + 3)
+            i = (end_tq + 3) if end_tq != -1 else n
+            out.append(f"{tq}[REDACTED]{tq}" + ("\n" * text[val_start:i].count("\n")))
+            pos = i
+            continue
+        if ch == "(":
+            j = val_start + 1
+            depth = 1
+            while j < n and depth > 0:
+                if text[j : j + 3] in ('"""', "'''"):
+                    tq_in = text[j : j + 3]
+                    etq = text.find(tq_in, j + 3)
+                    j = (etq + 3) if etq != -1 else n
+                    continue
+                if text[j] in ("'", '"'):
+                    j, _ = _scan_one_quoted(text, j, n)
+                    continue
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                out.append("([REDACTED])" + ("\n" * text[val_start:j].count("\n")))
+                pos = j
+                continue
+        if ch in ("'", '"') or (ch == "\\" and val_start + 1 < n and text[val_start + 1] == '"'):
+            i, q_tok = _scan_one_quoted(text, val_start, n)
+            # Consume backslash/plus-continued multiline quoted concatenations ("a" \\\n "b")
+            while i < n:
+                k = i
+                while k < n and text[k] in " \t":
+                    k += 1
+                if k < n and text[k] == "+":
+                    k += 1
+                    while k < n and text[k] in " \t":
+                        k += 1
+                if k < n and text[k] == "\\" and k + 1 < n and text[k + 1] in "\r\n":
+                    k += 3 if text[k + 1 : k + 3] == "\r\n" else 2
+                    while k < n and text[k] in " \t":
+                        k += 1
+                    if k < n and text[k : k + 3] in ('"""', "'''"):
+                        tq2 = text[k : k + 3]
+                        etq2 = text.find(tq2, k + 3)
+                        i = (etq2 + 3) if etq2 != -1 else n
+                        continue
+                    if k < n and text[k] in ("'", '"'):
+                        i, _ = _scan_one_quoted(text, k, n)
+                        continue
+                break
+            out.append(f"{q_tok}[REDACTED]{q_tok}" + ("\n" * text[val_start:i].count("\n")))
+            pos = i
+        else:
+            i = val_start
+            while i < n and text[i] not in " \t\r\n\"',;}])":
+                i += 1
+            raw_tok = text[val_start:i]
+            tok_l = raw_tok.lower()
+            if YAML_BLOCK_RE.fullmatch(raw_tok):
+                eol_y = i
+                while eol_y < n and text[eol_y] in " \t":
+                    eol_y += 1
+                if eol_y < n and text[eol_y] in "\r\n#":
+                    while eol_y < n and text[eol_y] not in "\r\n":
+                        eol_y += 1
+                    base_ind = _line_indent(text, m.start())
+                    i_end, consumed_y = _consume_indented_lines(text, eol_y, base_ind, n)
+                    if consumed_y:
+                        i = i_end
+            elif tok_l in AUTH_SCHEMES and i < n and text[i] in " \t":
+                j = i
+                while j < n and text[j] in " \t":
+                    j += 1
+                while j < n and text[j] not in " \t\r\n\"',;}])":
+                    j += 1
+                i = j
+            out.append("[REDACTED]" + ("\n" * text[val_start:i].count("\n")))
+            pos = i
+    out.append(text[pos:])
+    return "".join(out)
+
+def redact(text):
+    if not isinstance(text, str):
+        return ""
+    s = clean_utf8(text)
+    for rx, rep in SECRET_RES:
+        s = rx.sub(rep, s)
+    return redact_kv_values(s)
+
+def redact_opt(val):
+    return redact(val) if isinstance(val, str) else val
+
+def check_ancestors_no_symlink(raw_path):
+    p = pathlib.Path(os.path.abspath(str(raw_path)))
+    for anc in (p, *p.parents):
+        if str(anc) in SYSTEM_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise ValueError(f"Symlink ancestor rejected: {anc}")
+    return p
+
+def within_root(trusted_root, target):
+    return os.path.commonpath([str(trusted_root), str(target.resolve())]) == str(trusted_root)
+
+def safe_read_file(base_trusted, rel_path, max_bytes=MAX_FILE_BYTES, *, check_sensitive=False):
+    p = pathlib.Path(rel_path)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe relative path: {rel_path}")
+    cur = base_trusted
+    for part in p.parts:
+        if check_sensitive and (part == ".git" or SENSITIVE_NAME_RE.search(part)):
+            raise ValueError(f"Sensitive path rejected: {rel_path}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink rejected: {rel_path}")
+    if not cur.is_file() or not within_root(base_trusted, cur):
+        raise ValueError(f"File not found inside root: {rel_path}")
+    sz = cur.stat().st_size
+    if sz > max_bytes:
+        raise ValueError(f"File exceeds size cap ({max_bytes}B): {rel_path}")
+    return cur.read_text(encoding="utf-8", errors="replace")
+
+def ensure_safe_subpath(trusted_root, *parts, create_dirs=False):
+    cur = trusted_root
+    for idx, part in enumerate(parts):
+        if part in ("", ".", "..") or "/" in part or "\\" in part:
+            raise ValueError(f"Unsafe path segment: {part!r}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink rejected: {cur}")
+        if not within_root(trusted_root, cur):
+            raise ValueError(f"Path escapes root: {cur}")
+        is_last = idx == len(parts) - 1
+        if create_dirs and not is_last and not cur.exists():
+            cur.mkdir()
+        if cur.exists() and not within_root(trusted_root, cur):
+            raise ValueError(f"Path escapes root: {cur}")
+    return cur
+
+_tmp_seq = 0
+def safe_write_json(trusted_root, obj, *parts, max_bytes=MAX_SHARD_JSON_BYTES):
+    global _tmp_seq
+    try:
+        dest = ensure_safe_subpath(trusted_root, *parts, create_dirs=True)
+        try:
+            st = os.lstat(str(dest))
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refused unsafe write target (non-regular): {dest}")
+            if st.st_nlink > 1:
+                raise ValueError(f"Refused hard-linked write target (nlink={st.st_nlink}): {dest}")
+        except FileNotFoundError:
+            pass
+        payload = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(payload) > max_bytes:
+            raise ValueError(f"Serialized JSON exceeds byte cap ({len(payload)}B > {max_bytes}B)")
+        tmp_path = None
+        fd = None
+        for _ in range(100):
+            _tmp_seq += 1
+            cand = dest.parent / f".alla-tmp-{os.getpid()}-{_tmp_seq}.json"
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(cand), flags, 0o644)
+                tmp_path = cand
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise ValueError("Unable to allocate atomic temp file")
+        try:
+            fh = os.fdopen(fd, "wb")
+            fd = None
+            with fh:
+                fh.write(payload)
+                fh.flush()
+            os.replace(str(tmp_path), str(dest))
+            tmp_path = None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return str(dest.relative_to(trusted_root))
+    except (ValueError, OSError) as exc:
+        fail(f"write error ({'/'.join(parts)}): {exc}")
+
+def quote_in_source(quote, source_text):
+    norm = lambda s: re.sub(r"\s+", " ", s).strip()
+    src = norm(source_text)
+    parts = [p.strip() for p in re.split(r"…|\.\.\.", norm(quote)) if p.strip()]
+    pos = 0
+    for part in parts:
+        idx = src.find(part, pos)
+        if idx == -1:
+            return False
+        pos = idx + len(part)
+    return bool(parts)
+
+def _parse_line_range(spec):
+    m = LINE_RANGE_SPEC_RE.fullmatch(spec.strip())
+    if not m:
+        return None
+    s_ln = int(m.group(1))
+    e_ln = int(m.group(2)) if m.group(2) is not None else s_ln
+    return (s_ln, e_ln)
+
+def extract_code_ref(src_ref):
+    if not isinstance(src_ref, str):
+        return ("", None)
+    s = src_ref.strip()
+    lr = None
+    if "·" in s:
+        left, right = s.rsplit("·", 1)
+        lr_p = _parse_line_range(right.strip())
+        if lr_p is not None:
+            lr = lr_p
+            s = left.strip()
+    m_par = re.search(r"\s+\(([^()]+)\)\s*$", s)
+    if m_par and lr is None:
+        lr_p = _parse_line_range(m_par.group(1).strip())
+        if lr_p is not None:
+            lr = lr_p
+            s = s[: m_par.start()].strip()
+    m_frag = re.search(r"#([^\s/]+)$", s)
+    if m_frag:
+        frag = m_frag.group(1)
+        m_fl = re.fullmatch(r"L(\d{1,9})(?:[-–]L?(\d{1,9}))?", frag, re.I)
+        if m_fl:
+            if lr is None:
+                s_ln = int(m_fl.group(1))
+                e_ln = int(m_fl.group(2)) if m_fl.group(2) is not None else s_ln
+                lr = (s_ln, e_ln)
+            s = s[: m_frag.start()].strip()
+        elif re.match(r"L\d", frag, re.I):
+            return ("", None)
+        else:
+            s = s[: m_frag.start()].strip()
+    m_col = re.search(r":(\d{1,9})(?:[-–](\d{1,9}))?$", s)
+    if m_col and lr is None:
+        s_ln = int(m_col.group(1))
+        e_ln = int(m_col.group(2)) if m_col.group(2) is not None else s_ln
+        lr = (s_ln, e_ln)
+        s = s[: m_col.start()].strip()
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return (s, lr)
+
+def extract_att_ref(sref):
+    s = str(sref or "").strip()
+    m_p = re.match(r"^(evidence/attachments/[A-Za-z0-9_.-]+/[^\s·:(]+)(.*)$", s)
+    if m_p:
+        path_v = m_p.group(1).lower()
+        tail = m_p.group(2).strip()
+        if not tail:
+            return ("path", path_v, None)
+        if tail.startswith("·"):
+            lr = _parse_line_range(tail[1:].strip())
+            return ("path", path_v, lr) if lr is not None else ("malformed", "", None)
+        if tail.startswith("(") and tail.endswith(")"):
+            lr = _parse_line_range(tail[1:-1].strip())
+            return ("path", path_v, lr) if lr is not None else ("malformed", "", None)
+        m_c = re.fullmatch(r":(\d{1,9})(?:[-–](\d{1,9}))?", tail)
+        if m_c:
+            s_ln = int(m_c.group(1))
+            e_ln = int(m_c.group(2)) if m_c.group(2) is not None else s_ln
+            return ("path", path_v, (s_ln, e_ln))
+        return ("malformed", "", None)
+    m_a = re.match(r"(?i)^(?:attachment|вложение)\s+(.+)$", s)
+    if not m_a:
+        return (None, "", None)
+    body = m_a.group(1).strip()
+    lr = None
+    if "·" in body:
+        left, right = body.rsplit("·", 1)
+        lr = _parse_line_range(right.strip())
+        if lr is None:
+            return ("malformed", "", None)
+        body = left.strip()
+    else:
+        m_par = re.search(r"\s+\(([^()]+)\)\s*$", body)
+        if m_par:
+            lr_p = _parse_line_range(m_par.group(1).strip())
+            if lr_p is not None:
+                lr = lr_p
+                body = body[: m_par.start()].strip()
+        if lr is None:
+            m_col = re.search(r":(\d{1,9})(?:[-–](\d{1,9}))?$", body)
+            if m_col:
+                s_ln = int(m_col.group(1))
+                e_ln = int(m_col.group(2)) if m_col.group(2) is not None else s_ln
+                lr = (s_ln, e_ln)
+                body = body[: m_col.start()].strip()
+    body = body.strip().strip("\"'`")
+    return ("name", body.lower(), lr) if body else ("malformed", "", None)
+
+def fold_app_logs_status(calls):
+    if not isinstance(calls, list) or not calls:
+        return "not_needed"
+    statuses = [c.get("status") for c in calls if isinstance(c, dict) and isinstance(c.get("status"), str)]
+    if not statuses:
+        return "not_needed"
+    if "matched" in statuses:
+        return "matched"
+    for cand in APP_LOGS_ORDER:
+        if cand in statuses:
+            return cand
+    return "not_needed"
+
+def clean_origin(url_val):
+    if not isinstance(url_val, str) or not url_val.strip():
+        return None
+    s = url_val.strip().rstrip("/")
+    if not s.startswith(("http://", "https://")):
+        return None
+    parts = s.split("/", 3)
+    if len(parts) < 3 or "@" in parts[2]:
+        return None
+    m = URL_ORIGIN_RE.match(s)
+    if not m:
+        return None
+    orig = m.group(1)
+    host_port = orig.split("://", 1)[1]
+    if ":" in host_port:
+        port_s = host_port.rsplit(":", 1)[1]
+        if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+            return None
+    return orig
+
+def tok_in(tok, text):
+    return bool(re.search(rf"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_.]\.){re.escape(tok)}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_.])", text))
+
+def has_nonempty_reason(line, tokens):
+    rem = line
+    for t in tokens:
+        rem = re.sub(rf"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_.]\.){re.escape(t)}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_.])", " ", rem)
+    rem = BARE_REF_ID_RE.sub(" ", rem)
+    rem = LIM_WRAPPER_WORD_RE.sub(" ", rem)
+    alnum = [ch.lower() for ch in rem if ch.isalnum()]
+    return len(alnum) >= 4 and len(set(alnum)) >= 3
+
+# Parse CLI args
+pos_args = []
+base_url_arg = None
+shard_threshold = 100
+cli_limitations = []
+limitations_file = None
+details_override = None
+diagnosis_override = None
+i = 1
+while i < len(sys.argv):
+    a = sys.argv[i]
+    if a == "--base-url":
+        if i + 1 >= len(sys.argv):
+            fail("missing value for --base-url", 2)
+        base_url_arg = sys.argv[i + 1].strip().rstrip("/")
+        if not ORIGIN_RE.fullmatch(base_url_arg) or clean_origin(base_url_arg) != base_url_arg:
+            fail(f"invalid --base-url (expected http(s)://host[:port] without credentials or path): {base_url_arg!r}", 2)
+        i += 2
+    elif a == "--shard-threshold":
+        if i + 1 >= len(sys.argv):
+            fail("missing value for --shard-threshold", 2)
+        try:
+            shard_threshold = int(sys.argv[i + 1])
+            if shard_threshold < 1:
+                raise ValueError("non-positive")
+        except Exception:
+            fail("invalid --shard-threshold (must be int >= 1)", 2)
+        i += 2
+    elif a == "--limitation":
+        if i + 1 >= len(sys.argv):
+            fail("missing value for --limitation", 2)
+        if sys.argv[i + 1].strip():
+            cli_limitations.append(redact(sys.argv[i + 1].strip()))
+        i += 2
+    elif a == "--limitations-file":
+        if i + 1 >= len(sys.argv):
+            fail("missing value for --limitations-file", 2)
+        limitations_file = sys.argv[i + 1]
+        i += 2
+    elif a == "--details-status":
+        if i + 1 >= len(sys.argv) or sys.argv[i + 1] not in COMP_RANK:
+            fail("invalid --details-status (expected complete|partial|unavailable)", 2)
+        details_override = sys.argv[i + 1]
+        i += 2
+    elif a == "--diagnosis-status":
+        if i + 1 >= len(sys.argv) or sys.argv[i + 1] not in COMP_RANK:
+            fail("invalid --diagnosis-status (expected complete|partial|unavailable)", 2)
+        diagnosis_override = sys.argv[i + 1]
+        i += 2
+    elif a.startswith("--"):
+        fail(f"unknown flag: {a}", 2)
+    else:
+        pos_args.append(a)
+        i += 1
+
+if len(pos_args) < 1 or len(pos_args) > 2:
+    fail("usage: <run_dir> [repo_root] [--base-url URL] [--shard-threshold N] [--limitation TEXT] ...", 2)
+
+try:
+    run_dir_p = check_ancestors_no_symlink(pos_args[0])
+    if not run_dir_p.is_dir():
+        fail(f"invalid run_dir: {pos_args[0]}", 2)
+    trusted_run = run_dir_p.resolve()
+    trusted_repo = None
+    if len(pos_args) == 2 and pos_args[1] != "-":
+        repo_p = check_ancestors_no_symlink(pos_args[1])
+        if not repo_p.is_dir():
+            fail(f"invalid repo_root: {pos_args[1]}", 2)
+        trusted_repo = repo_p.resolve()
+except ValueError as exc:
+    fail(str(exc), 2)
+
+if limitations_file is not None:
+    try:
+        lf_raw = pathlib.Path(limitations_file)
+        if lf_raw.is_absolute():
+            lf_checked = check_ancestors_no_symlink(limitations_file)
+            if not within_root(trusted_run, lf_checked):
+                fail(f"--limitations-file must stay inside run_dir: {limitations_file}", 2)
+            rel_lf = str(lf_checked.resolve().relative_to(trusted_run))
+        else:
+            rel_lf = limitations_file
+        lf_data = json.loads(safe_read_file(trusted_run, rel_lf, MAX_SOURCE_BYTES, check_sensitive=True))
+        if not isinstance(lf_data, list) or not all(isinstance(x, str) for x in lf_data):
+            fail("limitations file must be a JSON array of strings", 2)
+        cli_limitations.extend(redact(x.strip()) for x in lf_data if x.strip())
+    except Exception as exc:
+        fail(f"limitations file error: {exc}", 2)
+
+# 1. Load manifest.json and inventory/summary.json
+try:
+    manifest = json.loads(safe_read_file(trusted_run, "manifest.json"))
+except Exception as exc:
+    fail(f"manifest.json error: {exc}")
+if not isinstance(manifest, dict):
+    fail("manifest.json must be a JSON object")
+run_id = manifest.get("run_id")
+if not isinstance(run_id, str) or not SAFE_ID_RE.fullmatch(run_id):
+    fail(f"invalid manifest.run_id: {run_id!r}")
+m_scope = manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {}
+m_pl = manifest.get("pagination_ledger") if isinstance(manifest.get("pagination_ledger"), dict) else {}
+launch_id = m_scope.get("launch_id")
+project_id = m_scope.get("project_id")
+col_scope = m_scope.get("collection_scope")
+if not isinstance(launch_id, str) or not SAFE_ID_RE.fullmatch(launch_id):
+    fail(f"invalid manifest.scope.launch_id: {launch_id!r}")
+if project_id is not None and (not isinstance(project_id, str) or not SAFE_ID_RE.fullmatch(project_id)):
+    fail(f"invalid manifest.scope.project_id: {project_id!r}")
+if col_scope not in ("full_launch", "active_failures", "partial"):
+    fail(f"manifest.scope.collection_scope must be finalized (not {col_scope!r})")
+inv_comp = m_pl.get("completeness")
+if inv_comp not in COMP_RANK:
+    fail(f"manifest.pagination_ledger.completeness must be finalized (not {inv_comp!r})")
+if m_pl.get("stopped_reason") in (None, "pending"):
+    fail("manifest.pagination_ledger.stopped_reason cannot be 'pending'")
+
+try:
+    inv = json.loads(safe_read_file(trusted_run, "inventory/summary.json"))
+except Exception as exc:
+    fail(f"inventory/summary.json error (mandatory for Recipe 5): {exc}")
+if not isinstance(inv, dict):
+    fail("inventory/summary.json must be a JSON object")
+inv_counts = inv.get("counts") if isinstance(inv.get("counts"), dict) else {}
+unique_results = inv.get("unique_results")
+if type(unique_results) is not int or unique_results < 0:
+    fail(f"inventory/summary.json invalid unique_results: {unique_results!r}")
+if m_pl.get("unique_results") != unique_results:
+    fail(f"manifest.pagination_ledger.unique_results ({m_pl.get('unique_results')}) != inventory ({unique_results})")
+active_failures = inv_counts.get("active_failures")
+if type(active_failures) is not int or active_failures < 0:
+    fail(f"inventory/summary.json invalid counts.active_failures: {active_failures!r}")
+active_ids_inv = inv.get("active_result_ids")
+if not isinstance(active_ids_inv, list) or len(active_ids_inv) != active_failures:
+    fail("inventory/summary.json active_result_ids missing or length mismatch with active_failures")
+active_ids_inv = [str(x) for x in active_ids_inv]
+if len(set(active_ids_inv)) != len(active_ids_inv):
+    fail("inventory/summary.json contains duplicate active_result_ids")
+
+# 2. Load fingerprints/active.json
+fp_map = {}
+fp_path = trusted_run / "fingerprints" / "active.json"
+if active_failures > 0 or fp_path.exists() or fp_path.is_symlink():
+    try:
+        fps_raw = json.loads(safe_read_file(trusted_run, "fingerprints/active.json", MAX_FP_BYTES))
+    except Exception as exc:
+        fail(f"fingerprints/active.json error: {exc}")
+    if not isinstance(fps_raw, list):
+        fail("fingerprints/active.json must be a JSON list")
+    for idx_f, fp in enumerate(fps_raw):
+        if not isinstance(fp, dict):
+            fail(f"fingerprints/active.json[{idx_f}] must be an object")
+        frid = fp.get("result_id")
+        if not isinstance(frid, str) or not SAFE_ID_RE.fullmatch(frid):
+            fail(f"fingerprints/active.json[{idx_f}] invalid result_id: {frid!r}")
+        if frid in fp_map:
+            fail(f"fingerprints/active.json duplicate result_id: {frid}")
+        if fp.get("status") not in FAIL_STATUS_ENUM:
+            fail(f"fingerprints/active.json[{frid}] invalid status: {fp.get('status')!r}")
+        fp_map[frid] = fp
+if set(fp_map) != set(active_ids_inv):
+    fail(f"fingerprints/active.json IDs ({len(fp_map)}) != inventory active_result_ids ({len(active_ids_inv)})")
+
+# 3. Resolve scope & strict single trusted origin policy
+m_lurl = m_scope.get("launch_url")
+if base_url_arg is not None:
+    expected_lurl = f"{base_url_arg}/launch/{launch_id}"
+    if m_lurl is not None:
+        if not isinstance(m_lurl, str) or clean_origin(m_lurl) != base_url_arg or m_lurl.rstrip("/") != expected_lurl:
+            fail(f"manifest.scope.launch_url ({m_lurl!r}) conflicts with trusted --base-url ({base_url_arg!r})")
+    trusted_origin = base_url_arg
+    launch_url = expected_lurl
+else:
+    if m_lurl is not None:
+        fail(f"manifest.scope.launch_url ({m_lurl!r}) cannot be trusted without explicit --base-url; pass --base-url <origin> or set launch_url=null")
+    trusted_origin = None
+    launch_url = None
+
+launch_meta = inv.get("launch_metadata") if isinstance(inv.get("launch_metadata"), dict) else {}
+l0_meta_ok = not (launch_meta.get("launch_identity_conflict") is True or launch_meta.get("project_identity_mismatch") is True)
+def pick_scope_val(key, default=None):
+    if key in m_scope and m_scope[key] is not None:
+        return m_scope[key]
+    if l0_meta_ok and key in launch_meta and launch_meta[key] is not None:
+        return launch_meta[key]
+    return default
+
+scope_obj = {
+    "project_id": project_id,
+    "launch_id": launch_id,
+    "launch_name": redact_opt(pick_scope_val("launch_name")),
+    "launch_url": launch_url,
+    "launch_closed": pick_scope_val("launch_closed"),
+    "launch_created_at": pick_scope_val("launch_created_at"),
+    "collection_scope": col_scope,
+    "repo_revision": m_scope["repo_revision"] if "repo_revision" in m_scope else None,
+    "repo_dirty": m_scope["repo_dirty"] if "repo_dirty" in m_scope else None,
+    "launch_revision": m_scope["launch_revision"] if "launch_revision" in m_scope else pick_scope_val("launch_revision"),
+    "revision_match": m_scope["revision_match"] if "revision_match" in m_scope else "unknown",
+}
+
+# 4. Load active problems/P*.json (excluding manifest.retired_problem_ids) & diagnoses/P*.json
+retired_pids = set(manifest.get("retired_problem_ids") or [])
+prob_dir = trusted_run / "problems"
+if prob_dir.is_symlink():
+    fail("problems directory is a symlink")
+diag_dir = trusted_run / "diagnoses"
+if diag_dir.is_symlink():
+    fail("diagnoses directory is a symlink")
+
+problem_files = []
+if prob_dir.is_dir():
+    for entry in prob_dir.iterdir():
+        if entry.is_dir():
+            continue
+        if not re.fullmatch(r"P[0-9]{3,}\.json", entry.name):
+            continue
+        if entry.is_symlink():
+            fail(f"problems/{entry.name} is a symlink")
+        pid_f = entry.stem
+        if pid_f in retired_pids:
+            continue
+        problem_files.append((int(pid_f[1:]), pid_f, entry.name))
+problem_files.sort()
+
+if active_failures > 0 and not problem_files:
+    fail("active_failures > 0 but no active problems/P*.json found")
+
+# Helper: strictly provenance-bound & redacted source_text resolution for evidence/<EID>.json
+raw_ev_cache = {}
+def load_raw_snaps_for_rid(rid):
+    if rid in raw_ev_cache:
+        return raw_ev_cache[rid]
+    snaps = []
+    att_recs = []
+    seen_att_p = set()
+    had_raw_file = False
+    raw_dir = trusted_run / "evidence" / "raw"
+    if raw_dir.is_dir() and not raw_dir.is_symlink():
+        cand_files = []
+        for lvl in ("L3", "L2", "L1", "L0"):
+            cand_files.append((f"{rid}-{lvl}.json", lvl))
+            for v in range(2, 10):
+                cand_files.append((f"{rid}-{lvl}-v{v}.json", lvl))
+        for cn, lvl in cand_files:
+            cf = raw_dir / cn
+            if cf.is_file() and not cf.is_symlink():
+                had_raw_file = True
+                try:
+                    sn = json.loads(safe_read_file(trusted_run, f"evidence/raw/{cn}"))
+                    if isinstance(sn, dict) and str(sn.get("result_id")) == rid:
+                        sn_lvl = str(sn.get("acquisition_level") or lvl).upper()
+                        snaps.append((cn, lvl, sn_lvl, sn))
+                        for a in (sn.get("all_attachments") if isinstance(sn.get("all_attachments"), list) else []):
+                            sv = a.get("saved_to") if isinstance(a, dict) else None
+                            if isinstance(sv, str) and sv.startswith(f"evidence/attachments/{rid}/") and sv not in seen_att_p:
+                                seen_att_p.add(sv)
+                                att_recs.append({"name": str(a.get("name") or "").strip(), "saved_to": sv})
+                except Exception:
+                    pass
+        for pn in range(1, 100):
+            pmn = f"{rid}-saved-pass-{pn}.json"
+            pmf = raw_dir / pmn
+            if pmf.is_file() and not pmf.is_symlink():
+                try:
+                    pm = json.loads(safe_read_file(trusted_run, f"evidence/raw/{pmn}"))
+                    if isinstance(pm, dict) and str(pm.get("result_id")) == rid:
+                        for lk, pk in (("saved", "saved_to"), ("skipped_existing", "existing_path")):
+                            for e_p in (pm.get(lk) if isinstance(pm.get(lk), list) else []):
+                                if not isinstance(e_p, dict) or (lk == "skipped_existing" and e_p.get("same_content") is not True):
+                                    continue
+                                sv = e_p.get(pk)
+                                if isinstance(sv, str) and sv.startswith(f"evidence/attachments/{rid}/") and sv not in seen_att_p:
+                                    seen_att_p.add(sv)
+                                    att_recs.append({"name": str(e_p.get("name") or "").strip(), "saved_to": sv})
+                except Exception:
+                    pass
+    raw_ev_cache[rid] = (snaps, att_recs, had_raw_file)
+    return snaps, att_recs, had_raw_file
+
+def _snap_fits_bytes(eid, rid, sref, src_txt):
+    probe = json.dumps({"evidence_id": eid, "result_id": rid, "source_ref": sref, "source_text": src_txt}, ensure_ascii=False, indent=2) + "\n"
+    return len(probe.encode("utf-8")) <= MAX_EVIDENCE_SNAP_BYTES
+
+def clip_source_window(text, quote, *, max_chars=MAX_GENERAL_SNAP_CHARS, pad_lines=25, always_minimize=False):
+    lines = text.splitlines()
+    parts = [p.strip() for p in re.split(r"…|\.\.\.", re.sub(r"\s+", " ", quote).strip()) if p.strip()]
+    if not parts or not lines:
+        return None
+    if (not always_minimize) and len(text) <= max_chars and len(text.encode("utf-8")) <= MAX_EVIDENCE_SNAP_BYTES - 4096:
+        return text if quote_in_source(quote, text) else None
+    # Map whitespace-normalized line spans so multiline citations resolve accurately!
+    spans = []
+    chunks = []
+    cur_c = 0
+    for idx_l, raw_ln in enumerate(lines):
+        nl = re.sub(r"\s+", " ", raw_ln).strip()
+        if not nl:
+            continue
+        if chunks:
+            chunks.append(" ")
+            cur_c += 1
+        st_c = cur_c
+        chunks.append(nl)
+        cur_c += len(nl)
+        spans.append((st_c, cur_c, idx_l))
+    full_norm = "".join(chunks)
+    pos = 0
+    hit_s, hit_e = None, None
+    for part in parts:
+        hc = full_norm.find(part, pos)
+        if hc == -1:
+            hit_s = None
+            break
+        ec = hc + len(part)
+        for st_c, en_c, l_idx in spans:
+            if en_c > hc and st_c < ec:
+                if hit_s is None:
+                    hit_s = l_idx
+                hit_e = l_idx
+        pos = ec
+    if hit_s is not None and hit_e is not None:
+        for cur_pad in (pad_lines, min(pad_lines, 5), 1, 0):
+            win = "\n".join(lines[max(0, hit_s - cur_pad) : min(len(lines), hit_e + cur_pad + 1)]) + "\n"
+            if len(win) <= max_chars and len(win.encode("utf-8")) <= MAX_EVIDENCE_SNAP_BYTES - 4096 and quote_in_source(quote, win):
+                return win
+        # Fallback for oversized physical lines (> max_chars): whitespace-tolerant regex match inside matched slice!
+        slice_txt = "\n".join(lines[hit_s : hit_e + 1])
+        pat0 = r"\s+".join(re.escape(w) for w in parts[0].split())
+        pat_l = r"\s+".join(re.escape(w) for w in parts[-1].split())
+        m0 = re.search(pat0, slice_txt)
+        if m0:
+            m1 = re.search(pat_l, slice_txt[m0.start():])
+            if m1:
+                raw_s = m0.start()
+                raw_e = m0.start() + m1.end()
+                for pad_c in (2048, 512, 128, 32, 0):
+                    c_win = slice_txt[max(0, raw_s - pad_c) : min(len(slice_txt), raw_e + pad_c)]
+                    if len(c_win) <= max_chars and len(c_win.encode("utf-8")) <= MAX_EVIDENCE_SNAP_BYTES - 4096 and quote_in_source(quote, c_win):
+                        return c_win
+    p0, p_last = parts[0], parts[-1]
+    pos0 = text.find(p0)
+    if pos0 != -1:
+        pos1 = text.find(p_last, pos0)
+        end_p = (pos1 + len(p_last)) if pos1 != -1 else (pos0 + len(p0))
+        for pad_c in (2048, 512, 128, 0):
+            c_win = text[max(0, pos0 - pad_c) : min(len(text), end_p + pad_c)]
+            if len(c_win) <= max_chars and len(c_win.encode("utf-8")) <= MAX_EVIDENCE_SNAP_BYTES - 4096 and quote_in_source(quote, c_win):
+                return c_win
+    return None
+
+def _slice_lines(text, lr):
+    if lr is None:
+        return text
+    lines = text.splitlines()
+    s_ln, e_ln = lr
+    if s_ln < 1 or e_ln < s_ln or e_ln > len(lines):
+        return None
+    return "\n".join(lines[s_ln - 1 : e_ln]) + "\n"
+
+def load_presaved_snap(eid, rid, sref, quote, local_eids):
+    ev_cur = trusted_run / "evidence" / f"{eid}.json"
+    if ev_cur.is_file() and not ev_cur.is_symlink():
+        try:
+            raw_ev_bytes = ev_cur.stat().st_size
+            raw_ev_str = safe_read_file(trusted_run, f"evidence/{eid}.json")
+            sn = json.loads(raw_ev_str)
+            if isinstance(sn, dict) and sn.get("evidence_id") == eid and sn.get("result_id") == rid and sn.get("source_ref") == sref:
+                stxt = sn.get("source_text")
+                if isinstance(stxt, str):
+                    red_st = redact(stxt)
+                    cw = clip_source_window(red_st, quote)
+                    if cw is not None and _snap_fits_bytes(eid, rid, sref, cw):
+                        exact_4_keys = (set(sn.keys()) == {"evidence_id", "result_id", "source_ref", "source_text"})
+                        need_rw = (cw != stxt) or (not exact_4_keys) or (raw_ev_bytes > MAX_EVIDENCE_SNAP_BYTES)
+                        return cw, need_rw
+        except Exception:
+            pass
+    for lid in local_eids:
+        if lid != eid and isinstance(lid, str) and SAFE_ID_RE.fullmatch(lid):
+            lf = trusted_run / "evidence" / f"{lid}.json"
+            if lf.is_file() and not lf.is_symlink():
+                try:
+                    sn = json.loads(safe_read_file(trusted_run, f"evidence/{lid}.json"))
+                    if isinstance(sn, dict) and sn.get("result_id") == rid and sn.get("source_ref") == sref:
+                        stxt = sn.get("source_text")
+                        if isinstance(stxt, str):
+                            red_st = redact(stxt)
+                            cw = clip_source_window(red_st, quote)
+                            if cw is not None and _snap_fits_bytes(eid, rid, sref, cw):
+                                return cw, True
+                except Exception:
+                    pass
+    return None, False
+
+def resolve_source_text(ev_obj, local_eids):
+    eid = ev_obj["evidence_id"]
+    rid = ev_obj["result_id"]
+    stype = ev_obj["source_type"]
+    sref = ev_obj["source_ref"]
+    quote = ev_obj["quote"]
+
+    # Strict provenance dispatch by source_type and source_ref (no cross-source fallback!)
+    if stype == "autotest_code":
+        if trusted_repo is None:
+            return None, False
+        rel_code, code_lr = extract_code_ref(sref)
+        if not rel_code:
+            return None, False
+        try:
+            raw_txt = safe_read_file(trusted_repo, rel_code, MAX_SOURCE_BYTES, check_sensitive=True)
+        except Exception:
+            return None, False
+        red_txt = redact(raw_txt)
+        scoped = _slice_lines(red_txt, code_lr)
+        if scoped is None or not quote_in_source(quote, scoped):
+            return None, False
+        cw = clip_source_window(scoped, quote, max_chars=MAX_CODE_SNAP_CHARS, pad_lines=10, always_minimize=True)
+        if cw is not None and _snap_fits_bytes(eid, rid, sref, cw):
+            return cw, True
+        return None, False
+
+    if stype == "screenshot_visible_text":
+        return load_presaved_snap(eid, rid, sref, quote, local_eids)
+
+    snaps, att_recs, had_raw_file = load_raw_snaps_for_rid(rid)
+
+    if stype in ("application_log", "testops_log", "http_exchange"):
+        ref_k, ref_v, ref_lr = extract_att_ref(sref)
+        if ref_k == "malformed":
+            return None, False
+        if ref_k in ("path", "name"):
+            matched_atts = []
+            for ar in att_recs:
+                rel_l = ar["saved_to"].lower()
+                base_l = pathlib.Path(ar["saved_to"]).name.lower()
+                nm_l = ar["name"].lower()
+                if (ref_k == "path" and ref_v == rel_l) or (ref_k == "name" and ref_v in (rel_l, base_l, nm_l)):
+                    matched_atts.append(ar)
+            for ar in matched_atts:
+                try:
+                    raw_att = safe_read_file(trusted_run, ar["saved_to"], MAX_FILE_BYTES, check_sensitive=True)
+                except Exception:
+                    continue
+                red_att = redact(raw_att)
+                scoped = _slice_lines(red_att, ref_lr)
+                if scoped is None or not quote_in_source(quote, scoped):
+                    continue
+                cw = clip_source_window(scoped, quote)
+                if cw is not None and _snap_fits_bytes(eid, rid, sref, cw):
+                    return cw, True
+            return None, False
+        return load_presaved_snap(eid, rid, sref, quote, local_eids)
+
+    if stype in ("status_message", "stack_trace", "step_error"):
+        sref_s = sref.strip()
+        sref_l = sref_s.lower()
+        if CONTRADICTORY_RAW_REF_RE.search(sref_s):
+            return None, False
+        if (stype == "status_message" and ("statusdetails.trace" in sref_l or "failed_step_trace" in sref_l)) or (stype == "stack_trace" and ("statusdetails.message" in sref_l or "failed_step_message" in sref_l)):
+            return None, False
+        m_rf = EXPLICIT_RAW_FILE_RE.search(sref_s)
+        lvls_in_ref = {lv.upper() for lv in EXPLICIT_LVL_RE.findall(sref_s)}
+        if len(lvls_in_ref) > 1:
+            return None, False
+        target_snaps = snaps
+        if m_rf:
+            req_rel = m_rf.group(1)
+            target_snaps = [x for x in target_snaps if f"evidence/raw/{x[0]}" == req_rel]
+            if lvls_in_ref:
+                req_lvl = next(iter(lvls_in_ref))
+                target_snaps = [x for x in target_snaps if x[1] == req_lvl and x[2] == req_lvl]
+        elif lvls_in_ref:
+            req_lvl = next(iter(lvls_in_ref))
+            target_snaps = [x for x in target_snaps if x[1] == req_lvl and x[2] == req_lvl]
+        if "failed_step_message" in sref_l:
+            fields = ("failed_step_message",)
+        elif "failed_step_trace" in sref_l:
+            fields = ("failed_step_trace",)
+        elif "secondary_failures" in sref_l:
+            fields = ()
+        elif "statusdetails.message" in sref_l:
+            fields = ("message",)
+        elif "statusdetails.trace" in sref_l:
+            fields = ("trace",)
+        elif stype == "status_message":
+            fields = ("message", "failed_step_message") if "step" in sref_l else ("message",)
+        elif stype == "stack_trace":
+            fields = ("trace", "failed_step_trace")
+        else:
+            fields = ("failed_step_message", "failed_step_trace", "failed_step") + (("message", "trace") if "statusdetails" in sref_l else ())
+        allow_sec = (stype == "step_error") and ("secondary_failures" in sref_l or not any(k in sref_l for k in ("statusdetails", "failed_step_message", "failed_step_trace")))
+        for _, _, _, sn in target_snaps:
+            for fk in fields:
+                val = sn.get(fk)
+                if isinstance(val, str) and val:
+                    red_v = redact(val)
+                    if quote_in_source(quote, red_v):
+                        cw = clip_source_window(red_v, quote)
+                        if cw is not None and _snap_fits_bytes(eid, rid, sref, cw):
+                            return cw, True
+            if allow_sec:
+                for sf in (sn.get("secondary_failures") if isinstance(sn.get("secondary_failures"), list) else []):
+                    if isinstance(sf, dict) and isinstance(sf.get("summary"), str):
+                        red_sf = redact(sf["summary"])
+                        if quote_in_source(quote, red_sf) and _snap_fits_bytes(eid, rid, sref, red_sf):
+                            return red_sf, True
+        if (not had_raw_file) and (not m_rf) and (not lvls_in_ref):
+            return load_presaved_snap(eid, rid, sref, quote, local_eids)
+        return None, False
+
+    return None, False
+
+# 5. Merge problems + diagnoses, validate contracts, remap evidence IDs deterministically
+global_evidence = []
+ev_by_id = {}
+ev_dedup_map = {}
+ev_local_aliases = {}
+local_to_global_report = {}
+assembled_problems = []
+assigned_owner = {}
+has_unresolved_remainder = False
+diag_nmd_rids = {}
+
+for _, pid, pfname in problem_files:
+    try:
+        prob = json.loads(safe_read_file(trusted_run, f"problems/{pfname}"))
+    except Exception as exc:
+        fail(f"problems/{pfname} error: {exc}")
+    if not isinstance(prob, dict) or prob.get("problem_id") != pid:
+        fail(f"problems/{pfname}: problem_id mismatch")
+    gb_prob = prob.get("grouping_basis")
+    if gb_prob not in GROUPING_ENUM:
+        fail(f"problems/{pfname}: invalid grouping_basis {gb_prob!r}")
+    m_ids = [str(x) for x in (prob.get("member_result_ids") or [])]
+    pr_ids = [str(x) for x in (prob.get("provisional_result_ids") or [])]
+    rep_ids = [str(x) for x in (prob.get("representative_result_ids") or [])]
+    if len(m_ids) != len(set(m_ids)) or len(pr_ids) != len(set(pr_ids)):
+        fail(f"{pid}: duplicate result_ids in member/provisional lists")
+    if len(rep_ids) != len(set(rep_ids)):
+        fail(f"{pid}: duplicate entries in representative_result_ids")
+    if set(m_ids) & set(pr_ids):
+        fail(f"{pid}: overlap between member_result_ids and provisional_result_ids")
+    both_ids = set(m_ids) | set(pr_ids)
+    if not both_ids:
+        fail(f"{pid}: empty problem membership")
+    if not set(rep_ids).issubset(both_ids):
+        fail(f"{pid}: representative_result_ids not subset of problem members")
+    for rid in both_ids:
+        if rid not in fp_map:
+            fail(f"{pid}: unknown active result_id {rid} (not in fingerprints/active.json)")
+        if rid in assigned_owner:
+            fail(f"result_id {rid} assigned to both {assigned_owner[rid][0]} and {pid}")
+        assigned_owner[rid] = (pid, "member" if rid in set(m_ids) else "provisional")
+
+    df_path = diag_dir / f"{pid}.json"
+    if df_path.is_symlink():
+        fail(f"diagnoses/{pid}.json is a symlink")
+    if df_path.exists():
+        if gb_prob == "unresolved_remainder" or prob.get("level") == "unresolved_bucket":
+            fail(f"{pid}: unresolved_remainder/unresolved_bucket cluster cannot coexist with diagnoses/{pid}.json")
+        try:
+            diag = json.loads(safe_read_file(trusted_run, f"diagnoses/{pid}.json"))
+        except Exception as exc:
+            fail(f"diagnoses/{pid}.json error: {exc}")
+        if not isinstance(diag, dict) or diag.get("problem_id") != pid or diag.get("schema_version") != "1.0":
+            fail(f"diagnoses/{pid}.json: invalid object, schema_version, or problem_id mismatch")
+        d_cat = diag.get("category")
+        if d_cat not in CAT_ENUM:
+            fail(f"diagnoses/{pid}.json: invalid category {d_cat!r}")
+        if diag.get("consistency") not in CONS_ENUM:
+            fail(f"diagnoses/{pid}.json: invalid consistency {diag.get('consistency')!r}")
+        if diag.get("confidence") not in CONF_ENUM:
+            fail(f"diagnoses/{pid}.json: invalid confidence {diag.get('confidence')!r}")
+        if diag.get("suggested_next_action") not in NEXT_ACTION_ENUM:
+            fail(f"diagnoses/{pid}.json: invalid suggested_next_action {diag.get('suggested_next_action')!r}")
+        if not isinstance(diag.get("title"), str) or not diag["title"].strip():
+            fail(f"diagnoses/{pid}.json: missing non-empty title")
+        if not isinstance(diag.get("symptom"), str) or not diag["symptom"].strip():
+            fail(f"diagnoses/{pid}.json: missing non-empty symptom")
+        if "cause" not in diag:
+            fail(f"diagnoses/{pid}.json: missing required key cause")
+        if d_cat == "unknown":
+            if diag["cause"] is not None:
+                fail(f"diagnoses/{pid}.json: category=unknown requires cause=null")
+            if not isinstance(diag.get("missing_evidence"), list) or not diag["missing_evidence"]:
+                fail(f"diagnoses/{pid}.json: category=unknown requires non-empty missing_evidence")
+        else:
+            if not isinstance(diag["cause"], str) or not diag["cause"].strip():
+                fail(f"diagnoses/{pid}.json: category={d_cat} requires non-empty cause")
+        if not isinstance(diag.get("missing_evidence"), list) or not all(isinstance(x, str) and x.strip() for x in diag["missing_evidence"]):
+            fail(f"diagnoses/{pid}.json: missing_evidence must be a list of non-empty strings")
+        if not isinstance(diag.get("recommendations"), list) or not diag["recommendations"] or not all(isinstance(r, str) and r.strip() for r in diag["recommendations"]):
+            fail(f"diagnoses/{pid}.json: recommendations must be non-empty list of strings")
+        ins_rids = diag.get("inspected_result_ids")
+        if not isinstance(ins_rids, list) or len(ins_rids) != len(set(ins_rids)):
+            fail(f"diagnoses/{pid}.json: inspected_result_ids must be list of unique result_ids")
+        if d_cat != "unknown" and not ins_rids:
+            fail(f"diagnoses/{pid}.json: category={d_cat} requires non-empty inspected_result_ids")
+        for ins_r in ins_rids:
+            if not isinstance(ins_r, str) or ins_r not in both_ids:
+                fail(f"diagnoses/{pid}.json: inspected_result_id {ins_r!r} does not belong to {pid}")
+
+        local_to_global = {}
+        prob_eids = []
+        raw_evs = diag.get("evidence")
+        if not isinstance(raw_evs, list):
+            fail(f"diagnoses/{pid}.json: evidence must be a list")
+        if d_cat != "unknown" and not raw_evs:
+            fail(f"diagnoses/{pid}.json: category={d_cat} requires non-empty evidence")
+        for ev_idx, ev in enumerate(raw_evs):
+            if not isinstance(ev, dict):
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] must be an object")
+            loc_id = ev.get("evidence_id")
+            ev_rid = ev.get("result_id")
+            ev_stype = ev.get("source_type")
+            ev_sref = ev.get("source_ref")
+            ev_quote_raw = ev.get("quote")
+            ev_corr = ev.get("correlation")
+            if not isinstance(loc_id, str) or not loc_id.strip():
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] missing evidence_id")
+            if not isinstance(ev_rid, str) or ev_rid not in both_ids:
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] result_id {ev_rid!r} does not belong to {pid}")
+            if ev_stype not in SOURCE_TYPES:
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] invalid source_type {ev_stype!r}")
+            if not isinstance(ev_sref, str) or not ev_sref.strip():
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] missing source_ref")
+            if redact(ev_sref) != ev_sref:
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] source_ref contains sensitive/unredacted secret pattern")
+            if "note" in ev and ev["note"] is not None and not isinstance(ev["note"], str):
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] note must be string or null")
+            if not isinstance(ev_quote_raw, str):
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] quote must be string")
+            ev_quote = redact(ev_quote_raw)
+            unred_ev_q = re.sub(r"\[REDACTED\]", "", ev_quote)
+            if sum(ch.isalnum() for ch in unred_ev_q) < 8 or len(ev_quote) > 400:
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] quote must have >=8 unredacted alnum chars and <=400 chars")
+            if ev_corr not in CORR_RANK:
+                fail(f"diagnoses/{pid}.json: evidence[{ev_idx}] invalid correlation {ev_corr!r}")
+            if loc_id in local_to_global:
+                fail(f"diagnoses/{pid}.json: duplicate local evidence_id {loc_id!r}")
+            # Canonical deduplication key: (result_id, source_ref, quote); reject conflicting source_type!
+            dkey = (ev_rid, ev_sref, ev_quote)
+            if dkey in ev_dedup_map:
+                geid = ev_dedup_map[dkey]
+                existing_ev = ev_by_id[geid]
+                if existing_ev["source_type"] != ev_stype:
+                    fail(f"diagnoses/{pid}.json: conflicting source_type for duplicate evidence ({ev_rid}, {ev_sref!r}): {existing_ev['source_type']!r} vs {ev_stype!r}")
+                if CORR_RANK[ev_corr] > CORR_RANK[existing_ev["correlation"]]:
+                    existing_ev["correlation"] = ev_corr
+                if (not isinstance(existing_ev.get("note"), str) or not existing_ev["note"].strip()) and isinstance(ev.get("note"), str) and ev["note"].strip():
+                    existing_ev["note"] = redact(ev["note"])
+            else:
+                geid = f"E{len(global_evidence) + 1:03d}"
+                ev_dedup_map[dkey] = geid
+                ver_v = ev.get("verification")
+                if ver_v == "mechanically_checked":
+                    ver_v = "self_checked"
+                elif ver_v not in ("self_checked", "not_checked"):
+                    ver_v = "self_checked"
+                canon_ev = {
+                    "evidence_id": geid,
+                    "result_id": ev_rid,
+                    "source_type": ev_stype,
+                    "source_ref": ev_sref,
+                    "quote": ev_quote,
+                    "correlation": ev_corr,
+                    "verification": ver_v,
+                }
+                if "note" in ev:
+                    canon_ev["note"] = redact_opt(ev["note"])
+                global_evidence.append(canon_ev)
+                ev_by_id[geid] = canon_ev
+            local_to_global[loc_id] = geid
+            ev_local_aliases.setdefault(geid, []).append(loc_id)
+            if geid not in prob_eids:
+                prob_eids.append(geid)
+        local_to_global_report[pid] = dict(local_to_global)
+
+        def remap_ids(id_list, ctx):
+            out_r = []
+            for raw_id in id_list:
+                if raw_id not in local_to_global:
+                    fail(f"diagnoses/{pid}.json: {ctx} references unknown local evidence_id {raw_id!r}")
+                gid = local_to_global[raw_id]
+                if gid not in out_r:
+                    out_r.append(gid)
+            return out_r
+
+        remapped_locs = []
+        seen_cl_ids = set()
+        for l_idx, loc in enumerate(diag.get("code_locations") or []):
+            if not isinstance(loc, dict):
+                fail(f"diagnoses/{pid}.json: code_locations[{l_idx}] must be an object")
+            lid = loc.get("id")
+            if not isinstance(lid, str) or not lid.strip() or lid in seen_cl_ids:
+                fail(f"diagnoses/{pid}.json: code_locations[{l_idx}] invalid or duplicate id {lid!r}")
+            seen_cl_ids.add(lid)
+            if not isinstance(loc.get("path"), str) or not loc["path"].strip():
+                fail(f"diagnoses/{pid}.json: code_location {lid} missing non-empty path")
+            if type(loc.get("line_start")) is not int or loc["line_start"] < 1:
+                fail(f"diagnoses/{pid}.json: code_location {lid} invalid line_start {loc.get('line_start')!r}")
+            if loc.get("line_end") is not None and (type(loc.get("line_end")) is not int or loc["line_end"] < loc["line_start"]):
+                fail(f"diagnoses/{pid}.json: code_location {lid} invalid line_end {loc.get('line_end')!r}")
+            if loc.get("role") not in CODE_ROLE_ENUM:
+                fail(f"diagnoses/{pid}.json: code_location {lid} invalid or missing role {loc.get('role')!r}")
+            if loc.get("inspected") is not True:
+                fail(f"diagnoses/{pid}.json: code_location {lid} must have inspected=true")
+            cl = {k: loc[k] for k in ("id", "path", "line_start", "line_end", "symbol", "role", "summary", "repo_revision", "inspected") if k in loc}
+            if "summary" in cl:
+                cl["summary"] = redact_opt(cl["summary"])
+            if "evidence_ids" in loc and isinstance(loc["evidence_ids"], list):
+                cl["evidence_ids"] = remap_ids(loc["evidence_ids"], f"code_location {lid}")
+            remapped_locs.append(cl)
+
+        remapped_hints = []
+        for h_idx, h in enumerate(diag.get("patch_hints") or []):
+            if not isinstance(h, dict):
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] must be an object")
+            if h.get("target") not in PATCH_TARGET_ENUM:
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] invalid target {h.get('target')!r}")
+            if not isinstance(h.get("intent"), str) or not h["intent"].strip():
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] requires non-empty intent")
+            if h.get("confidence") not in CONF_ENUM:
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] invalid confidence {h.get('confidence')!r}")
+            if h.get("target") == "autotest":
+                if not isinstance(h.get("location_ref"), str) or h["location_ref"] not in seen_cl_ids:
+                    fail(f"diagnoses/{pid}.json: autotest patch_hints[{h_idx}] requires valid location_ref")
+                if not isinstance(h.get("verification_hint"), str) or not h["verification_hint"].strip():
+                    fail(f"diagnoses/{pid}.json: autotest patch_hints[{h_idx}] requires non-empty verification_hint")
+            elif h.get("location_ref") is not None and (not isinstance(h["location_ref"], str) or h["location_ref"] not in seen_cl_ids):
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] invalid location_ref {h.get('location_ref')!r}")
+            if "verification_hint" in h and h["verification_hint"] is not None and not isinstance(h["verification_hint"], str):
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] verification_hint must be string or null")
+            rat = h.get("rationale_evidence_ids")
+            if not isinstance(rat, list) or not rat:
+                fail(f"diagnoses/{pid}.json: patch_hints[{h_idx}] requires non-empty rationale_evidence_ids")
+            ch = {k: h[k] for k in ("target", "intent", "location_ref", "verification_hint", "confidence") if k in h}
+            ch["intent"] = redact(ch["intent"])
+            if "verification_hint" in ch:
+                ch["verification_hint"] = redact_opt(ch["verification_hint"])
+            ch["rationale_evidence_ids"] = remap_ids(rat, f"patch_hints[{h_idx}]")
+            remapped_hints.append(ch)
+
+        p_obj = {
+            "problem_id": pid,
+            "title": redact(diag["title"]),
+            "category": d_cat,
+            "member_result_ids": m_ids,
+            "provisional_result_ids": pr_ids,
+            "representative_result_ids": rep_ids,
+            "total_affected_count": len(both_ids),
+            "members_ref": None,
+            "grouping_basis": gb_prob,
+            "consistency": diag["consistency"],
+            "symptom": redact(diag["symptom"]),
+            "cause": redact_opt(diag["cause"]),
+            "confidence": diag["confidence"],
+            "evidence_ids": prob_eids,
+            "code_locations": remapped_locs,
+            "patch_hints": remapped_hints,
+            "missing_evidence": [redact(x) for x in (diag.get("missing_evidence") or []) if isinstance(x, str)],
+            "recommendations": [redact(x) for x in diag["recommendations"]],
+            "suggested_next_action": diag["suggested_next_action"],
+            "app_logs_status": fold_app_logs_status(diag.get("app_logs_calls")),
+        }
+        if "consistency_notes" in diag:
+            if diag["consistency_notes"] is not None and not isinstance(diag["consistency_notes"], str):
+                fail(f"diagnoses/{pid}.json: consistency_notes must be string or null")
+            p_obj["consistency_notes"] = redact_opt(diag["consistency_notes"])
+        nmd_list = diag.get("needs_more_details")
+        if isinstance(nmd_list, list):
+            for req in nmd_list:
+                if isinstance(req, dict) and isinstance(req.get("result_id"), str) and req["result_id"] in fp_map:
+                    diag_nmd_rids.setdefault(pid, []).append(req["result_id"])
+        assembled_problems.append(p_obj)
+    elif gb_prob == "unresolved_remainder" or prob.get("level") == "unresolved_bucket":
+        has_unresolved_remainder = True
+        lbl = redact(str(prob.get("label") or pid).strip())
+        assembled_problems.append({
+            "problem_id": pid,
+            "title": f"Неразобранная группа: {lbl[:100]}",
+            "category": "unknown",
+            "member_result_ids": m_ids,
+            "provisional_result_ids": pr_ids,
+            "representative_result_ids": rep_ids,
+            "total_affected_count": len(both_ids),
+            "members_ref": None,
+            "grouping_basis": "unresolved_remainder",
+            "consistency": "insufficient_evidence",
+            "symptom": lbl,
+            "cause": None,
+            "confidence": "low",
+            "evidence_ids": [],
+            "code_locations": [],
+            "patch_hints": [],
+            "missing_evidence": ["Группа отмечена как unresolved_remainder и не проходила глубокую диагностику."],
+            "recommendations": ["Провести отдельный разбор этой группы или повторить запуск с расширенным бюджетом."],
+            "suggested_next_action": "collect_more_evidence",
+            "app_logs_status": "not_needed",
+        })
+    else:
+        fail(f"missing diagnoses/{pid}.json for problem {pid} (level={prob.get('level')!r}, grouping_basis={gb_prob!r}); only explicit unresolved_remainder/unresolved_bucket clusters may omit a diagnosis")
+
+if set(assigned_owner) != set(fp_map):
+    missing_ids = sorted(set(fp_map) - set(assigned_owner))
+    fail(f"unassigned active result_ids not covered by problems/P*.json: {missing_ids[:10]}")
+
+# 6. Populate results[] from inventory + fingerprints + assembled problems
+prob_cat_map = {p["problem_id"]: p["category"] for p in assembled_problems}
+prob_cons_map = {p["problem_id"]: p["consistency"] for p in assembled_problems}
+results_list = []
+diagnosed_count = 0
+provisional_count = 0
+unresolved_count = 0
+for rid in active_ids_inv:
+    fp = fp_map[rid]
+    owner_pid, slot = assigned_owner[rid]
+    cat_o = prob_cat_map[owner_pid]
+    if slot == "provisional":
+        basis = "provisional_bucket"
+        provisional_count += 1
+    elif cat_o == "unknown":
+        basis = "unresolved"
+        unresolved_count += 1
+    else:
+        basis = "direct_evidence"
+        diagnosed_count += 1
+    ret = fp.get("retries") if isinstance(fp.get("retries"), dict) else {}
+    res_name = fp.get("name")
+    if not isinstance(res_name, str) or not res_name.strip():
+        fail(f"fingerprints/active.json[{rid}] missing required non-empty name")
+    tc_r = fp.get("test_case_id")
+    if tc_r is not None and (not isinstance(tc_r, str) or not SAFE_ID_RE.fullmatch(tc_r)):
+        fail(f"fingerprints/active.json[{rid}] invalid test_case_id {tc_r!r}")
+    fn_r = fp.get("full_name")
+    if fn_r is not None and not isinstance(fn_r, str):
+        fail(f"fingerprints/active.json[{rid}] full_name must be string or null")
+    ha_raw = ret.get("hidden_attempts_count", 0)
+    if type(ha_raw) is not int or ha_raw < 0:
+        fail(f"fingerprints/active.json[{rid}] retries.hidden_attempts_count must be int >= 0, got {ha_raw!r}")
+    rsf_raw = ret.get("same_as_final")
+    if rsf_raw is not None and type(rsf_raw) is not bool:
+        fail(f"fingerprints/active.json[{rid}] retries.same_as_final must be boolean or null")
+    res_url = f"{trusted_origin}/launch/{launch_id}/tree/{rid}" if trusted_origin is not None else None
+    results_list.append({
+        "result_id": rid,
+        "test_case_id": tc_r,
+        "name": redact(res_name),
+        "full_name": redact_opt(fn_r),
+        "status": fp["status"],
+        "url": res_url,
+        "hidden_attempts": ha_raw,
+        "retry_same_as_final": rsf_raw,
+        "assignment": owner_pid,
+        "assignment_basis": basis,
+    })
+
+# 7. Populate passed_after_retry[] and muted_failures[] from inventory/summary.json
+if "passed_after_retry" not in inv or not isinstance(inv["passed_after_retry"], list):
+    fail("inventory/summary.json requires passed_after_retry list")
+par_raw = inv["passed_after_retry"]
+par_out = []
+for idx_p, item_p in enumerate(par_raw):
+    if not isinstance(item_p, dict):
+        fail(f"inventory passed_after_retry[{idx_p}] must be an object")
+    prid = item_p.get("result_id")
+    if not isinstance(prid, str) or not SAFE_ID_RE.fullmatch(prid):
+        fail(f"inventory passed_after_retry[{idx_p}] invalid result_id {prid!r}")
+    pname = item_p.get("name")
+    if not isinstance(pname, str) or not pname.strip():
+        fail(f"inventory passed_after_retry[{idx_p}] missing non-empty name")
+    if "failed_attempts" not in item_p or type(item_p["failed_attempts"]) is not int or item_p["failed_attempts"] < 1:
+        fail(f"inventory passed_after_retry[{idx_p}] requires integer failed_attempts >= 1, got {item_p.get('failed_attempts')!r}")
+    ptc = item_p.get("test_case_id")
+    if ptc is not None and (not isinstance(ptc, str) or not SAFE_ID_RE.fullmatch(ptc)):
+        fail(f"inventory passed_after_retry[{idx_p}] invalid test_case_id {ptc!r}")
+    pse = item_p.get("sample_error")
+    if pse is not None and not isinstance(pse, str):
+        fail(f"inventory passed_after_retry[{idx_p}] sample_error must be string or null")
+    par_out.append({
+        "result_id": prid,
+        "test_case_id": ptc,
+        "name": redact(pname),
+        "url": f"{trusted_origin}/launch/{launch_id}/tree/{prid}" if trusted_origin is not None else None,
+        "failed_attempts": item_p["failed_attempts"],
+        "sample_error": redact_opt(pse),
+    })
+
+if "muted_failures" not in inv or not isinstance(inv["muted_failures"], list):
+    fail("inventory/summary.json requires muted_failures list")
+muted_raw = inv["muted_failures"]
+muted_out = []
+for idx_m, item_m in enumerate(muted_raw):
+    if not isinstance(item_m, dict):
+        fail(f"inventory muted_failures[{idx_m}] must be an object")
+    mrid = item_m.get("result_id")
+    if not isinstance(mrid, str) or not SAFE_ID_RE.fullmatch(mrid):
+        fail(f"inventory muted_failures[{idx_m}] invalid result_id {mrid!r}")
+    mname = item_m.get("name")
+    if not isinstance(mname, str) or not mname.strip():
+        fail(f"inventory muted_failures[{idx_m}] missing non-empty name")
+    if item_m.get("status") not in FAIL_STATUS_ENUM:
+        fail(f"inventory muted_failures[{idx_m}] invalid status {item_m.get('status')!r}")
+    muted_out.append({
+        "result_id": mrid,
+        "name": redact(mname),
+        "status": item_m["status"],
+        "url": f"{trusted_origin}/launch/{launch_id}/tree/{mrid}" if trusted_origin is not None else None,
+    })
+
+# 8. Optional related-groups.json (strictly validated against schema)
+related_groups = []
+rg_path = trusted_run / "related-groups.json"
+if rg_path.is_symlink():
+    fail("related-groups.json is a symlink")
+elif rg_path.exists():
+    try:
+        rg_raw = json.loads(safe_read_file(trusted_run, "related-groups.json"))
+    except Exception as exc:
+        fail(f"related-groups.json error: {exc}")
+    if isinstance(rg_raw, dict) and isinstance(rg_raw.get("related_groups"), list):
+        rg_list = rg_raw["related_groups"]
+    elif isinstance(rg_raw, list):
+        rg_list = rg_raw
+    else:
+        fail("related-groups.json must be a JSON list or {'related_groups': [...]}")
+    active_pid_set = set(prob_cat_map)
+    seen_rg_ids = set()
+    seen_rg_pids = set()
+    for idx_g, rg in enumerate(rg_list):
+        if not isinstance(rg, dict):
+            fail(f"related-groups.json[{idx_g}] must be an object")
+        gid = rg.get("group_id")
+        if not isinstance(gid, str) or not RG_ID_RE.fullmatch(gid) or gid in seen_rg_ids:
+            fail(f"related-groups.json[{idx_g}] invalid or duplicate group_id {gid!r}")
+        seen_rg_ids.add(gid)
+        sc_rg = rg.get("shared_cause")
+        rat_rg = rg.get("rationale")
+        if not isinstance(sc_rg, str) or not sc_rg.strip():
+            fail(f"related-groups.json[{gid}] missing non-empty shared_cause")
+        if not isinstance(rat_rg, str) or not rat_rg.strip():
+            fail(f"related-groups.json[{gid}] missing non-empty rationale")
+        gpids = rg.get("problem_ids")
+        if not isinstance(gpids, list) or len(gpids) < 2 or len(gpids) != len(set(gpids)):
+            fail(f"related-groups.json[{gid}] requires >=2 unique problem_ids")
+        cats_g = set()
+        for gp in gpids:
+            if not isinstance(gp, str) or gp not in active_pid_set:
+                fail(f"related-groups.json[{gid}] references unknown or retired problem_id: {gp!r}")
+            if gp in seen_rg_pids:
+                fail(f"related-groups.json[{gid}] problem_id {gp} appears in multiple related_groups")
+            seen_rg_pids.add(gp)
+            if prob_cat_map[gp] == "unknown" or prob_cons_map[gp] == "mixed_problems":
+                fail(f"related-groups.json[{gid}] ineligible problem {gp}")
+            cats_g.add(prob_cat_map[gp])
+        if len(cats_g) > 1:
+            fail(f"related-groups.json[{gid}] mixes categories {sorted(cats_g)}")
+        related_groups.append({
+            "group_id": gid,
+            "problem_ids": list(gpids),
+            "shared_cause": redact(sc_rg),
+            "rationale": redact(rat_rg),
+        })
+
+# 9. Write bounded & redacted evidence/<EID>.json snapshots
+written_snaps = []
+existing_snaps = []
+unresolved_snaps = []
+for ev_obj in global_evidence:
+    eid = ev_obj["evidence_id"]
+    src_txt, need_write = resolve_source_text(ev_obj, ev_local_aliases.get(eid, []))
+    if src_txt is None:
+        unresolved_snaps.append({"evidence_id": eid, "result_id": ev_obj["result_id"], "source_type": ev_obj["source_type"], "source_ref": ev_obj["source_ref"]})
+    elif need_write:
+        snap_payload = {"evidence_id": eid, "result_id": ev_obj["result_id"], "source_ref": ev_obj["source_ref"], "source_text": src_txt}
+        rel_w = safe_write_json(trusted_run, snap_payload, "evidence", f"{eid}.json", max_bytes=MAX_EVIDENCE_SNAP_BYTES)
+        written_snaps.append(rel_w)
+    else:
+        existing_snaps.append(f"evidence/{eid}.json")
+
+# 10. Compute coverage, limitations, pending_limitations & validation
+limitations = []
+for ln in cli_limitations:
+    if ln not in limitations:
+        limitations.append(ln)
+
+req_lim_items = []
+details_hard_incomplete = has_unresolved_remainder
+has_soft_incomplete = has_unresolved_remainder or (provisional_count > 0)
+all_reps_unavailable = bool(assembled_problems)
+for p_obj in assembled_problems:
+    pid = p_obj["problem_id"]
+    if p_obj["grouping_basis"] == "unresolved_remainder":
+        req_lim_items.append((pid, None, "unresolved_remainder"))
+        continue
+    for req_rid in diag_nmd_rids.get(pid, []):
+        st_r = fp_map[req_rid].get("acquisition_state")
+        if st_r in ("skipped_budget", "skipped_unsafe"):
+            details_hard_incomplete = True
+            has_soft_incomplete = True
+            if (pid, req_rid, st_r) not in req_lim_items:
+                req_lim_items.append((pid, req_rid, st_r))
+    check_ids = p_obj["representative_result_ids"] or p_obj["member_result_ids"] or p_obj["provisional_result_ids"]
+    for rid in check_ids:
+        fp = fp_map[rid]
+        lvl = fp.get("acquisition_level")
+        st = fp.get("acquisition_state")
+        if st not in ("unavailable", "skipped_unsafe"):
+            all_reps_unavailable = False
+        need_lim = (st in INCOMPLETE_REP_STATES) or (lvl == "L3" and st == "partial")
+        if need_lim:
+            details_hard_incomplete = True
+            has_soft_incomplete = True
+            if (pid, rid, st) not in req_lim_items:
+                req_lim_items.append((pid, rid, st))
+        elif st == "partial":
+            has_soft_incomplete = True
+
+pending_limitations = []
+all_req_rids_lim = {r for _, r, _ in req_lim_items if r}
+used_lim_idxs = set()
+used_lim_norms = set()
+for pid_l, rid_l, st_l in req_lim_items:
+    need_toks = [pid_l, st_l] + ([rid_l] if rid_l else [])
+    other_rids = (all_req_rids_lim - {rid_l}) if rid_l else set()
+    matched_idx = None
+    matched_norm = None
+    for idx_l, ln in enumerate(limitations):
+        if idx_l in used_lim_idxs:
+            continue
+        ln_norm = re.sub(r"\s+", " ", ln).strip().lower()
+        if ln_norm in used_lim_norms:
+            continue
+        if not all(tok_in(t, ln) for t in need_toks):
+            continue
+        if other_rids and any(tok_in(orid, ln) for orid in other_rids):
+            continue
+        if has_nonempty_reason(ln, need_toks):
+            matched_idx = idx_l
+            matched_norm = ln_norm
+            break
+    if matched_idx is None:
+        pending_limitations.append({"problem_id": pid_l, "result_id": rid_l, "state": st_l})
+    else:
+        used_lim_idxs.add(matched_idx)
+        used_lim_norms.add(matched_norm)
+
+if active_failures == 0:
+    details_status = "complete"
+elif all_reps_unavailable and not has_unresolved_remainder and all(fp_map[r].get("acquisition_level") == "L0" for r in active_ids_inv):
+    details_status = "unavailable"
+elif has_soft_incomplete:
+    details_status = "partial"
+else:
+    details_status = "complete"
+if details_override is not None:
+    if details_hard_incomplete and details_override == "complete":
+        fail("--details-status complete contradicts skipped/failed/truncated/L3-partial/unresolved_remainder states")
+    details_status = details_override
+
+if active_failures == 0:
+    diag_status = "complete"
+elif has_unresolved_remainder and diagnosed_count == 0 and provisional_count == 0 and all(p["grouping_basis"] == "unresolved_remainder" for p in assembled_problems):
+    diag_status = "unavailable"
+elif provisional_count > 0 or has_unresolved_remainder:
+    diag_status = "partial"
+else:
+    diag_status = "complete"
+if diagnosis_override is not None:
+    if (provisional_count > 0 or has_unresolved_remainder) and diagnosis_override == "complete":
+        fail("--diagnosis-status complete contradicts provisional or unresolved_remainder assignments")
+    diag_status = diagnosis_override
+
+expected_acq = min((inv_comp, details_status), key=lambda x: COMP_RANK[x])
+cov_obj = {
+    "inventory": inv_comp,
+    "details": details_status,
+    "diagnosis": diag_status,
+    "reported_results": m_pl.get("reported_total_elements"),
+    "unique_results": unique_results,
+    "passed": inv_counts.get("passed"),
+    "skipped": inv_counts.get("skipped"),
+    "muted": inv_counts.get("muted"),
+    "hidden": inv_counts.get("hidden"),
+    "passed_after_retry_count": inv_counts.get("passed_after_retry_count"),
+    "active_failures": active_failures,
+    "diagnosed_count": diagnosed_count,
+    "provisional_count": provisional_count,
+    "unresolved_count": unresolved_count,
+    "limitations": limitations,
+    "warnings": [redact(w) for w in (manifest.get("warnings") or []) if isinstance(w, str)],
+}
+
+# 11. Sharding (active_failures > shard_threshold, chunked by BOTH count AND exact serialized UTF-8 byte cap!)
+def chunk_by_count_and_bytes(items, max_items, max_bytes):
+    chunks = []
+    cur = []
+    cur_est = 4
+    def _ser_len(arr):
+        return len((json.dumps(arr, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    for it in items:
+        single_len = _ser_len([it])
+        if single_len > max_bytes:
+            fail(f"single shard item exceeds byte cap ({single_len}B > {max_bytes}B)")
+        s_it = json.dumps(it, ensure_ascii=False, indent=2)
+        it_delta = len(s_it.encode("utf-8")) + 2 * (s_it.count("\n") + 1) + 2
+        if cur:
+            too_many = len(cur) >= max_items
+            near_cap = (cur_est + it_delta) > (max_bytes - 4096)
+            if too_many or (near_cap and _ser_len(cur + [it]) > max_bytes):
+                chunks.append(cur)
+                cur = []
+                cur_est = 4
+        cur.append(it)
+        cur_est += it_delta
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+sharded = active_failures > shard_threshold
+if sharded:
+    res_files = []
+    for c_idx, chunk in enumerate(chunk_by_count_and_bytes(results_list, SHARD_CHUNK_SIZE, MAX_SHARD_JSON_BYTES), 1):
+        res_files.append(safe_write_json(trusted_run, chunk, "shards", f"results-{c_idx:03d}.json"))
+    ev_files = []
+    for c_idx, chunk in enumerate(chunk_by_count_and_bytes(global_evidence, SHARD_CHUNK_SIZE, MAX_SHARD_JSON_BYTES), 1):
+        ev_files.append(safe_write_json(trusted_run, chunk, "shards", f"evidence-{c_idx:03d}.json"))
+    for p_obj in assembled_problems:
+        pid = p_obj["problem_id"]
+        m_rel = safe_write_json(trusted_run, {
+            "problem_id": pid,
+            "member_result_ids": p_obj["member_result_ids"],
+            "provisional_result_ids": p_obj["provisional_result_ids"],
+        }, "shards", f"members-{pid}.json")
+        p_obj["member_result_ids"] = []
+        p_obj["provisional_result_ids"] = []
+        p_obj["members_ref"] = m_rel
+    shards_obj = {"results_files": res_files, "evidence_files": ev_files}
+    root_results, root_evidence = [], []
+else:
+    shards_obj = None
+    root_results, root_evidence = results_list, global_evidence
+
+triage_doc = {
+    "schema_version": "1.0",
+    "analysis_only": True,
+    "run_id": run_id,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "scope": scope_obj,
+    "coverage": cov_obj,
+    "shards": shards_obj,
+    "results": root_results,
+    "problems": assembled_problems,
+    "evidence": root_evidence,
+    "related_groups": related_groups,
+    "passed_after_retry": par_out,
+    "muted_failures": muted_out,
+    "validation": {
+        "structure": "not_checked",
+        "membership": "not_checked",
+        "evidence_quotes": "not_checked",
+        "code_locations": "not_checked",
+        "acquisition": expected_acq,
+    },
+}
+
+out_rel = safe_write_json(trusted_run, triage_doc, "triage-result.json")
+print(json.dumps({
+    "ok": True,
+    "triage_path": out_rel,
+    "sharded": sharded,
+    "active_failures": active_failures,
+    "problems_count": len(assembled_problems),
+    "evidence_count": len(global_evidence),
+    "evidence_snapshots_written": len(written_snaps),
+    "evidence_snapshots_reused": len(existing_snaps),
+    "unresolved_evidence_snapshots": unresolved_snaps,
+    "pending_limitations": pending_limitations,
+    "local_to_global_map": local_to_global_report,
+}, ensure_ascii=False, indent=2))
+```
+
+**Fallback без Python (и профиль `minimal`):** в `workspace`/`isolated` без Python собери `triage-result.json` вручную строго по [`../../../schemas/triage-result.schema.json`](../../../schemas/triage-result.schema.json) и разделу 1 в [reporting.md](reporting.md) (ремаппинг `P<NNN>-E<NN>` → `E001`.. с дедупликацией по `(result_id, source_ref, quote)` во всех трёх полях ссылок, сохранение очищенных 4-польных `evidence/<EID>.json`, `validation.{structure,membership,evidence_quotes,code_locations}: "self_checked"` и честный `validation.acquisition`); в профиле `minimal` держи эквивалентную структуру только в памяти без записи на диск.
