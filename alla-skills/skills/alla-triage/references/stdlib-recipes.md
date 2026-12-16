@@ -42,15 +42,15 @@ MAX_RAW_MSG_BYTES = 64 * 1024
 MAX_RAW_TRACE_BYTES = 256 * 1024
 MAX_RAW_PRE_REDACT_BYTES = 1024 * 1024
 MAX_TOTAL_RAW_L0_BYTES = 50 * 1024 * 1024
-U_WORD_ESC_RE = re.compile(r"(\\+)u00([2-7][0-9a-fA-F])")
-JSON_STR_END_RE = re.compile(r'\\*"\s*(?:[}\]]|,\s*(?:\\*"|[\{\[]))')
-JSON_KEY_LINE_RE = re.compile(r'(?:\\*")[^"\r\n]{1,120}(?:\\*")\s*:')
+U_WORD_ESC_RE = re.compile(r"(?<!\\)(\\+)u00([2-7][0-9a-fA-F])")
+JSON_STR_END_RE = re.compile(r'(?<!\\)\\*"[ \t]{0,32}(?:[}\]]|,[ \t]{0,32}(?:\\{0,8}"|[\{\[]))')
+JSON_KEY_LINE_RE = re.compile(r'(?:\\{0,8}")[^"\r\n]{1,120}(?:\\{0,8}")[ \t]{0,16}:')
 SENSITIVE_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|api[-_]?key|access[-_]?token|auth|credential|private[-_]?key|cookie)")
 REV_KEY_RE = re.compile(r"^(?:git[._-]?(?:commit|sha|rev(?:ision)?)|commit(?:[._-]?sha)?|vcs[._-]?rev(?:ision)?|build[._-]?rev(?:ision)?|ci[._-]?commit[._-]?sha|revision)$", re.I)
 REV_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{3,63}$")
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----")
 SECRET_RES = (
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), "[REDACTED]"),
     (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]+\Z"), r"\1[REDACTED]"),
     (re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://[^/\s:@]*:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
@@ -444,12 +444,29 @@ def ensure_safe_subpath(trusted_root, *parts, create_dirs=False):
         raise ValueError(f"Parent escapes trusted root: {cur.parent}")
     return cur
 
+def redact_pem_blocks(text):
+    if "PRIVATE KEY-----" not in text:
+        return text
+    out, pos = [], 0
+    while True:
+        m_b = PEM_BEGIN_RE.search(text, pos)
+        if not m_b:
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos : m_b.start()])
+        out.append("[REDACTED]")
+        m_e = PEM_END_RE.search(text, m_b.end())
+        if not m_e:
+            return "".join(out)
+        pos = m_e.end()
+
 def redact(text):
     if not isinstance(text, str):
         return ""
     text = clean_utf8(text)
     if "u00" in text and "\\" in text:
         text = U_WORD_ESC_RE.sub(_decode_u_word, text)
+    text = redact_pem_blocks(text)
     for rx, rep in SECRET_RES:
         text = rx.sub(rep, text)
     return redact_kv_values(text)
@@ -1120,7 +1137,7 @@ print(json.dumps({
 ## Рецепт 2: Безопасное извлечение из большого / spilled JSON ответа MCP (одиночный результат, выбранное вложение, второй проход сохранения или страница списка)
 
 **Аргументы:**
-- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json_or_dash> <run_dir_or_dash> <expected_result_id> [--level L1|L2|L3] [comma_corr_keys]` *(сводка ≤ 8192 байт UTF-8; передай `-` вместо `<spill_json>` для чтения короткого inline JSON ответа MCP из `stdin` — например при падении в `@BeforeAll`/setup без spill-файла — и всегда передавай `--level L3` при разборе ответа L3, чтобы `acquisition_level: "L3"` и канонический `evidence/raw/<expected_result_id>-L3.json` создавались автоматически даже при пустых `scenario`/`fixtures`/`attachments` (`empty_l3_details: true`) или одном скриншоте, а наличие реальных непустых текстовых вложений отдельно отражалось в `has_text_attachments: true|false`; при передаче `<run_dir>` автоматически сохраняет ограниченную ≤ 1 МБ очищенную выдержку результата в неизменяемый `evidence/raw/<expected_result_id>-L1.json` / `-L2.json` / `-L3.json` (при новом содержимом того же уровня — версионированный `-v2.json`..`-v9.json`), очищенные текстовые вложения в `evidence/attachments/<expected_result_id>/` **в строгом порядке приоритета** — шаг падения с ошибкой/прямой корреляцией → прямое совпадение `correlation_id` результата/шага + ошибка в том же событии → прямое совпадение `correlation_id` результата/шага → 1-hop от прямого `correlation_id` → расширенные корреляции из других вложений → прочие ошибки → `own_attachment` → прочие — и скриншоты в `evidence/screenshots/<expected_result_id>/`)*
+- Одиночный результат (`L1`/`L2`/`L3`): `<spill_json_or_dash> <run_dir_or_dash> <expected_result_id> [--level L1|L2|L3] [comma_corr_keys]` *(сводка ≤ 8192 байт UTF-8; передай `-` вместо `<spill_json>` для чтения короткого inline JSON ответа MCP из `stdin` — например при падении в `@BeforeAll`/setup без spill-файла — и всегда передавай `--level L3` при разборе ответа L3, чтобы `acquisition_level: "L3"` и канонический `evidence/raw/<expected_result_id>-L3.json` создавались автоматически даже при пустых `scenario`/`fixtures`/`attachments` (`empty_l3_details: true`) или одном скриншоте, а наличие реальных непустых текстовых вложений отдельно отражалось в `has_text_attachments: true|false`; при передаче `<run_dir>` автоматически сохраняет ограниченную ≤ 1 МБ очищенную выдержку результата в неизменяемый `evidence/raw/<expected_result_id>-L1.json` / `-L2.json` / `-L3.json` (при новом содержимом того же уровня — версионированный `-v2.json`..`-v9.json`), очищенные текстовые вложения в `evidence/attachments/<expected_result_id>/` **в эвристическом диагностическом приоритете** — уникальные вложения раньше повторов однотипных чистых запросов без ошибок и без диагностических `WARN` (`max_p == 0`, ≤ 262 144 символов, ≥ 12 букв/цифр шаблона) и точных дублей очищенного содержимого; внутри уникальных: ошибки с прямой/1-hop корреляцией → ошибки шага падения → ошибки по расширенной корреляции → прочие не-чужие ошибки (`HTTP 4xx/5xx`, `*Exception`/`*Error`, `ERROR`/`FATAL`, ненулевые бизнес-коды, ошибки `upstream`; внутри уровня: ответы/логи → нейтральные → запросы) → прямо-коррелированные не-запросы (ответы/логи/нейтральные) → прямо-коррелированные запросы → 1-hop/расширенные совпадения → чужие ошибки → диагностические `WARN` → прочие не-запросы (ответы/логи/нейтральные) → прочие запросы → прочие, а повторные/однотипные дубли запросов уходят в конец очереди сохранения — и скриншоты в `evidence/screenshots/<expected_result_id>/`)*
 - Выбранное текстовое вложение (`L3` drilldown, строго read-only — на диск ничего не пишет): `<spill_json> <run_dir_or_dash> <expected_result_id> --attachment <att_id_or_name> [offset_chars] [limit_chars] [search_query]` *(работает по префиксу до 10 МБ UTF-8, выдаёт очищенный от секретов фрагмент или совпадения поиска ≤ 16384 байт UTF-8; в режиме поиска `char_offset` — 0-индекс начала совпавшей строки, выдаётся не более одной записи на совпавшую строку; бинарные вложения, встроенные `<svg>` даже с BOM/комментариями, `data:` URI без текстового MIME или с бинарным хвостом и картинки отклоняются с явной ошибкой без дампа base64)*
 - Второй проход сохранения оставшихся текстовых вложений (`L3`, если в первом проходе сработал лимит 20 файлов / 25 МБ): `<spill_json> <run_dir> <expected_result_id> --save-attachments <id_or_name_or_glob,...> [extra_selector ...]` *(принимает ID, точные имена — все точные селекторы разрешаются глобально раньше любых glob-масок — или glob-маски через запятую / отдельными аргументами, например `"TR_*,*tariff*"`; заранее резервирует слот постоянного манифеста `evidence/raw/<expected_result_id>-saved-pass-<N>.json` до записи файлов и завершается с кодом `1` при невозможности записать манифест; возвращает `manifest_saved_to` в сводке ≤ 8192 байт)*
 - Страница списка (`L0` list-режим): `<spill_json> <run_dir_or_dash> [--list]` *(аргумент 3 опущен или равен `--list` — возвращает компактную очищенную сводку страницы и метаданные пагинации ≤ 4096 байт; для полной сборки `inventory/summary.json` передай этот же spill-файл напрямую в Рецепт 1)*
@@ -1132,7 +1149,7 @@ print(json.dumps({
 - редактирование секретов (включая многострочные и оборванные PEM-блоки, многострочные массивы и вложенные объекты под чувствительными ключами, `*_token`/`*_secret`/`*_password`/`api_key`/`private_key` и схемы `token=Bearer ...`) выполняется по **целому** логическому тексту **до** разбиения на строки, поиска, сохранения на диск и вывода;
 - автоматическое сохранение ограниченной (≤ 1 МБ) очищенной сводки результата в неизменяемый файл по уровню сбора `evidence/raw/<expected_id>-L1.json` / `-L2.json` / `-L3.json` (`message` ≤ 64 КБ, `trace` ≤ 256 КБ, `failed_step_*` с флагами усечения, приоритетные `log_extracts` и `all_attachments`, поэтому эскалация `L1 → L2 → L3` никогда не блокирует более богатый снимок!) и **приоритетное** сохранение очищенных текстовых вложений в `evidence/attachments/<expected_id>/att-N-<slug>.txt` (без перезаписи и симлинков, до 20 вложений и 25 МБ суммарно, каждый файл строго ≤ 10 МБ UTF-8 **после** редактирования, с флагом `saved_truncated` при обрезке; при нехватке лимита оставшиеся нужные вложения добираются вторым проходом `--save-attachments` с сохранением постоянного манифеста `evidence/raw/<expected_id>-saved-pass-<N>.json`), плюс каталог `all_attachments` (до 30 приоритетных записей в stdout и до 250 в raw-снимке с `attachment_id`, `name`, `kind`, `size_bytes`, `saved_to`); для JSON-массивов `log_extracts` форматирует элементы компактно — дословные цитаты для `evidence/<EID>.json` бери из сохранённого файла или среза `--attachment`;
 - разбор корневого `scenario` + `fixtures` с **независимым** сохранением `failed_step_message` / `failed_step_trace` (даже если есть result-level сообщение!), `failed_step_attachment_ids` и редактированных `secondary_failures`;
-- классификация вложений по байтовому лимиту (10 МБ UTF-8), разделение границ событий для JSON-массивов, запрет 1-hop расширения на неоднозначных многооперационных строках, значения корреляции длиной 1–256 символов, **приоритет отбора и сжатия строк `ERROR`/ненулевой бизнес-`*Code` (`statusCode`, `bankErrorCode`, `resultCode` и т.д.)/непустой `*errorMessage`/`HTTP 4xx–5xx` > `WARN` > `INFO`** (без ложных срабатываний на `statusCode: 200`/`errorCode: 0`/`errorMessage: null`), непустая fallback-выдержка (первые 4 + последние 4 непустые строки с `fallback_excerpt: true`, включая непустой ответ вроде `[]`) для `own_attachment` без явных маркеров ошибки и **центрированное окно 600 символов** вокруг совпадения ошибки/бизнес-кода на длинных строках логов пода;
+- классификация вложений по байтовому лимиту (10 МБ UTF-8), разделение границ событий для JSON-массивов, запрет 1-hop расширения на неоднозначных многооперационных строках и защита `step_corr_pairs`/`base_pairs`/1-hop/сопоставления общих логов от конфликтующих значений установленных однозначных `correlation_id`, значения корреляции длиной 1–256 символов, **приоритет отбора (в т.ч. при 12-строчном отсечении), сохранения и сжатия строк `ERROR`/исключений (`*Exception`, PascalCase `*Error` вроде `AssertionError`/`TypeError`/`XError`)/ненулевых бизнес-`*Code` (`statusCode`, `bankErrorCode`, `resultCode` и т.д.)/непустых `*errorMessage` любой длины/`HTTP 4xx–5xx` (включая `503 Service Unavailable`, HTML-страницы шлюзов `<h1>503</h1>`, `"status": 503`, `Status: 503`, `Response code: 503` и ошибки `upstream`) > диагностических `WARN` отказа/таймаута > `INFO`** (без ложных срабатываний на `statusCode: 200`/`206`, `errorCode: 0`, `error`/`*Error`/`*Exception` со значением `null`/`false`/`0.0` в KV/JSON/XML, `amount: 500`, `status=503.50`), **демотирование точных дублей очищенного содержимого (для необрезанных вложений) и повторяющихся однотипных чистых HTTP-запросов без ошибок и без диагностических `WARN` (`max_p == 0`, необрезанные ≤ 262 144 символов, ≥ 12 букв/цифр шаблона)** в конец 20-файловой очереди, эвристическое предпочтение ответов/логов и нейтральных вложений перед чистыми запросами внутри сопоставимых уровней (при сохранении приоритета коррелированных вложений операции над некоррелированными), непустая fallback-выдержка (первые 4 + последние 4 непустые строки с `fallback_excerpt: true`, включая непустой ответ вроде `[]`) для `own_attachment` без явных маркеров ошибки и **центрированное окно 600 символов** вокруг совпадения ошибки/бизнес-кода на длинных строках логов пода;
 - кросс-платформенно (и для LF, и для CRLF) гарантированно **валидный JSON** (включая очистку одиноких UTF-16 суррогатов) в пределах бюджета режима (`≤ 8192` байт для сводки результата и `--save-attachments`, `≤ 16384` байт для `--attachment`, `≤ 4096` байт для `--list`) с логарифмическим усечением списков и точным флагом `truncated` на любую потерю данных.
 
 ```python
@@ -1158,7 +1175,7 @@ MAX_DETAILS_LOG_EXTRACTS = 30
 MAX_DETAILS_CATALOG_ATTS = 250
 MAX_PASS_MANIFEST_BYTES = 256 * 1024
 LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
-U_WORD_ESC_RE = re.compile(r"(\\+)u00([2-7][0-9a-fA-F])")
+U_WORD_ESC_RE = re.compile(r"(?<!\\)(\\+)u00([2-7][0-9a-fA-F])")
 IMG_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 BIN_MIMES = frozenset({
@@ -1176,11 +1193,11 @@ TEXT_DATA_URI_MIMES = frozenset({
     "application/json", "application/xml", "application/x-ndjson",
 })
 BIN_MIME_HINT_RE = re.compile(r"(?:^(?:image|video|audio)/|pdf|zip|gzip|octet-stream|tar|compressed|rar|7z|spreadsheet|wordprocessing|presentation)", re.I)
-JSON_STR_END_RE = re.compile(r'\\*"\s*(?:[}\]]|,\s*(?:\\*"|[\{\[]))')
-JSON_KEY_LINE_RE = re.compile(r'(?:\\*")[^"\r\n]{1,120}(?:\\*")\s*:')
+JSON_STR_END_RE = re.compile(r'(?<!\\)\\*"[ \t]{0,32}(?:[}\]]|,[ \t]{0,32}(?:\\{0,8}"|[\{\[]))')
+JSON_KEY_LINE_RE = re.compile(r'(?:\\{0,8}")[^"\r\n]{1,120}(?:\\{0,8}")[ \t]{0,16}:')
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----")
 SECRET_RES = (
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), "[REDACTED]"),
     (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(bearer\s+|api-token\s+)[A-Za-z0-9._~+/=-]+\Z"), r"\1[REDACTED]"),
     (re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://[^/\s:@]*:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
@@ -1504,12 +1521,29 @@ def redact_kv_values(text):
     out.append(text[pos:])
     return "".join(out)
 
+def redact_pem_blocks(text):
+    if "PRIVATE KEY-----" not in text:
+        return text
+    out, pos = [], 0
+    while True:
+        m_b = PEM_BEGIN_RE.search(text, pos)
+        if not m_b:
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos : m_b.start()])
+        out.append("[REDACTED]")
+        m_e = PEM_END_RE.search(text, m_b.end())
+        if not m_e:
+            return "".join(out)
+        pos = m_e.end()
+
 def redact(text):
     if not isinstance(text, str):
         return ""
     text = clean_utf8(text)
     if "u00" in text and "\\" in text:
         text = U_WORD_ESC_RE.sub(_decode_u_word, text)
+    text = redact_pem_blocks(text)
     for rx, rep in SECRET_RES:
         text = rx.sub(rep, text)
     return redact_kv_values(text)
@@ -2608,8 +2642,17 @@ if node_trace_raw and node_trace_raw != res_trace_raw:
     step_trace, st_post_t = cap_utf8_text(redact(st_pre), MAX_RAW_TRACE_BYTES)
     step_trace_trunc = st_pre_t or st_post_t
 
+def single_valued_keys(pairs):
+    by_k = {}
+    for k, v in pairs:
+        by_k.setdefault(k, set()).add(v)
+    return frozenset(k for k, vs in by_k.items() if len(vs) == 1)
+
+def has_key_conflict(pairs, trusted_pairs, single_keys):
+    return bool(single_keys) and any(k in single_keys and (k, v) not in trusted_pairs for k, v in pairs)
+
 seed_pairs = frozenset(extract_pairs(f"{msg}\n{trace}\n{step_msg or ''}\n{step_trace or ''}"))
-own_pairs = set(seed_pairs)
+single_val_seed_keys = single_valued_keys(seed_pairs)
 step_corr_pairs = set()
 text_atts, screenshots, shot_errors, att_errors, all_attachments = [], [], [], [], []
 
@@ -2687,6 +2730,7 @@ for idx, (aid_raw, att) in enumerate(att_entries):
     if size_capped:
         was_truncated = True
     has_own_corr = False
+    own_att_pairs = frozenset()
     if raw_size_capped:
         kind = "truncated_unclassified"
     else:
@@ -2697,11 +2741,9 @@ for idx, (aid_raw, att) in enumerate(att_entries):
         if max_per_key <= 1:
             kind = "own_attachment"
             has_own_corr = bool(by_key)
-            for k, vs in by_key.items():
-                for v in vs:
-                    own_pairs.add((k, v))
-                    if aid in all_step_atts:
-                        step_corr_pairs.add((k, v))
+            own_att_pairs = frozenset((k, v) for k, vs in by_key.items() for v in vs)
+            if aid in all_step_atts and own_att_pairs and not has_key_conflict(own_att_pairs, seed_pairs, single_val_seed_keys):
+                step_corr_pairs.update(own_att_pairs)
         elif max_per_key <= 3:
             kind = "ambiguous_multi_op"
         else:
@@ -2718,54 +2760,154 @@ for idx, (aid_raw, att) in enumerate(att_entries):
     if size_capped:
         cat_entry["saved_truncated"] = True
     all_attachments.append(cat_entry)
-    text_atts.append((aid, name, red_content, kind, idx, cat_pos, has_own_corr))
+    text_atts.append((aid, name, red_content, kind, idx, cat_pos, has_own_corr, own_att_pairs, size_capped))
 
 OK_CODES = frozenset({
     "0", "00", "000", "0000",
     "ok", "success", "succeeded", "passed", "accepted", "true", "false", "null", "none", "nil",
 })
-HTTP_OK_CODES = frozenset({"200", "201", "202", "204"})
+HTTP_OK_CODES = frozenset({"200", "201", "202", "204", "206"})
 ZERO_NUM_RE = re.compile(r"^[+-]?0+(?:\.0+)?$")
 ERR_CODE_KEY_RE = re.compile(r"(?:err|error|fault)_?code$", re.I)
 BIZ_CODE_KV_RE = re.compile(
-    r'(?:\\*["\'])?\b([A-Za-z0-9_]*(?:status|result|return|response|err|error|fault)_?code)\b(?:\\*["\'])?\s*[:=]\s*(?:\\*["\'])?([+-]?[A-Za-z0-9][A-Za-z0-9_.-]{0,39})(?:\\*["\'])?',
+    r'(?:\\{0,4}["\'])?\b([A-Za-z0-9_]{0,64}(?:status|result|return|response|err|error|fault)_?code)\b(?:\\{0,4}["\'])?[ \t]{0,16}[:=][ \t]{0,16}(?:\\{0,4}["\'])?([+-]?[A-Za-z0-9][A-Za-z0-9_.-]{0,39})(?:\\{0,4}["\'])?',
     re.I,
 )
 BIZ_CODE_SP_RE = re.compile(
-    r'\b([A-Za-z0-9_]*(?:status|result|return|response|err|error|fault)_?code)\s+([+-]?\d[A-Za-z0-9_.-]{0,39}|[A-Z]{1,8}[-_]\d[A-Za-z0-9_.-]{0,31})\b',
+    r'\b([A-Za-z0-9_]{0,64}(?:status|result|return|response|err|error|fault)_?code)[ \t]{1,16}([+-]?\d[A-Za-z0-9_.-]{0,39}|[A-Z]{1,8}[-_]\d[A-Za-z0-9_.-]{0,31})\b',
     re.I,
 )
 BIZ_CODE_XML_RE = re.compile(
-    r'<(?:[A-Za-z0-9_.-]+:)?([A-Za-z0-9_]*(?:status|result|return|response|err|error|fault)_?code)\b[^>]*>\s*([+-]?[A-Za-z0-9][A-Za-z0-9_.-]{0,39})\s*</',
+    r'<(?:[A-Za-z0-9_.-]{1,64}:)?([A-Za-z0-9_]{0,64}(?:status|result|return|response|err|error|fault)_?code)\b[^<>\r\n]{0,512}>[ \t]{0,32}([+-]?[A-Za-z0-9][A-Za-z0-9_.-]{0,39})[ \t]{0,32}</',
     re.I,
 )
-BIZ_ERR_MSG_RE = re.compile(
-    r'(?:\\*["\'])?\b[A-Za-z0-9_]*(?:err|error|fault)_?(?:message|msg|text|desc(?:ription)?|string)\b(?:\\*["\'])?\s*[:=]\s*'
-    r'(?:(?:\\*")([^\r\n"]+)(?:\\*")|\'([^\r\n\']+)\'|([^\s"\',;}\]]+))',
+BIZ_ERR_MSG_KEY_RE = re.compile(
+    r'(?:(?<!\\)\\{1,4})?["\']?\b[A-Za-z0-9_]{0,64}(?:err|error|fault)_?(?:message|msg|text|desc(?:ription)?|string)\b(?:(?<!\\)\\{1,4})?["\']?[ \t]{0,16}[:=][ \t]{0,16}',
     re.I,
 )
-BIZ_ERR_MSG_XML_RE = re.compile(
-    r'<(?:[A-Za-z0-9_.-]+:)?[A-Za-z0-9_]*(?:err|error|fault)_?(?:message|msg|text|desc(?:ription)?|string)\b[^>]*>\s*([^<\r\n]+?)\s*</',
+BIZ_ERR_MSG_XML_OPEN_RE = re.compile(
+    r'<(?:[A-Za-z0-9_.-]{1,64}:)?[A-Za-z0-9_]{0,64}(?:err|error|fault)_?(?:message|msg|text|desc(?:ription)?|string)\b[^<>\r\n]{0,512}>',
     re.I,
 )
 BIZ_FAIL_STATUS_RE = re.compile(
-    r'(?:\\*["\'])?\b(?:status|state|result|outcome)\b(?:\\*["\'])?\s*[:=]\s*(?:\\*["\'])?(?:FAILED|ERROR|REJECTED|DECLINED|DENIED|FAULT|ABORTED|TIMEOUT|TIMED_OUT|UNSUCCESSFUL)(?:\\*["\'])?\b',
+    r'(?:\\{0,4}["\'])?\b(?:status|state|result|outcome)\b(?:\\{0,4}["\'])?[ \t]{0,16}[:=][ \t]{0,16}(?:\\{0,4}["\'])?(?:FAILED|ERROR|REJECTED|DECLINED|DENIED|FAULT|ABORTED|TIMEOUT|TIMED_OUT|UNSUCCESSFUL|UNAVAILABLE)(?:\\{0,4}["\'])?\b',
     re.I,
+)
+HTTP_ERR_STATUS_RE = re.compile(
+    r"(?:\bHTTP(?:/[0-9.]+)?[ \t]+[45]\d\d(?![\w]|\.\d)"
+    r"|\b(?:400[ \t]+Bad[ \t]+Request|401[ \t]+Unauthorized|403[ \t]+Forbidden|404[ \t]+Not[ \t]+Found"
+    r"|405[ \t]+Method[ \t]+Not[ \t]+Allowed|408[ \t]+Request[ \t]+Time-?out|409[ \t]+Conflict"
+    r"|413[ \t]+(?:Payload|Request[ \t]+Entity)[ \t]+Too[ \t]+Large|415[ \t]+Unsupported[ \t]+Media[ \t]+Type"
+    r"|422[ \t]+Unprocessable[ \t]+(?:Entity|Content)|429[ \t]+Too[ \t]+Many[ \t]+Requests"
+    r"|500[ \t]+Internal[ \t]+Server[ \t]+Error|501[ \t]+Not[ \t]+Implemented|502[ \t]+Bad[ \t]+Gateway"
+    r"|503[ \t]+Service[ \t]+(?:Temporarily[ \t]+)?Unavailable|504[ \t]+Gateway[ \t]+Time-?out"
+    r"|505[ \t]+HTTP[ \t]+Version[ \t]+Not[ \t]+Supported)\b"
+    r"|(?:\\{0,4}[\"'])?\b(?:(?:http|response)[-_\t ]?)?status(?:[ \t]+code)?\b(?:\\{0,4}[\"'])?[ \t]{0,16}[:=][ \t]{0,16}(?:\\{0,4}[\"'])?[45]\d\d(?![\w]|\.\d)(?:\\{0,4}[\"'])?"
+    r"|(?:\\{0,4}[\"'])?\b(?:http|response)[ \t]+code\b(?:\\{0,4}[\"'])?[ \t]{0,16}[:=][ \t]{0,16}(?:\\{0,4}[\"'])?[45]\d\d(?![\w]|\.\d)(?:\\{0,4}[\"'])?"
+    r"|\b(?:(?:http|response)[ \t]+)?status(?:[ \t]+code)?[ \t]{1,16}[45]\d\d(?![\w]|\.\d)"
+    r"|\b(?:http|response)[ \t]+code[ \t]{1,16}[45]\d\d(?![\w]|\.\d)"
+    r"|<(?:[A-Za-z0-9_.-]{1,64}:)?(?:(?:http|response)[-_]?)?status\b[^<>\r\n]{0,512}>[ \t]{0,32}[45]\d\d[ \t]{0,32}</"
+    r"|<(?:title|h[1-3])\b[^<>\r\n]{0,128}>[ \t]{0,32}[45]\d\d(?![\w]|\.\d)[^<>\r\n]{0,80}</(?:title|h[1-3])>)",
+    re.I,
+)
+_OK_VAL_LA = (
+    r"(?!(?:\\{0,4}[\"'])?[ \t]{0,16}[:=][ \t]{0,16}(?:"
+    r"(?:\\{0,4}\")(?:null|none|nil|false|[+-]?0+(?:\.0+)?|ok|success)?(?:\\{0,4}\")"
+    r"|'(?:null|none|nil|false|[+-]?0+(?:\.0+)?|ok|success)?'"
+    r"|(?:null|none|nil|false|[+-]?0+(?:\.0+)?|ok|success)(?:(?=[ \t]*(?:[,}\]);|\"'\\/\r\n]|$))|(?=[ \t]+[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[:=]))"
+    r"|\[\s{0,16}\]|\{\s{0,16}\})"
+    r"|(?:[ \t][^<>\r\n]{0,128})?>[ \t]{0,16}(?:(?:null|none|nil|false|[+-]?0+(?:\.0+)?|ok|success)[ \t]{0,16}</|(?=<|\r|\n|$)))"
 )
 err_re = re.compile(
-    r"(?:\b(?:ERROR|FATAL|SEVERE|CRITICAL|PANIC|Traceback)\b"
-    r"|\b[A-Za-z0-9_]*Exception\b"
-    r"|Caused\s+by:"
-    r"|(?-i:\"s\"\s*:\s*\"[EF]\")"
-    r"|\"(?:level|lvl)\"\s*:\s*(?:3|4|5|50|60)(?=[,\s}])"
+    r"(?:\b(?:FATAL|SEVERE|CRITICAL|PANIC|Traceback)\b"
+    r"|(?<!<\/)\bERROR\b" + _OK_VAL_LA +
+    r"|(?<!<\/)\b[A-Za-z0-9_]{0,64}Exception\b" + _OK_VAL_LA +
+    r"|(?<!<\/)(?-i:\b[A-Z][A-Za-z0-9_]{0,64}Error\b)" + _OK_VAL_LA +
+    r"|Caused[ \t]+by:"
+    r"|(?-i:\"s\"[ \t]{0,8}:[ \t]{0,8}\"[EF]\")"
+    r"|\"(?:level|lvl)\"[ \t]{0,8}:[ \t]{0,8}(?:3|4|5|50|60)(?=[,\s}])"
     r"|(?-i:\bAMQ\d{4}[EST]:)"
-    r"|####<[^<>\r\n]{1,120}>\s*<(?:Error|Critical|Alert|Emergency)>"
+    r"|####<[^<>\r\n]{1,120}>[ \t]{0,8}<(?:Error|Critical|Alert|Emergency)>"
     r"|(?-i:\bBEA-(?!000000\b)\d{6}\b)"
-    r"|\b(?:connection\s+(?:refused|reset|closed|timed?\s*out)|socket\s+closed|disk\s+full|out\s+of\s+memory|broken\s+pipe|deadlock|segmentation\s+fault)\b"
-    r"|\bHTTP(?:/[0-9.]+)?\s+[45]\d\d\b)",
+    r"|\b(?:connection[ \t]+(?:refused|reset|closed|timed?[ \t]*out)|socket[ \t]+closed|disk[ \t]+full|out[ \t]+of[ \t]+memory|broken[ \t]+pipe|deadlock|segmentation[ \t]+fault|upstream[ \t]+(?:connect[ \t]+error|timed?[ \t]*out|prematurely[ \t]+closed)|no[ \t]+healthy[ \t]+upstream)\b)",
     re.I,
 )
-warn_re = re.compile(r"\b(WARN|WARNING)\b.*\b(rejected|timed out|declined|denied|blocked|refused|unauthorized|forbidden)\b", re.I)
+WARN_LEVEL_RE = re.compile(r"\b(?:WARN|WARNING)\b", re.I)
+WARN_REASON_RE = re.compile(r"\b(?:rejected|timed out|declined|denied|blocked|refused|unauthorized|forbidden)\b", re.I)
+RESP_NAME_RE = re.compile(
+    r"(?i)(?:^|[\s._/-])(?:resp(?:onse)?|rs|tr[_-]?rs|reply|answer|stderr|trace|stacktrace|error|err|exception|ответ)(?:$|[\s._/-]|\d)"
+    r"|\.err$"
+    r"|(?:http|api|soap|grpc|rest|feign|tr)[_-]?(?:resp(?:onse)?|rs)(?:body|headers?)?\b"
+    r"|\bresponse(?:body|headers?)\b"
+)
+GENERIC_LOG_NAME_RE = re.compile(
+    r"(?i)(?:^|[\s._/-])(?:result|output|stdout|log|logs|pod|service|app|journal)(?:$|[\s._/-]|\d)"
+    r"|\.(?:log|out)$"
+)
+REQ_NAME_RE = re.compile(
+    r"(?i)(?:^|[\s._/-])(?:req(?:uest)?|rq|tr[_-]?rq|curl|запрос)(?:$|[\s._/-]|\d)"
+    r"|(?:http|api|soap|grpc|rest|feign|tr)[_-]?(?:req(?:uest)?|rq)(?:body|headers?|payload)?\b"
+    r"|\brequest(?:body|headers?|payload)\b"
+)
+HTTP_REQ_START_RE = re.compile(
+    r"^(?:(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)[ \t]+\S+(?:[ \t]+HTTP/[0-9.]+)?(?=[ \t\r\n]|$)|curl[ \t]+-|Request[ \t]+(?:method|URI|URL)[ \t]*:)",
+    re.I,
+)
+HTTP_RESP_SECTION_RE = re.compile(
+    r"(?im)^[ \t]*(?:HTTP(?:/[0-9.]+)?[ \t]+[1-5]\d\d(?![\w]|\.\d)"
+    r"|(?:HTTP[ \t]+)?Response(?:[ \t]+(?:status|code|body|headers))?[ \t]*:"
+    r"|(?:HTTP[ \t]+)?Status(?:[ \t]+code)?[ \t]*:[ \t]*[1-5]\d\d(?![\w]|\.\d))"
+)
+REQ_NORM_HDR_ID_RE = re.compile(r"(?im)^([ \t]*(?:X-Request-Id|X-Correlation-Id|X-Trace-Id|X-B3-TraceId|X-B3-SpanId|Traceparent|Idempotency-Key)[ \t]*:[ \t]*)\S+")
+REQ_NORM_HTTP_DATE_RE = re.compile(r"(?im)^([ \t]*Date[ \t]*:[ \t]*).+$")
+REQ_NORM_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?\b", re.I)
+REQ_NORM_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+REQ_NORM_HEX_RE = re.compile(r"\b[0-9a-f]{16,64}\b", re.I)
+REQ_NORM_NUM_RE = re.compile(r"\b\d{10,19}\b")
+
+def classify_att_role(name, content):
+    if RESP_NAME_RE.search(name):
+        return 0
+    scan_window = content[:262144]
+    if HTTP_RESP_SECTION_RE.search(scan_window) or (len(content) > 262144 and HTTP_RESP_SECTION_RE.search(content[-65536:])):
+        return 0
+    head = content[:4096]
+    first_nonempty = ""
+    for ln in head.splitlines():
+        st = ln.strip()
+        if st:
+            first_nonempty = st
+            break
+    if first_nonempty and HTTP_REQ_START_RE.match(first_nonempty):
+        return 2
+    if REQ_NAME_RE.search(name):
+        return 2
+    if GENERIC_LOG_NAME_RE.search(name) or first_nonempty.lower().startswith(("<!doctype html", "<html")):
+        return 0
+    return 1
+
+def make_exact_key(text, size_capped):
+    if size_capped:
+        return None
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+def make_req_template_key(text):
+    if len(text) > 262144:
+        return None
+    s = text
+    for rx in PAIR_RES:
+        s = rx.sub(lambda m: m.group(0)[: m.start(2) - m.start(0)] + "<C>" + m.group(0)[m.end(2) - m.start(0) :], s)
+    s = REQ_NORM_HDR_ID_RE.sub(r"\1<C>", s)
+    s = REQ_NORM_HTTP_DATE_RE.sub(r"\1<D>", s)
+    s = REQ_NORM_ISO_TS_RE.sub("<T>", s)
+    s = REQ_NORM_UUID_RE.sub("<U>", s)
+    s = REQ_NORM_HEX_RE.sub("<H>", s)
+    s = REQ_NORM_NUM_RE.sub("<N>", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    skeleton = re.sub(r"<[CDUHTN]>", "", s)
+    if sum(ch.isalnum() for ch in skeleton) < 12:
+        return None
+    return hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()
 
 def _is_ok_code(key, val):
     v = val.strip().lower()
@@ -2780,24 +2922,102 @@ def _is_ok_msg(val):
     v = val.rstrip("\\").strip().lower()
     return (not v) or (v in OK_CODES) or bool(ZERO_NUM_RE.fullmatch(v))
 
+def find_warn_span(ln):
+    m_lvl = WARN_LEVEL_RE.search(ln)
+    if not m_lvl:
+        return None
+    m_rsn = WARN_REASON_RE.search(ln, m_lvl.end())
+    if not m_rsn:
+        return None
+    return m_rsn.span()
+
 def find_nonzero_biz_span(ln):
     for rx in (BIZ_CODE_KV_RE, BIZ_CODE_SP_RE, BIZ_CODE_XML_RE):
         for m in rx.finditer(ln):
             if not _is_ok_code(m.group(1), m.group(2)):
                 return m.span()
-    for m in BIZ_ERR_MSG_RE.finditer(ln):
-        val = m.group(1) or m.group(2) or m.group(3) or ""
-        if not _is_ok_msg(val):
-            return m.span()
-    for m in BIZ_ERR_MSG_XML_RE.finditer(ln):
-        if not _is_ok_msg(m.group(1)):
-            return m.span()
+    n = len(ln)
+    pos = 0
+    no_more_sq = False
+    no_more_dq = False
+    while pos < n:
+        m = BIZ_ERR_MSG_KEY_RE.search(ln, pos)
+        if not m:
+            break
+        p = m.end()
+        if p >= n:
+            break
+        ch = ln[p]
+        val = ""
+        next_pos = p
+        if ch == "'":
+            if not no_more_sq:
+                end_q = ln.find("'", p + 1)
+                if end_q == -1:
+                    no_more_sq = True
+                else:
+                    cand = ln[p + 1 : end_q]
+                    if "\n" not in cand and "\r" not in cand:
+                        val = cand
+                    next_pos = end_q + 1
+        else:
+            bs = 0
+            while p + bs < n and ln[p + bs] == "\\" and bs < 4:
+                bs += 1
+            if p + bs < n and ln[p + bs] == '"':
+                if not no_more_dq:
+                    i = p + bs + 1
+                    found_end = -1
+                    while i < n and ln[i] not in "\r\n":
+                        if bs == 0:
+                            if ln[i] == "\\":
+                                i += 2
+                                continue
+                            if ln[i] == '"':
+                                found_end = i
+                                break
+                            i += 1
+                        else:
+                            if ln[i] == "\\":
+                                run = 0
+                                while i + run < n and ln[i + run] == "\\":
+                                    run += 1
+                                if i + run < n and ln[i + run] == '"' and run == bs:
+                                    found_end = i
+                                    break
+                                i += run
+                                continue
+                            i += 1
+                    if found_end == -1:
+                        if ln.find('"', p + bs + 1) == -1:
+                            no_more_dq = True
+                    else:
+                        val = ln[p + bs + 1 : found_end]
+                        next_pos = found_end + bs + 1
+            else:
+                i = p
+                while i < n and ln[i] not in " \t\r\n\"',;}\])|":
+                    i += 1
+                val = ln[p:i]
+                next_pos = i
+        if val and not _is_ok_msg(val):
+            return (m.start(), min(next_pos, m.start() + 256))
+        pos = max(p, next_pos)
+    for m in BIZ_ERR_MSG_XML_OPEN_RE.finditer(ln):
+        end_lt = ln.find("<", m.end())
+        if end_lt == -1:
+            break
+        if ln[end_lt : end_lt + 2] != "</":
+            continue
+        val = ln[m.end() : end_lt]
+        if "\n" not in val and "\r" not in val and not _is_ok_msg(val):
+            return (m.start(), min(end_lt + 2, m.start() + 256))
     return None
 
 def line_priority(ln):
-    if err_re.search(ln) or BIZ_FAIL_STATUS_RE.search(ln) or find_nonzero_biz_span(ln) is not None:
+    if err_re.search(ln) or HTTP_ERR_STATUS_RE.search(ln) or BIZ_FAIL_STATUS_RE.search(ln) or find_nonzero_biz_span(ln) is not None:
         return 2
-    if warn_re.search(ln):
+    if find_warn_span(ln) is not None:
         return 1
     return 0
 
@@ -2808,9 +3028,11 @@ def clip_line_window(red_ln, limit=MAX_LINE_CHARS, corr_vals=()):
     was_truncated = True
     span = find_nonzero_biz_span(red_ln)
     if span is None:
-        m = BIZ_FAIL_STATUS_RE.search(red_ln) or err_re.search(red_ln) or warn_re.search(red_ln)
+        m = BIZ_FAIL_STATUS_RE.search(red_ln) or HTTP_ERR_STATUS_RE.search(red_ln) or err_re.search(red_ln)
         if m:
             span = m.span()
+    if span is None:
+        span = find_warn_span(red_ln)
     if span is None and corr_vals:
         for val in corr_vals:
             pos = red_ln.find(val)
@@ -2901,33 +3123,58 @@ def line_matches_pairs(ln, pairs):
     return False
 
 direct_pairs = seed_pairs | frozenset(step_corr_pairs)
-base_pairs = frozenset(own_pairs)
+single_val_direct_keys = single_valued_keys(direct_pairs)
+trusted_own_pairs = set(direct_pairs)
+for _, _, _, kind_t, _, _, _, own_p_t, _ in text_atts:
+    if kind_t != "own_attachment" or not own_p_t:
+        continue
+    if not has_key_conflict(own_p_t, direct_pairs, single_val_direct_keys):
+        trusted_own_pairs.update(own_p_t)
+base_pairs = frozenset(trusted_own_pairs)
+single_val_base_keys = single_valued_keys(base_pairs)
 direct_hop1_discovered = set()
 hop1_discovered = set()
-for aid, name, content, kind, _, _, _ in text_atts:
+for aid, name, content, kind, _, _, _, _, _ in text_atts:
     if kind == "own_attachment":
         continue
     _, ev_iter = open_log_events(content)
     for _, ev_text in ev_iter:
         if direct_pairs and line_matches_pairs(ev_text, direct_pairs):
             ev_pairs = extract_pairs(ev_text)
-            if not event_is_ambiguous_multi_op(ev_pairs):
+            if (
+                (not event_is_ambiguous_multi_op(ev_pairs))
+                and (not has_key_conflict(ev_pairs, direct_pairs, single_val_direct_keys))
+                and (not has_key_conflict(ev_pairs, base_pairs, single_val_base_keys))
+            ):
                 direct_hop1_discovered.update(ev_pairs)
                 hop1_discovered.update(ev_pairs)
         elif base_pairs and line_matches_pairs(ev_text, base_pairs):
             ev_pairs = extract_pairs(ev_text)
-            if not event_is_ambiguous_multi_op(ev_pairs):
+            if (
+                (not event_is_ambiguous_multi_op(ev_pairs))
+                and (not has_key_conflict(ev_pairs, direct_pairs, single_val_direct_keys))
+                and (not has_key_conflict(ev_pairs, base_pairs, single_val_base_keys))
+            ):
                 hop1_discovered.update(ev_pairs)
-direct_hop1_pairs = frozenset(direct_hop1_discovered) - direct_pairs
-final_pairs = base_pairs | frozenset(hop1_discovered)
+direct_hop1_pairs = frozenset(
+    p for p in direct_hop1_discovered
+    if p not in direct_pairs
+    and not (p[0] in single_val_direct_keys)
+    and not (p[0] in single_val_base_keys and p not in base_pairs)
+)
+final_pairs = base_pairs | frozenset(
+    p for p in hop1_discovered
+    if not (p[0] in single_val_direct_keys and p not in direct_pairs)
+    and not (p[0] in single_val_base_keys and p not in base_pairs)
+)
 corr_vals = tuple(sorted({v for _, v in final_pairs if len(v) >= 4}, key=len, reverse=True))
 
 log_extracts = []
 extract_prios = []
 extract_line_keys = []
 extract_tiers = []
-save_candidates = []
-for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enumerate(text_atts):
+att_rank_rows = []
+for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr, own_att_pairs, att_size_capped) in enumerate(text_atts):
     lines = content.splitlines()
     is_whole_array, ev_iter = open_log_events(content)
     fallback_excerpt = False
@@ -2938,6 +3185,7 @@ for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enume
     direct_h1_any = False
     expanded_err = False
     expanded_any = False
+    att_has_conflict = (kind == "own_attachment") and has_key_conflict(own_att_pairs, direct_pairs, single_val_direct_keys)
     if kind == "own_attachment":
         cands_by_idx = {}
         prev_lines = []
@@ -2947,8 +3195,8 @@ for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enume
         for ev_i, (lineno, ev_text) in enumerate(ev_iter):
             prio = line_priority(ev_text)
             has_txt = bool(ev_text.strip())
-            ev_m_dir = bool(direct_pairs and line_matches_pairs(ev_text, direct_pairs))
-            ev_m_h1 = (not ev_m_dir) and bool(direct_hop1_pairs and line_matches_pairs(ev_text, direct_hop1_pairs))
+            ev_m_dir = (not att_has_conflict) and bool(direct_pairs and line_matches_pairs(ev_text, direct_pairs))
+            ev_m_h1 = (not att_has_conflict) and (not ev_m_dir) and bool(direct_hop1_pairs and line_matches_pairs(ev_text, direct_hop1_pairs))
             if ev_m_dir:
                 direct_any = True
                 if prio >= 2:
@@ -3002,20 +3250,23 @@ for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enume
                 is_single_struct = False
         elif whole_s.startswith("<") and whole_s.endswith(">") and not is_whole_array:
             is_single_struct = True
-        if direct_pairs and line_matches_pairs(content, direct_pairs):
+        if (not att_has_conflict) and direct_pairs and line_matches_pairs(content, direct_pairs):
             direct_any = True
             if own_max_p >= 2 and not direct_same_event_err:
                 if is_single_struct:
                     direct_same_event_err = True
                 else:
                     direct_att_err = True
-        elif direct_hop1_pairs and line_matches_pairs(content, direct_hop1_pairs):
+        elif (not att_has_conflict) and direct_hop1_pairs and line_matches_pairs(content, direct_hop1_pairs):
             direct_h1_any = True
             if own_max_p >= 2 and is_single_struct:
                 direct_h1_err = True
     else:
         candidates = []
         for lineno, ev_text in ev_iter:
+            ev_pairs_cur = extract_pairs(ev_text)
+            if has_key_conflict(ev_pairs_cur, direct_pairs, single_val_direct_keys) or has_key_conflict(ev_pairs_cur, base_pairs, single_val_base_keys):
+                continue
             prio = line_priority(ev_text)
             if direct_pairs and line_matches_pairs(ev_text, direct_pairs):
                 direct_any = True
@@ -3034,7 +3285,7 @@ for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enume
                 candidates.append((1, prio, lineno, ev_text))
     if len(candidates) > 12:
         was_truncated = True
-        candidates.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        candidates.sort(key=lambda x: (-x[1], -x[0], x[2]))
         candidates = sorted(candidates[:12], key=lambda x: x[2])
     picked = [[lineno, clip_line_window(ln, MAX_LINE_CHARS, corr_vals)] for _, _, lineno, ln in candidates]
     prios = [prio for _, prio, _, _ in candidates]
@@ -3056,23 +3307,57 @@ for ex_pos, (aid, name, content, kind, orig_idx, cat_pos, has_own_corr) in enume
     extract_line_keys.append(line_keys)
     max_p = max(prios, default=-1)
     is_step = aid in all_step_atts
+    role_rank = classify_att_role(name, content)
+    has_foreign_direct_corr = att_has_conflict
     tier = (
-        0 if (is_step and (direct_same_event_err or direct_any or max_p >= 2)) else
-        1 if direct_same_event_err else
-        2 if direct_att_err else
-        3 if direct_any else
-        4 if direct_h1_err else
-        5 if direct_h1_any else
-        6 if expanded_err else
-        7 if expanded_any else
-        8 if (max_p >= 2) else
-        9 if is_step else
-        10 if (kind == "own_attachment" and (max_p >= 1 or has_own_corr)) else
-        11 if (kind == "own_attachment") else
-        12
+        0  if (is_step and (direct_same_event_err or direct_att_err)) else
+        1  if direct_same_event_err else
+        2  if direct_att_err else
+        3  if direct_h1_err else
+        4  if (is_step and max_p >= 2 and not has_foreign_direct_corr) else
+        5  if expanded_err else
+        6  if (max_p >= 2 and not has_foreign_direct_corr) else
+        7  if (is_step and direct_any and role_rank < 2) else
+        8  if (direct_any and role_rank < 2) else
+        9  if (is_step and direct_any) else
+        10 if direct_any else
+        11 if direct_h1_any else
+        12 if expanded_any else
+        13 if (max_p >= 2) else
+        14 if (max_p >= 1 and (is_step or not has_foreign_direct_corr)) else
+        15 if (is_step and role_rank < 2) else
+        16 if (kind == "own_attachment" and has_own_corr and role_rank < 2) else
+        17 if (kind == "own_attachment" and role_rank < 2) else
+        18 if is_step else
+        19 if (kind == "own_attachment" and has_own_corr) else
+        20 if (kind == "own_attachment") else
+        21
     )
     extract_tiers.append(tier)
-    save_candidates.append(((tier, -max_p, len(content), orig_idx), ex_pos, cat_pos, orig_idx, aid, name, content))
+    exact_k = make_exact_key(content, att_size_capped)
+    req_k = make_req_template_key(content) if (role_rank == 2 and max_p == 0 and not att_size_capped) else None
+    att_rank_rows.append(((tier, role_rank, -max_p, len(content), orig_idx), ex_pos, cat_pos, orig_idx, aid, name, content, tier, role_rank, max_p, exact_k, req_k))
+
+seen_exact_keys = set()
+seen_req_keys = set()
+extract_dup_ranks = [0] * len(text_atts)
+extract_role_ranks = [1] * len(text_atts)
+save_candidates = []
+for row in sorted(att_rank_rows, key=lambda r: r[0]):
+    _, ex_pos, cat_pos, orig_idx, aid, name, content, tier, role_rank, max_p, exact_k, req_k = row
+    if exact_k is not None and exact_k in seen_exact_keys:
+        dup_rank = 2
+    elif req_k is not None and req_k in seen_req_keys:
+        dup_rank = 1
+    else:
+        dup_rank = 0
+    if exact_k is not None:
+        seen_exact_keys.add(exact_k)
+    if req_k is not None:
+        seen_req_keys.add(req_k)
+    extract_dup_ranks[ex_pos] = dup_rank
+    extract_role_ranks[ex_pos] = role_rank
+    save_candidates.append(((dup_rank, tier, role_rank, -max_p, len(content), orig_idx), ex_pos, cat_pos, orig_idx, aid, name, content))
 
 has_att_content = any(
     isinstance(a, dict) and isinstance(a.get("content"), str) and bool(a["content"])
@@ -3131,8 +3416,8 @@ if trusted_out is not None:
             att_errors.append({"attachment_id": aid, "name": name, "error": f"write_blocked:{type(exc).__name__}"})
 
     ranked_se = sorted(
-        enumerate(zip(log_extracts, extract_prios, extract_tiers)),
-        key=lambda t: (0 if t[1][0].get("saved_to") else 1, t[1][2], -max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
+        enumerate(zip(log_extracts, extract_prios, extract_tiers, extract_dup_ranks, extract_role_ranks)),
+        key=lambda t: (0 if t[1][0].get("saved_to") else 1, t[1][3], t[1][2], t[1][4], -max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
     )
     snap_extracts = [t[1][0] for t in ranked_se[:MAX_DETAILS_LOG_EXTRACTS]]
     snap_keep_ids = {ex["attachment_id"] for ex in snap_extracts}
@@ -3229,8 +3514,8 @@ step_trace_lines = step_trace.splitlines() if step_trace else []
 if len(log_extracts) > MAX_LOG_EXTRACTS:
     was_truncated = True
 ranked = sorted(
-    enumerate(zip(log_extracts, extract_prios, extract_tiers, extract_line_keys)),
-    key=lambda t: (t[1][2], -max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
+    enumerate(zip(log_extracts, extract_prios, extract_tiers, extract_line_keys, extract_dup_ranks, extract_role_ranks)),
+    key=lambda t: (t[1][4], t[1][2], t[1][5], -max(t[1][1], default=-1), bool(t[1][0]["fallback_excerpt"]), -len(t[1][0]["lines"]), t[0]),
 )[:MAX_LOG_EXTRACTS]
 log_extracts = [t[1][0] for t in ranked]
 extract_line_keys = [t[1][3] for t in ranked]
@@ -5768,7 +6053,7 @@ print(json.dumps({"total_active": len(fps), "bucket_count": len(out_buckets), "b
 ## Рецепт 5: Детерминированная сборка канонического `triage-result.json`, `evidence/<EID>.json` и шардов (`alla-triage`)
 
 **Аргументы:** `<run_dir> [repo_root] [--base-url <https://host[:port]>] [--shard-threshold <N>] [--limitation <text> ...] [--limitations-file <rel_json_in_run_dir>] [--details-status <complete|partial|unavailable>] [--diagnosis-status <complete|partial|unavailable>]` *(по умолчанию `shard_threshold=100`; требует в `<run_dir>` файлы `manifest.json`, `inventory/summary.json`, `fingerprints/active.json` при `active_failures > 0`, активные `problems/P*.json`, `diagnoses/P*.json` для всех не-`unresolved_remainder` групп и опциональный `related-groups.json`)*
-**Когда полезен:** Шаг 6 в профилях `workspace`/`isolated` — детерминированно собирает канонический `triage-result.json` (или канонические байт-ограниченные `shards/` при `active_failures > shard_threshold`), исключает `manifest.retired_problem_ids`, переназначает воркер-локальные `P<NNN>-E<NN>` в глобальные `E001`, `E002`, … с дедупликацией по каноническому ключу `(result_id, source_ref, quote)` (падает при конфликте `source_type`), подставляет глобальные ID во все три места (`problems[].evidence_ids`, `code_locations[].evidence_ids`, `patch_hints[].rationale_evidence_ids`), редактирует секреты и строго по `source_type`/`source_ref` генерирует компактные `evidence/<EID>.json` (без перекрёстного подбора из чужих источников; скриншоты/внешние логи без предсохранённого снимка выводит в `unresolved_evidence_snapshots`), строит URL только от явного `--base-url`, заполняет `results[]`, `passed_after_retry[]` и `muted_failures[]` из `inventory/summary.json`, сворачивает `app_logs_calls` → `app_logs_status`, и вычисляет `coverage` и `validation.acquisition` (ставя `structure`/`membership`/`code_locations`/`evidence_quotes` в `"not_checked"` до запуска Рецепта 3).
+**Когда полезен:** Шаг 6 в профилях `workspace`/`isolated` — детерминированно собирает канонический `triage-result.json` (или канонические байт-ограниченные `shards/` при `active_failures > shard_threshold`), исключает `manifest.retired_problem_ids`, переназначает воркер-локальные `P<NNN>-E<NN>` в глобальные `E001`, `E002`, … с дедупликацией по каноническому ключу `(result_id, source_ref, quote)` (падает при конфликте `source_type`), подставляет глобальные ID во все три места (`problems[].evidence_ids`, `code_locations[].evidence_ids`, `patch_hints[].rationale_evidence_ids`), редактирует секреты и строго по `source_type`/`source_ref` (канонические форматы для всех 8 `source_type`, правило `-L0`..`-L3` в имени `evidence/raw/<rid>-L*.json` и требование `quote` ≥ 8 нескрытых букв/цифр, ≤ 400 символов описаны в [`../../alla-diagnose/references/code-and-evidence.md`](../../alla-diagnose/references/code-and-evidence.md), раздел 3) генерирует компактные `evidence/<EID>.json` (без перекрёстного подбора из чужих источников; скриншоты/внешние логи без предсохранённого снимка выводит в `unresolved_evidence_snapshots`), строит URL только от явного `--base-url`, заполняет `results[]`, `passed_after_retry[]` и `muted_failures[]` из `inventory/summary.json`, сворачивает `app_logs_calls` → `app_logs_status`, и вычисляет `coverage` и `validation.acquisition` (ставя `structure`/`membership`/`code_locations`/`evidence_quotes` в `"not_checked"` до запуска Рецепта 3).
 
 ```python
 import datetime, json, os, pathlib, re, stat, sys
