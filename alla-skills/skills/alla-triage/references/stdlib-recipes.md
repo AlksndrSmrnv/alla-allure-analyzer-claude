@@ -1,6 +1,6 @@
 # Опциональные рецепты на Python 3.8+ stdlib (для крупных прогонов и сверки)
 
-Эти короткие рецепты используют **только стандартную библиотеку Python 3.8+** (`base64`, `collections`, `datetime`, `fnmatch`, `hashlib`, `json`, `os`, `pathlib`, `re`, `sys`). Они **необязательны**: базовый рабочий процесс полностью работает без Python.
+Эти короткие рецепты используют **только стандартную библиотеку Python 3.8+** (`ast`, `base64`, `collections`, `datetime`, `fnmatch`, `hashlib`, `json`, `os`, `pathlib`, `re`, `stat`, `sys`). Они **необязательны**: базовый рабочий процесс полностью работает без Python.
 
 ## Правила использования рецептов
 
@@ -3667,7 +3667,7 @@ sys.exit(1 if details_write_failed else 0)
 - полную scope-aware проверку популяции (уникальность ID внутри `muted_failures` и `passed_after_retry`, отсутствие пересечений между ними и `results`, `passed >= passed_after_retry_count`, запрет `passed_after_retry > 0` при `hidden == 0`, сверку всех счётчиков и `active_result_ids` с `inventory/summary.json`);
 - владение **всех** ссылок `evidence_ids`, обязательный непустой `rationale_evidence_ids` (`minItems: 1`) у каждого `patch_hint`, обязательные `location_ref`/`verification_hint` и совпадение пути `autotest_code` доказательства с `location_ref.path` для `target: "autotest"`, универсальный guard против голых `HTTP 500` / `expected ... but was ...` при `application`/`data` независимо от `source_type`, `inspected: true`, `1 <= line_start <= line_end <= nlines`, уникальные `code_locations[].id`, `len(problem_ids) >= 2` в `related_groups`;
 - регистрозависимую проверку дословности цитат и строгую привязку снапшотов `evidence/<EID>.json` по **непустым** `(evidence_id, result_id, source_ref)` с выдачей строго допустимых схемой статусов (`mechanically_checked` / `not_checked` / `not_applicable` / `failed`);
-- в дисковом режиме (без `--standalone`, а также при наличии `manifest.json` с `host_profile` `workspace`/`isolated`) при `active_failures > 0` проверяет все подпункты инварианта 11 (`[11.1]`–`[11.8]` из [security-and-invariants.md](security-and-invariants.md), с указанием точного `[11.x]` в каждом сообщении об ошибке): доказательность `application`/`data` (`[11.1]`), контракт `unknown`/`unresolved_remainder` (`[11.2]`), обязательный L3 и политику отказа `skipped_budget`/`skipped_unsafe` + `manifest.warnings` для техсбоев (`[11.3]`), наличие и валидность `fingerprints/active.json`, `diagnoses/P<NNN>.json` и канонического `evidence/raw/<rid>-L3.json` (`[11.4]`), закрытие `needs_more_details[]` (`[11.5]`), позитивную классификацию и событийно-коррелированную привязку `application_log` с каноническим `source_ref` (`[11.6]`), структурную проверку `coverage.limitations` (отдельная строка с `problem_id`, `result_id`, статусом и непустой причиной — без скрытых списков ключевых слов!) + `coverage.details != "complete"` и `validation.acquisition` (`[11.7]`), а также целостность `manifest.json` (`[11.8]`).
+- в дисковом режиме (без `--standalone`, а также при наличии `manifest.json` с `host_profile` `workspace`/`isolated`) при `active_failures > 0` проверяет все подпункты инварианта 11 (`[11.1]`–`[11.8]` из [security-and-invariants.md](security-and-invariants.md), с указанием точного `[11.x]` в каждом сообщении об ошибке): доказательность `application`/`data` (`[11.1]`), контракт `unknown`/`unresolved_remainder` (`[11.2]`), обязательный L3 и политику отказа `skipped_budget`/`skipped_unsafe` + `manifest.warnings` для техсбоев (`[11.3]`), наличие и валидность `fingerprints/active.json`, `diagnoses/P<NNN>.json` и канонического `evidence/raw/<rid>-L3.json` (`[11.4]`), закрытие `needs_more_details[]` (`[11.5]`), валидацию всех указанных `application_log` с каноническим `source_ref` (без принудительного цитирования посторонних логов непричастных сервисов; на `unknown` — честное объяснение отсутствия/нерелевантности лога в `missing_evidence`) (`[11.6]`), структурную проверку `coverage.limitations` (отдельная строка с `problem_id`, `result_id`, статусом и непустой причиной — без скрытых списков ключевых слов!) + `coverage.details != "complete"` и `validation.acquisition` (`[11.7]`), а также целостность `manifest.json` (`[11.8]`).
 
 ```python
 import datetime, json, os, pathlib, re, sys
@@ -3724,6 +3724,45 @@ LOG_FILE_HINT_RE = re.compile(r"(?i)[A-Za-z0-9_.-]+\.(?:log|ndjson|out|err)(?![A
 LOG_MISS_RE = re.compile(r"(?i)(?<![A-Za-zА-Яа-яЁё0-9_])(?:не\s+найд\w*|не\s+наш[её]л|не\s+нашл\w*|отсутств\w*|не\s+содерж\w*|не\s+обнаруж\w*|(?<!не )пуст(?:о[йе]?|ая?|ы[ейх]?|ого|ому|ым|ом|ую|ыми)?|not\s+found|could\s+not\s+find|cannot\s+find|failed\s+to\s+find|unable\s+to\s+find|did(?:n't|\s+not)\s+find|missing|no\s+(?:matching\s+)?(?:records?|entr(?:y|ies)|events?|lines?|messages?)|(?:do(?:es)?\s+not|doesn't|don't)\s+contain|absent|(?<!not )(?<!non-)(?<!non )empty)(?![A-Za-zА-Яа-яЁё0-9_])")
 MISSING_LOG_DOC_RE = re.compile(r"(?i)(?<![A-Za-zА-Яа-яЁё0-9_])(?:no_match|no\s+match|no\s+(?:matching\s+)?(?:logs?|journals?|records?|entr(?:y|ies)|events?)|not\s+(?:available|saved|collected|captured|recorded|attached|present|found)|unavailable|не\s+(?:сохранен\w*|прилож\w*|передан\w*|собран\w*|попал\w*|доступн\w*|записан\w*)|нет\s+(?:совпаден\w*|запис\w*|лог\w*|журнал\w*)|без\s+(?:лог\w*|журнал\w*|запис\w*|совпаден\w*))(?![A-Za-zА-Яа-яЁё0-9_])")
 ATTACHED_LOG_ME_RE = re.compile(rf"(?i)(?:(?:приложен\w*|вложен\w*|прочита\w*)[^.\n]{{0,30}}{_RU_LOG_NOUN}|attached\s+[^\n.]{{0,20}}\b(?:log|logs|journal)\b|attachment[^\n.]{{0,20}}\b(?:log|logs|journal)\b|\bL3\b)")
+_RU_ATTACHED_LOG = rf"(?:приложен\w*|вложен\w*|сохран[её]н\w*)[ \t]+(?:[^\n.,;:]{{0,20}}(?:{_RU_LOG_NOUN}|файл\w*|вложени\w*)|[A-Za-z0-9_.-]{{1,40}}\.(?:log|txt|ndjson|out|err)\b)"
+_RU_REQ_VERB = r"(?<![A-Za-zА-Яа-яЁё0-9_])(?:прочитать|прочитай(?:те)?|открыть|открой(?:те)?|добрать|добери(?:те)?|изучить|изучи(?:те)?|проверить|проверь(?:те)?|посмотреть|посмотри(?:те)?|проанализировать|проанализируй(?:те)?)(?![A-Za-zА-Яа-яЁё0-9_])"
+_RU_MODAL = r"(?<![A-Za-zА-Яа-яЁё0-9_])(?:надо|нужно|необходимо|требуется|следует|стоит)(?![A-Za-zА-Яа-яЁё0-9_])"
+_EN_ATTACHED_LOG = r"\b(?:the[ \t]+)?(?:attached|saved|uploaded|testops)[ \t]+(?:[^\n.,;:]{0,18}\b(?:logs?|journals?|attachments?|files?)\b|[A-Za-z0-9_.-]{1,40}\.(?:log|txt|ndjson|out|err)\b)"
+_EN_IMP_VERB = r"\b(?:open|inspect|check|fetch|review|examine)\b"
+_EN_READ_COMPLETED_RE = re.compile(
+    r"(?i)^\s*read\b[^\n;:]{0,55}\b(?:attached|saved|uploaded|testops)\b[^\n;:]{0,55}"
+    r"(?:\band\s+(?:found|saw|confirmed|verified|observed|determined|noted|checked)\b|\b(?:was|were|is|are)\s+(?:unrelated|irrelevant|empty|clean|other)\b)"
+)
+UNREAD_SAVED_LOG_ME_RE = re.compile(
+    rf"(?i)("
+    rf"{_RU_REQ_VERB}[ \t]+[^\n.,;:]{{0,25}}{_RU_ATTACHED_LOG}"
+    rf"|{_RU_ATTACHED_LOG}[^\n.,;:]{{0,25}}(?:{_RU_MODAL}[ \t]+)?{_RU_REQ_VERB}"
+    rf"|(?<![A-Za-zА-Яа-яЁё0-9_])(?:добрать|добери(?:те)?|выполнить|выполни(?:те)?|запросить|запроси(?:те)?|провести|проведи(?:те)?)[ \t]+[^\n.,;:]{{0,15}}\bL3\b"
+    rf"|(?:(?:^|[;:.][ \t]*)|\b(?:need(?:s)?[ \t]+to|must|should|please|to)[ \t]+)(?:{_EN_IMP_VERB}|\bread\b)[ \t]+[^\n.,;:]{{0,20}}{_EN_ATTACHED_LOG}"
+    rf"|{_EN_ATTACHED_LOG}[^\n.,;:]{{0,20}}\b(?:need(?:s)?[ \t]+to[ \t]+be|must[ \t]+be|should[ \t]+be)[ \t]+(?:read|opened|inspected|checked|reviewed)\b"
+    rf"|(?:(?:^|[;:.][ \t]*)|\b(?:need(?:s)?[ \t]+to|must|should|to)[ \t]+)(?:fetch|run|collect)[ \t]+[^\n.,;:]{{0,15}}\bL3\b"
+    rf")"
+)
+UNRELATED_LOG_DOC_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-zА-Яа-яЁё0-9_])(?:"
+    r"посторонн\w*|сторонн\w*|непричастн\w*|нерелевант\w*"
+    r"|не\s+относ\w*|не\s+связан\w*|не\s+име\w*\s+отношени\w*"
+    r"|unrelated|irrelevant|not\s+related|not\s+relevant|bystander"
+    r")(?![A-Za-zА-Яа-яЁё0-9_])"
+    r"|(?:приложен\w*|вложен\w*|сохран[её]н\w*|только)[^\n.;:]{0,40}(?:другого\s+сервис\w*|других\s+сервис\w*)"
+    r"|\b(?:attached|saved|only)\b[^\n.;:]{0,35}\b(?:(?:are|is)\s+)?(?:from\s+)?other\s+services?\b)"
+)
+_META_NOUN_EN = r"(?:(?:correlation|trace|request|oper(?:ation)?|user|session|order)[_-]?id|oper[_-]?uid|rq[_-]?uid|(?:correlation|trace|request|oper(?:ation)?|user|session|order)?[ \t]*(?:id|ids|header|headers|field|fields|param|params|parameter|parameters|details?|info|information|data|context|value|values|metadata))"
+_META_NOUN_RU = r"(?:(?:correlation|trace|request|oper(?:ation)?|user|session|order)[_-]?id|oper[_-]?uid|rq[_-]?uid|(?:correlation|trace|request)?[ \t]*(?:id|идентификатор\w*|заголов\w*|пол[еяй]\w*|параметр\w*|детал\w*|данн\w*|контекст\w*|метаданн\w*)(?:[ \t]+(?:запроса|операции|корреляции|трассировки|пользователя|сессии))?)"
+FALSE_MISS_OBJ_RE = re.compile(
+    rf"(?i)(?:\b(?:missing|absent|no)[ \t]+{_META_NOUN_EN}\b"
+    rf"|\b{_META_NOUN_EN}[ \t]+(?:(?:is|are|was|were)[ \t]+)?(?:missing|absent|not[ \t]+found|unavailable|empty)\b"
+    rf"|(?<![A-Za-zА-Яа-яЁё0-9_])(?:отсутству\w*|нет|не\s+найд\w*|не\s+указан\w*)[ \t]+{_META_NOUN_RU}(?![A-Za-zА-Яа-яЁё0-9_])"
+    rf"|(?<![A-Za-zА-Яа-яЁё0-9_]){_META_NOUN_RU}[ \t]+(?:отсутству\w*|не\s+найд\w*|не\s+указан\w*)(?![A-Za-zА-Яа-яЁё0-9_]))"
+)
+EXT_LOG_PREFIX_RE = re.compile(
+    r"(?i)(?:^(?:loki|kibana|opensearch|elasticsearch|grafana|splunk|datadog|graylog|jaeger|tempo|seq|sentry|cloudwatch|journalctl|kubectl)(?:[:/\s·]|$)|^[a-z][a-z0-9+.-]{1,15}://|^[A-Za-z0-9_.-]+/event/)"
+)
 ATTACHMENT_HINT_RE = re.compile(
     rf"(?i)("
     r"[A-Za-z0-9_.-]+\.(?:log|txt|json|xml|ndjson|out|err|csv|html)(?![A-Za-z0-9_])"
@@ -4296,8 +4335,8 @@ for p in problems:
         assigned_owner[rid] = (pid, "member" if rid in members else "provisional")
 
     def check_ev_ownership(eid, ctx):
-        if eid not in ev_map:
-            errors.append(f"{pid}: {ctx} references unknown evidence_id {eid}")
+        if not isinstance(eid, str) or eid not in ev_map:
+            errors.append(f"{pid}: {ctx} references unknown or invalid evidence_id {eid!r}")
             return None
         ev = ev_map[eid]
         if ev.get("result_id") not in both:
@@ -5436,19 +5475,22 @@ def _ev_bound_to_record(ev, rec, op_pairs=frozenset(), corr_res=BASE_CORR_RES):
         return False
     return _lines_match_operation(rec, c_idxs, q, op_pairs, corr_res)
 
-def _sref_hints_attachment(sref, rec, already_bound, has_rel_logs):
-    if already_bound:
-        return False
-    sl = sref.lower().strip()
-    if MALFORMED_ATT_REF_RE.search(sref) or re.match(r"(?i)^(?:attachment|вложени|att-\d+)", sl):
+def _sref_hints_attachment(sref, rec):
+    st = str(sref or "").strip()
+    sl = st.lower()
+    if MALFORMED_ATT_REF_RE.search(st) or re.match(r"(?i)^(?:attachment|вложени|att-\d+)", sl):
         return True
     nm_l = rec["name"].lower()
     base_l = pathlib.Path(rec["saved_to"]).name.lower()
-    if any(x and (sl.startswith(x) or (has_rel_logs and x in sl)) for x in (nm_l, base_l)):
+    if any(x and sl.startswith(x) for x in (nm_l, base_l)):
+        return True
+    if EXT_LOG_PREFIX_RE.search(st):
+        return False
+    if any(x and x in sl for x in (nm_l, base_l)):
         return True
     return False
 
-def _diagnose_att_source_ref(pid_d, rid_d, ev, all_recs, op_pairs, corr_res, *, already_bound=False, has_rel_logs=False):
+def _diagnose_att_source_ref(pid_d, rid_d, ev, all_recs, op_pairs, corr_res):
     eid_d = ev.get("evidence_id", "?")
     sref = str(ev.get("source_ref") or "").strip()
     q = ev.get("quote", "")
@@ -5459,10 +5501,10 @@ def _diagnose_att_source_ref(pid_d, rid_d, ev, all_recs, op_pairs, corr_res, *, 
     if ref_kind == "none":
         if MALFORMED_ATT_REF_RE.search(sref):
             return f"[11.6] {pid_d}/{rid_d} ({eid_d}): malformed attachment source_ref {sref!r}; expected 'attachment <exact_name> [· строки N–M]' or 'evidence/attachments/{rid_d}/<file> [· строки N–M]'"
-        hinted = [r for r in quote_hits if _sref_hints_attachment(sref, r, already_bound, has_rel_logs)]
+        hinted = [r for r in all_recs if _sref_hints_attachment(sref, r)]
         if hinted:
-            hit = hinted[0]
-            return f"[11.6] {pid_d}/{rid_d} ({eid_d}): invalid attachment source_ref format {sref!r} — quote matches registered attachment {hit['name']!r} ({hit['saved_to']}); use canonical 'attachment {hit['name']} · строки ...' or '{hit['saved_to']}'"
+            hit = next((r for r in hinted if r in quote_hits), hinted[0])
+            return f"[11.6] {pid_d}/{rid_d} ({eid_d}): invalid attachment source_ref format {sref!r} — references registered attachment {hit['name']!r} ({hit['saved_to']}); use canonical 'attachment {hit['name']} · строки ...' or '{hit['saved_to']}'"
         return None
     name_hits = [r for r in all_recs if _ref_matches_record(ref_kind, ref_val, r)]
     if not name_hits:
@@ -5505,7 +5547,23 @@ for pid, p in prob_map.items():
     cat_p = p.get("category")
     gb_p = p.get("grouping_basis")
     diag_obj = diag_map.get(pid)
-    p_evs = [ev_map[eid] for eid in (p.get("evidence_ids") if isinstance(p.get("evidence_ids"), list) else []) if eid in ev_map]
+    p_ev_ids_seen = []
+    for eid in (p.get("evidence_ids") if isinstance(p.get("evidence_ids"), list) else []):
+        if isinstance(eid, str) and eid in ev_map and eid not in p_ev_ids_seen:
+            p_ev_ids_seen.append(eid)
+    all_p_ev_ids = list(p_ev_ids_seen)
+    for cl_p in (p.get("code_locations") if isinstance(p.get("code_locations"), list) else []):
+        if isinstance(cl_p, dict) and isinstance(cl_p.get("evidence_ids"), list):
+            for eid in cl_p["evidence_ids"]:
+                if isinstance(eid, str) and eid in ev_map and eid not in all_p_ev_ids:
+                    all_p_ev_ids.append(eid)
+    for ph_p in (p.get("patch_hints") if isinstance(p.get("patch_hints"), list) else []):
+        if isinstance(ph_p, dict) and isinstance(ph_p.get("rationale_evidence_ids"), list):
+            for eid in ph_p["rationale_evidence_ids"]:
+                if isinstance(eid, str) and eid in ev_map and eid not in all_p_ev_ids:
+                    all_p_ev_ids.append(eid)
+    p_evs = [ev_map[eid] for eid in p_ev_ids_seen]
+    all_p_evs = [ev_map[eid] for eid in all_p_ev_ids]
     if gb_p == "unresolved_remainder":
         ur_errs = []
         if cat_p != "unknown":
@@ -5516,8 +5574,12 @@ for pid, p in prob_map.items():
             ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires cause=null")
         if p.get("confidence") != "low":
             ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires confidence='low'")
-        if p.get("evidence_ids"):
-            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires empty evidence_ids")
+        if p.get("evidence_ids") or all_p_ev_ids:
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires empty evidence_ids (including code_locations/patch_hints)")
+        if p.get("code_locations"):
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires empty code_locations")
+        if p.get("patch_hints"):
+            ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires empty patch_hints")
         if not p.get("missing_evidence"):
             ur_errs.append(f"[11.2] {pid}: unresolved_remainder requires non-empty missing_evidence")
         if p.get("app_logs_status") != "not_needed":
@@ -5581,6 +5643,7 @@ for pid, p in prob_map.items():
     if isinstance(diag_obj, dict) and isinstance(diag_obj.get("missing_evidence"), list):
         me_texts.extend(diag_obj["missing_evidence"])
     if fp_loaded:
+        validated_att_rids = set()
         for rid in check_ids:
             fp_s = fp_map.get(rid)
             if isinstance(fp_s, dict):
@@ -5591,6 +5654,7 @@ for pid, p in prob_map.items():
     mandatory_l3 = (cat_p == "unknown") or log_search_triggered or ambiguous_l0_triggered or bool(diag_req_l3_rids)
 
     if fp_loaded:
+        validated_att_rids = set()
         for rid in check_ids:
             fp_it = fp_map.get(rid)
             if fp_it is None:
@@ -5649,47 +5713,105 @@ for pid, p in prob_map.items():
                     relevant_app_logs = [r for r in a_meta["app_log_records"] if not r["op_unmatched"]]
                 else:
                     relevant_app_logs = []
+                valid_bound_targets = [r for r in a_meta["valid_app_log_targets"] if not r["op_unmatched"]]
                 rep_has_bound_log = any(
                     e.get("source_type") == "application_log"
                     and e.get("result_id") == rid
-                    and any(_ev_bound_to_record(e, rec, a_meta["op_pairs"], a_meta["corr_res"]) for rec in relevant_app_logs)
+                    and any(_ev_bound_to_record(e, rec, a_meta["op_pairs"], a_meta["corr_res"]) for rec in valid_bound_targets)
                     for e in p_evs
                 )
                 ref_diag_errs = []
-                for ev_r in p_evs:
+                for ev_r in all_p_evs:
                     if ev_r.get("result_id") == rid and ev_r.get("source_type") == "application_log":
-                        d_err = _diagnose_att_source_ref(
-                            pid, rid, ev_r, a_meta["all_text_records"], a_meta["op_pairs"], a_meta["corr_res"],
-                            already_bound=rep_has_bound_log, has_rel_logs=bool(relevant_app_logs),
-                        )
+                        d_err = _diagnose_att_source_ref(pid, rid, ev_r, a_meta["all_text_records"], a_meta["op_pairs"], a_meta["corr_res"])
                         if d_err:
                             ref_diag_errs.append(d_err)
                 errors.extend(ref_diag_errs)
-                if fp_it.get("operation_log_status") == "missing":
-                    has_direct_env = (cat_p == "environment") and any(
-                        isinstance(t, str) and ENV_DIRECT_RE.search(t)
-                        for t in (sig_texts + [e.get("quote") for e in p_evs])
-                    )
-                    only_surface_evs = all(e.get("source_type") in ("status_message", "stack_trace", "step_error", "screenshot_visible_text") for e in p_evs)
-                    if (relevant_app_logs or relevant_unbacked) and (not rep_has_bound_log) and (cat_p == "unknown" or (only_surface_evs and not has_direct_env)):
-                        me_p = p.get("missing_evidence") if isinstance(p.get("missing_evidence"), list) else []
-                        if not any(
-                            isinstance(m, str)
-                            and (LOG_NOUN_RE.search(re.sub(r"\s+", " ", m)) or LOG_FILE_HINT_RE.search(m))
-                            and (LOG_MISS_RE.search(re.sub(r"\s+", " ", m)) or MISSING_LOG_DOC_RE.search(re.sub(r"\s+", " ", m)))
-                            for m in me_p
-                        ):
-                            errors.append(f"[11.6] {pid}/{rid}: operation_log_status='missing' with attached application log(s) requires missing_evidence documenting the absent failing-service log/operation (mention a log/journal/file e.g. 'лог'/'log'/'*.log' and absence e.g. 'не приложен'/'отсутствует'/'не сохранены'/'missing'/'no_match')")
-                else:
-                    if relevant_app_logs and not rep_has_bound_log and not ref_diag_errs:
-                        rel_names = ", ".join(r["name"] for r in relevant_app_logs[:4])
-                        errors.append(f"[11.6] {pid}/{rid}: attached TestOps application log(s) at L3 ({rel_names}) require source_type='application_log' evidence verbatim-bound to a registered saved attachment of {rid} (matching relevant log, or operation_log_status='missing' if the failing service's log is absent)")
-                    elif relevant_unbacked and not rep_has_bound_log:
+                validated_att_rids.add(rid)
+                has_direct_env = (cat_p == "environment") and any(
+                    isinstance(t, str) and ENV_DIRECT_RE.search(t)
+                    for t in (sig_texts + [e.get("quote") for e in p_evs])
+                )
+                only_surface_evs = all(e.get("source_type") in ("status_message", "stack_trace", "step_error", "screenshot_visible_text") for e in p_evs)
+                me_p = p.get("missing_evidence") if isinstance(p.get("missing_evidence"), list) else []
+                def _clause_is_unread_req(cl_txt):
+                    for sub in re.split(r"(?:[;]+|,[ \t]*(?=(?:please|need|must|should|open|inspect|check|fetch|review|examine|read|прочитай|прочитать|проверь|проверить|открой|открыть|изучи|изучить|добери|добрать|надо|нужно|необходимо)\b))", cl_txt, flags=re.I):
+                        s_c = re.sub(r"\s+", " ", sub).strip()
+                        if not s_c or _EN_READ_COMPLETED_RE.search(s_c):
+                            continue
+                        if UNREAD_SAVED_LOG_ME_RE.search(s_c):
+                            return True
+                    return False
+                def _me_docs_absent_or_unrelated_log(items):
+                    for m in items:
+                        if not isinstance(m, str):
+                            continue
+                        for raw_cl in re.split(r"(?:[.!?]+(?=\s|$)|[\r\n]+)", m):
+                            cl = re.sub(r"\s+", " ", raw_cl).strip()
+                            if not cl or _clause_is_unread_req(cl):
+                                continue
+                            cl_clean = FALSE_MISS_OBJ_RE.sub(" ", cl)
+                            if (LOG_NOUN_RE.search(cl) or LOG_FILE_HINT_RE.search(cl)) and (
+                                LOG_MISS_RE.search(cl_clean) or MISSING_LOG_DOC_RE.search(cl_clean) or UNRELATED_LOG_DOC_RE.search(cl)
+                            ):
+                                return True
+                    return False
+                has_unread_saved_contradiction = any(
+                    _clause_is_unread_req(re.sub(r"\s+", " ", raw_cl).strip())
+                    for m in me_p if isinstance(m, str)
+                    for raw_cl in re.split(r"(?:[.!?]+(?=\s|$)|[\r\n]+)", m)
+                )
+                saved_log_targets = a_meta["valid_app_log_targets"]
+                all_unbacked = a_meta["unbacked_app_cands"]
+                if saved_log_targets and has_unread_saved_contradiction and (cat_p == "unknown" or fp_it.get("operation_log_status") == "missing"):
+                    rel_names = ", ".join(r["name"] for r in saved_log_targets[:4])
+                    errors.append(f"[11.6] {pid}/{rid}: saved L3 application log(s) ({rel_names}) already exist on disk — inspect them instead of asking to read attached logs in missing_evidence (cite only a relevant failing-service log, or state in missing_evidence that the attached log is unrelated and the failing service's log is absent)")
+                elif fp_it.get("operation_log_status") == "missing":
+                    if cat_p == "unknown" and relevant_unbacked and rep_has_bound_log:
                         ub_names = ", ".join(u["name"] or u["aid"] for u in relevant_unbacked[:4])
-                        errors.append(f"[11.6] {pid}/{rid}: L3 snapshot lists application log attachment(s) without saved file on disk ({ub_names}; save via Recipe 2 or --save-attachments)")
+                        errors.append(f"[11.6] {pid}/{rid}: L3 snapshot lists diagnostic application log attachment(s) without saved file on disk ({ub_names}; save via Recipe 2 or --save-attachments)")
+                    elif (saved_log_targets or all_unbacked) and (not rep_has_bound_log) and (cat_p == "unknown" or (only_surface_evs and not has_direct_env)):
+                        if (relevant_app_logs or all_unbacked or cat_p == "unknown") and not _me_docs_absent_or_unrelated_log(me_p):
+                            errors.append(f"[11.6] {pid}/{rid}: operation_log_status='missing' with attached application log(s) requires missing_evidence documenting the absent failing-service log/operation or that attached logs are unrelated (mention a log/journal/file e.g. 'лог'/'log'/'*.log' and absence/irrelevance e.g. 'не приложен'/'отсутствует'/'посторонний'/'не относится'/'missing'/'unrelated'; do NOT cite unrelated service logs)")
+                elif cat_p == "unknown" and not ref_diag_errs:
+                    if relevant_unbacked:
+                        ub_names = ", ".join(u["name"] or u["aid"] for u in relevant_unbacked[:4])
+                        errors.append(f"[11.6] {pid}/{rid}: L3 snapshot lists application log attachment(s) without saved file on disk ({ub_names}; save via Recipe 2 or --save-attachments, or set operation_log_status='missing' with absent/unrelated log documentation if confirmed unrelated)")
+                    elif all_unbacked and not rep_has_bound_log and not _me_docs_absent_or_unrelated_log(me_p):
+                        ub_names = ", ".join(u["name"] or u["aid"] for u in all_unbacked[:4])
+                        errors.append(f"[11.6] {pid}/{rid}: L3 snapshot lists unsaved application log candidate(s) ({ub_names}) on category='unknown' — save/inspect via Recipe 2 (--save-attachments/--attachment) or document in missing_evidence that the failing service's log is absent/unrelated")
+                    elif saved_log_targets and not rep_has_bound_log:
+                        rel_names = ", ".join(r["name"] for r in (relevant_app_logs or saved_log_targets)[:4])
+                        if not _me_docs_absent_or_unrelated_log(me_p):
+                            errors.append(f"[11.6] {pid}/{rid}: category='unknown' with saved L3 log(s) ({rel_names}) and no bound 'application_log' evidence requires missing_evidence documenting that the failing service's log is absent or that the attached log(s) are unrelated (do NOT cite unrelated service logs just to pass validation; if an attached log actually explains the failure, cite it with source_type='application_log')")
                 a_meta["all_text_records"].clear()
                 a_meta["app_log_records"].clear()
                 a_meta["valid_app_log_targets"].clear()
+
+        # Also validate EVERY cited application_log on ANY result_id not yet validated above (non-representatives, L0/L1/L2 reps, code_locations/patch_hints evidence)!
+        extra_app_rids = sorted({
+            e.get("result_id") for e in all_p_evs
+            if e.get("source_type") == "application_log"
+            and isinstance(e.get("result_id"), str)
+            and e.get("result_id") not in validated_att_rids
+        })
+        for ex_rid in extra_app_rids:
+            ex_fp = fp_map.get(ex_rid)
+            if not isinstance(ex_fp, dict):
+                ex_fp = {"result_id": ex_rid}
+            ex_canon = raw_ev_dir / f"{ex_rid}-L3.json"
+            ex_evs = [e for e in all_p_evs if e.get("result_id") == ex_rid and e.get("source_type") == "application_log"]
+            has_att_like = any(_extract_att_ref(e.get("source_ref"))[0] != "none" or MALFORMED_ATT_REF_RE.search(str(e.get("source_ref") or "")) for e in ex_evs)
+            has_l3_disk = ex_fp.get("acquisition_level") == "L3" or ex_canon.is_file() or ex_canon.is_symlink()
+            if has_l3_disk or has_att_like:
+                ex_meta = _load_registered_l3(ex_rid, ex_fp) if has_l3_disk else {"all_text_records": [], "app_log_records": [], "valid_app_log_targets": [], "op_pairs": set(), "corr_res": BASE_CORR_RES}
+                for ev_x in ex_evs:
+                    d_err = _diagnose_att_source_ref(pid, ex_rid, ev_x, ex_meta["all_text_records"], ex_meta["op_pairs"], ex_meta["corr_res"])
+                    if d_err:
+                        errors.append(d_err)
+                ex_meta["all_text_records"].clear()
+                ex_meta["app_log_records"].clear()
+                ex_meta["valid_app_log_targets"].clear()
 
 seen_req_lims = []
 for item_l in required_limitations:
@@ -6079,10 +6201,10 @@ print(json.dumps({"total_active": len(fps), "bucket_count": len(out_buckets), "b
 ## Рецепт 5: Детерминированная сборка канонического `triage-result.json`, `evidence/<EID>.json` и шардов (`alla-triage`)
 
 **Аргументы:** `<run_dir> [repo_root] [--base-url <https://host[:port]>] [--shard-threshold <N>] [--limitation <text> ...] [--limitations-file <rel_json_in_run_dir>] [--details-status <complete|partial|unavailable>] [--diagnosis-status <complete|partial|unavailable>]` *(по умолчанию `shard_threshold=100`; требует в `<run_dir>` файлы `manifest.json`, `inventory/summary.json`, `fingerprints/active.json` при `active_failures > 0`, активные `problems/P*.json`, `diagnoses/P*.json` для всех не-`unresolved_remainder` групп и опциональный `related-groups.json`)*
-**Когда полезен:** Шаг 6 в профилях `workspace`/`isolated` — детерминированно собирает канонический `triage-result.json` (или канонические байт-ограниченные `shards/` при `active_failures > shard_threshold`), исключает `manifest.retired_problem_ids`, переназначает воркер-локальные `P<NNN>-E<NN>` в глобальные `E001`, `E002`, … с дедупликацией по каноническому ключу `(result_id, source_ref, quote)` (падает при конфликте `source_type`), подставляет глобальные ID во все три места (`problems[].evidence_ids`, `code_locations[].evidence_ids`, `patch_hints[].rationale_evidence_ids`), редактирует секреты и строго по `source_type`/`source_ref` (канонические форматы для всех 8 `source_type`, правило `-L0`..`-L3` в имени `evidence/raw/<rid>-L*.json` и требование `quote` ≥ 8 нескрытых букв/цифр, ≤ 400 символов описаны в [`../../alla-diagnose/references/code-and-evidence.md`](../../alla-diagnose/references/code-and-evidence.md), раздел 3) генерирует компактные `evidence/<EID>.json` (без перекрёстного подбора из чужих источников; скриншоты/внешние логи без предсохранённого снимка выводит в `unresolved_evidence_snapshots`), строит URL только от явного `--base-url`, заполняет `results[]`, `passed_after_retry[]` и `muted_failures[]` из `inventory/summary.json`, сворачивает `app_logs_calls` → `app_logs_status`, и вычисляет `coverage` и `validation.acquisition` (ставя `structure`/`membership`/`code_locations`/`evidence_quotes` в `"not_checked"` до запуска Рецепта 3).
+**Когда полезен:** Шаг 6 в профилях `workspace`/`isolated` — детерминированно собирает канонический `triage-result.json` (или канонические байт-ограниченные `shards/` при `active_failures > shard_threshold`), исключает `manifest.retired_problem_ids`, переназначает воркер-локальные `P<NNN>-E<NN>` в глобальные `E001`, `E002`, … с дедупликацией по каноническому ключу `(result_id, source_ref, quote)` (падает при конфликте `source_type`), подставляет глобальные ID во все три места (`problems[].evidence_ids`, `code_locations[].evidence_ids`, `patch_hints[].rationale_evidence_ids`), редактирует секреты и строго по `source_type`/`source_ref` (канонические форматы для всех 8 `source_type`, правило `-L0`..`-L3` в имени `evidence/raw/<rid>-L*.json` и требование `quote` ≥ 8 нескрытых букв/цифр, ≤ 400 символов описаны в [`../../alla-diagnose/references/code-and-evidence.md`](../../alla-diagnose/references/code-and-evidence.md), раздел 3) генерирует компактные `evidence/<EID>.json` (без перекрёстного подбора из чужих источников; скриншоты/внешние логи без предсохранённого снимка выводит в `unresolved_evidence_snapshots`), строит URL только от явного `--base-url`, заполняет `results[]`, `passed_after_retry[]` и `muted_failures[]` из `inventory/summary.json`, сворачивает `app_logs_calls` → `app_logs_status`, при переданном `repo_root` автоматически проверяет совпадение номеров строк стек-трейсов с текущим кодом репозитория (при расхождении добавляет предупреждение о возможном запуске тестов из другой версии кода в `coverage.warnings` и выводит `stack_line_mismatches`), и вычисляет `coverage` и `validation.acquisition` (ставя `structure`/`membership`/`code_locations`/`evidence_quotes` в `"not_checked"` до запуска Рецепта 3).
 
 ```python
-import datetime, json, os, pathlib, re, stat, sys
+import ast, datetime, json, os, pathlib, re, stat, sys
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_FP_BYTES = 20 * 1024 * 1024
@@ -7682,6 +7804,516 @@ if diagnosis_override is not None:
     diag_status = diagnosis_override
 
 expected_acq = min((inv_comp, details_status), key=lambda x: COMP_RANK[x])
+cov_warnings = [redact(w) for w in (manifest.get("warnings") or []) if isinstance(w, str)]
+
+# 10b. Detect stack-trace line mismatches against current repo_root (version-drift warning when launch_revision is absent or mismatched)
+SRC_EXTS = frozenset({".java", ".kt", ".kts", ".scala", ".groovy", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".cs", ".go"})
+SKIP_REPO_DIRS = frozenset({".git", ".hg", ".svn", "node_modules", ".venv", "venv", "site-packages", "dist-packages", "vendor", "third_party", "target", "build", "dist", "out", "__pycache__", "alla-runs", ".idea", ".gradle", ".tox", ".mypy_cache", ".pytest_cache"})
+DEP_SEGMENTS = frozenset({"site-packages", "dist-packages", "node_modules", "vendor", "third_party", ".venv", "venv"})
+JVM_FW_PREFIXES = (
+    "java.", "javax.", "jakarta.", "sun.", "jdk.", "com.sun.", "org.junit.", "junit.", "org.testng.", "org.opentest4j.",
+    "org.hamcrest.", "org.assertj.", "org.mockito.", "org.apache.", "org.springframework.", "io.restassured.", "io.qameta.",
+    "com.codeborne.selenide.", "org.openqa.selenium.", "com.microsoft.playwright.", "kotlin.", "kotlinx.", "groovy.", "scala.",
+    "okhttp3.", "retrofit2.", "reactor.", "io.netty.", "ch.qos.logback.", "org.slf4j.", "com.fasterxml.",
+)
+SYNTH_METHOD_NAMES = frozenset({"<init>", "<clinit>", "<module>", "<lambda>", "<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>", "invoke", "invokesuspend", "call", "run", "apply", "accept", "anonymous"})
+CONTROL_KW_NAMES = frozenset({"if", "for", "while", "switch", "catch", "return", "throw", "new", "super", "this", "else", "do", "try", "case", "yield", "assert", "synchronized", "typeof", "sizeof", "await", "when", "class", "interface", "enum", "record", "object", "function", "func"})
+JVM_SYNTH_CLS_RE = re.compile(r"(?:\$\d+|\$\$|lambda\$|access\$)", re.I)
+JVM_FRAME_RE = re.compile(r"\bat[ \t]+([A-Za-z0-9_.$<>]{1,220})\.([A-Za-z0-9_$<>]{1,120})\(([A-Za-z0-9_.-]{1,160}\.(?:java|kt|kts|scala|groovy)):(\d{1,7})\)")
+PY_FRAME_RE = re.compile(r'File[ \t]+"([^"\r\n]{1,300}\.py)",[ \t]+line[ \t]+(\d{1,7})(?:,[ \t]+in[ \t]+([A-Za-z0-9_<>]{1,120}))?')
+JS_FRAME_RE = re.compile(r"\bat[ \t]+(?:async[ \t]+)?(?:([A-Za-z0-9_$.]{1,160})[ \t]+\()?([^()\s\r\n]{1,300}\.(?:[cm]?[jt]sx?)):(\d{1,7})(?::\d{1,7})?\)?")
+CS_FRAME_RE = re.compile(r"(?:\bat[ \t]+([A-Za-z0-9_.<>]{1,220})\.([A-Za-z0-9_<>]{1,120})\([^\r\n]{0,300}\)[ \t]+)?\bin[ \t]+((?:[A-Za-z]:)?[^\r\n:*?<>|\"]{1,300}\.cs):line[ \t]+(\d{1,7})\b")
+GO_FRAME_RE = re.compile(r"(?:^|[\s(])([A-Za-z0-9_./\\-]{1,300}\.go):(\d{1,7})(?=\s|:|\)|$)")
+GO_CALL_HDR_RE = re.compile(r"^[ \t]*[A-Za-z0-9_./-]+\.(?:\(\*?[A-Za-z0-9_]+\)\.)?([A-Za-z_][A-Za-z0-9_]*)\(")
+KT_FUN_RE = re.compile(r"^[ \t]*(?:(?:public|private|protected|internal|override|open|final|suspend|inline|tailrec|operator|infix|external|actual|expect)[ \t]+)*fun[ \t]+(?:<[^>\n]+>[ \t]+)?(?:[A-Za-z0-9_<>?., \t]+\.)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
+JAVA_METH_RE = re.compile(r"^(?:(?:public|protected|private|static|final|synchronized|abstract|default|override|virtual|async|internal|sealed) )*(?:<[^>\n]{1,120}> )?(?:void|[A-Za-z_][A-Za-z0-9_.<>,?\[\]]{0,100}(?: [A-Za-z0-9_.<>,?\[\]]{1,40}){0,2}) ([A-Za-z_][A-Za-z0-9_]{0,100}) ?\([^;=\n]{0,300}\)(?: throws [A-Za-z0-9_., ]{1,160})?(?: \{)?$")
+JS_FUNC_RE = re.compile(r"^[ \t]*(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*\(")
+JS_ARROW_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:\([^)\n]*\)|[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*(?::[ \t]*[^=\n]+)?=>[ \t]*\{")
+GO_FUNC_RE = re.compile(r"^[ \t]*func[ \t]+(?:\([^)\n]*\)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
+LOMBOK_PROP_RE = re.compile(r"@(?:Data|Getter|Setter|Value)\b")
+LOMBOK_BUILDER_RE = re.compile(r"@(?:Super)?Builder\b")
+LOMBOK_EQ_RE = re.compile(r"@(?:Data|Value|EqualsAndHashCode)\b")
+LOMBOK_TS_RE = re.compile(r"@(?:Data|Value|ToString)\b")
+LOMBOK_LOG_RE = re.compile(r"@(?:Slf4j|Log4j2|Log)\b")
+KT_DATA_RE = re.compile(r"\bdata[ \t]+class\b")
+GEN_ACCESSOR_RE = re.compile(r"^(?:get([A-Z][A-Za-z0-9_]*)|set([A-Z][A-Za-z0-9_]*)|is([A-Z][A-Za-z0-9_]*)|with([A-Z][A-Za-z0-9_]*)|component\d+|copy|builder|toString|equals|hashCode|canEqual|log)$")
+VERSION_WARN_RE = re.compile(
+    r"(?i)(?:\[stack-line-drift\]"
+    r"|другой\s+верси\w*\s+кода[^\n]{0,60}[A-Za-z0-9_.-]+\.[A-Za-z]{1,6}:\d+"
+    r"|(?:строк\w*(?:\s+(?:в|из))?\s+(?:стек[- ]?трейс\w*|стек\w*|трассиров\w*)|stack[- ]?trace\s+lines?)[^\n.]{0,65}(?:не\s+совпад\w*|расход\w*|сдвин\w*|mismatch\w*|drift\w*|другой\s+верси\w*)"
+    r"|(?:не\s+совпад\w*|расход\w*|сдвин\w*|mismatch\w*|drift\w*|другой\s+верси\w*)[^\n.]{0,65}(?:строк\w*(?:\s+(?:в|из))?\s+(?:стек[- ]?трейс\w*|стек\w*|трассиров\w*)|stack[- ]?trace\s+lines?))"
+)
+
+def _scan_c_style_lines(lines, ext):
+    """Linear character-level lexer for C-style comments, strings/templates, and brace depths."""
+    allow_backtick = ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go"}
+    allow_triple_dq = ext in {".java", ".kt", ".kts", ".groovy", ".scala"}
+    raw_backtick = ext == ".go"
+    comment_only = []
+    brace_events = []  # per line: list of (depth_after_open_or_close, kind)
+    code_lines = []
+    in_blk = False
+    in_str = None  # '"', "'", '`', '"""'
+    depth = 0
+    for raw_ln in lines:
+        n = len(raw_ln)
+        i_c = 0
+        has_code = False
+        has_cmt = False
+        ev_ln = []
+        code_buf = []
+        while i_c < n:
+            ch = raw_ln[i_c]
+            nxt = raw_ln[i_c + 1] if i_c + 1 < n else ""
+            if in_blk:
+                has_cmt = True
+                if ch == "*" and nxt == "/":
+                    in_blk = False
+                    i_c += 2
+                    code_buf.append(" ")
+                    continue
+                i_c += 1
+                continue
+            if in_str is not None:
+                has_code = True
+                if in_str == '"""':
+                    if raw_ln[i_c : i_c + 3] == '"""':
+                        in_str = None
+                        i_c += 3
+                        code_buf.append(" ")
+                        continue
+                    if ext != ".kt" and ext != ".kts" and ch == "\\" and i_c + 1 < n:
+                        i_c += 2
+                        continue
+                    i_c += 1
+                    continue
+                if ch == "\\" and not (in_str == "`" and raw_backtick) and i_c + 1 < n:
+                    i_c += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                    code_buf.append(" ")
+                i_c += 1
+                continue
+            if ch in " \t\r":
+                code_buf.append(ch)
+                i_c += 1
+                continue
+            if ch == "/" and nxt == "/":
+                has_cmt = True
+                break
+            if ch == "/" and nxt == "*":
+                has_cmt = True
+                in_blk = True
+                i_c += 2
+                continue
+            if allow_triple_dq and raw_ln[i_c : i_c + 3] == '"""':
+                has_code = True
+                in_str = '"""'
+                i_c += 3
+                code_buf.append(" ")
+                continue
+            if ch in ('"', "'") or (allow_backtick and ch == "`"):
+                has_code = True
+                in_str = ch
+                i_c += 1
+                code_buf.append(" ")
+                continue
+            has_code = True
+            code_buf.append(ch)
+            if ch == "{":
+                depth += 1
+                ev_ln.append((depth, "{"))
+            elif ch == "}":
+                ev_ln.append((depth, "}"))
+                depth = max(0, depth - 1)
+            i_c += 1
+        # Single-line quotes (not backtick/triple) reset at EOL defensively
+        if in_str in ('"', "'"):
+            in_str = None
+        comment_only.append(has_cmt and not has_code)
+        brace_events.append(ev_ln)
+        code_lines.append("".join(code_buf))
+    return comment_only, brace_events, (in_blk or in_str is not None or depth != 0), "\n".join(code_lines)
+
+def _compute_c_func_spans(lines, comment_only, brace_events, decl_starts):
+    """Map each declaration start line to exact balanced { ... } (start_line, end_line, name)."""
+    spans = []
+    nlines = len(lines)
+    for start_ln, name in decl_starts:
+        open_depth = None
+        open_ln = None
+        for probe_ln in range(start_ln, min(nlines, start_ln + 3) + 1):
+            for d_val, kind in brace_events[probe_ln - 1]:
+                if kind == "{":
+                    open_depth = d_val
+                    open_ln = probe_ln
+                    break
+            if open_depth is not None:
+                break
+            if probe_ln > start_ln and lines[probe_ln - 1].strip() and not comment_only[probe_ln - 1] and ";" in lines[probe_ln - 1]:
+                break
+        if open_depth is None:
+            continue
+        end_ln = None
+        seen_open = False
+        for scan_ln in range(open_ln, nlines + 1):
+            for d_val, kind in brace_events[scan_ln - 1]:
+                if not seen_open:
+                    if scan_ln == open_ln and kind == "{" and d_val == open_depth:
+                        seen_open = True
+                    continue
+                if kind == "}" and d_val == open_depth:
+                    end_ln = scan_ln
+                    break
+            if end_ln is not None:
+                break
+        if end_ln is not None:
+            spans.append((start_ln, end_ln, name))
+    return spans
+
+def detect_stack_line_mismatches():
+    if trusted_repo is None or not assembled_problems:
+        return []
+    inspected_paths = set()
+    for p_o in assembled_problems:
+        for cl in p_o.get("code_locations") or []:
+            if isinstance(cl, dict) and isinstance(cl.get("path"), str) and cl["path"].strip():
+                p_cl = cl["path"].strip().replace("\\", "/")
+                while p_cl.startswith("./"):
+                    p_cl = p_cl[2:]
+                if p_cl:
+                    inspected_paths.add(p_cl)
+    repo_files_walked = [False]
+    repo_files = set(inspected_paths)
+    by_base = {}
+    def _index_path(rp):
+        by_base.setdefault(rp.rsplit("/", 1)[-1].lower(), set()).add(rp)
+    for ip in sorted(repo_files):
+        _index_path(ip)
+    def _ensure_repo_walk():
+        if repo_files_walked[0]:
+            return
+        repo_files_walked[0] = True
+        count_f = 0
+        base_depth = len(trusted_repo.parts)
+        for root_s, dirs, files in os.walk(str(trusted_repo), followlinks=False):
+            rp_dir = pathlib.Path(root_s)
+            depth = len(rp_dir.parts) - base_depth
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in SKIP_REPO_DIRS and not d.startswith(".") and not (rp_dir / d).is_symlink() and depth < 12
+            ]
+            for fn in sorted(files):
+                if count_f >= 5000:
+                    return
+                if fn.startswith(".") or SENSITIVE_NAME_RE.search(fn):
+                    continue
+                ext = pathlib.Path(fn).suffix.lower()
+                if ext not in SRC_EXTS:
+                    continue
+                fp_c = rp_dir / fn
+                if fp_c.is_symlink():
+                    continue
+                rel_p = str(fp_c.relative_to(trusted_repo)).replace("\\", "/")
+                if rel_p not in repo_files:
+                    repo_files.add(rel_p)
+                    _index_path(rel_p)
+                count_f += 1
+
+    def _resolve_jvm_frame(cls_q, fname):
+        if any(cls_q.startswith(px) for px in JVM_FW_PREFIXES):
+            return None
+        cls_outer = cls_q.split("$", 1)[0]
+        pkg_suffix = (cls_outer.rsplit(".", 1)[0].replace(".", "/") + "/" + fname).lower() if "." in cls_outer else fname.lower()
+        for pass_w in (False, True):
+            if pass_w:
+                _ensure_repo_walk()
+            cands = by_base.get(fname.lower(), set())
+            if "." in cls_outer:
+                hits = [rp for rp in cands if rp.lower() == pkg_suffix or rp.lower().endswith("/" + pkg_suffix)]
+                if len(hits) == 1:
+                    return hits[0]
+            elif len(cands) == 1:
+                return next(iter(cands))
+        return None
+
+    def _resolve_path_frame(raw_p):
+        norm = raw_p.strip().replace("\\", "/")
+        low = norm.lower()
+        if low.startswith(("/usr/lib/", "/library/frameworks/", "/lib/python", "<frozen ", "<string>")):
+            return None
+        is_abs = norm.startswith("/") or bool(re.match(r"^[A-Za-z]:/", norm))
+        segs = [s for s in norm.split("/") if s and s not in (".", "..") and not re.fullmatch(r"[A-Za-z]:", s)]
+        if not segs or any(s.lower() in DEP_SEGMENTS for s in segs):
+            return None
+        f_segs = [s.lower() for s in segs]
+        bname = f_segs[-1]
+        repo_name_l = trusted_repo.name.lower()
+        for pass_w in (False, True):
+            if pass_w:
+                _ensure_repo_walk()
+            cands = by_base.get(bname, set())
+            if not cands:
+                continue
+            exact_hits = []
+            suffix_hits = []
+            for rp in cands:
+                r_segs = [s.lower() for s in rp.split("/") if s]
+                if not r_segs or any(s in DEP_SEGMENTS for s in r_segs):
+                    continue
+                if len(r_segs) == len(f_segs) and f_segs == r_segs:
+                    exact_hits.append(rp)
+                elif is_abs and len(f_segs) > len(r_segs) and f_segs[-len(r_segs):] == r_segs:
+                    if len(r_segs) >= 2 or (len(f_segs) >= 2 and f_segs[-2] == repo_name_l):
+                        suffix_hits.append((len(r_segs), rp))
+                elif (not is_abs) and len(r_segs) > len(f_segs) and r_segs[-len(f_segs):] == f_segs:
+                    suffix_hits.append((len(f_segs), rp))
+            if exact_hits:
+                return exact_hits[0] if len(exact_hits) == 1 else None
+            if not pass_w:
+                # Defer non-exact suffix matches until full repo walk so an exact root/sibling file is not shadowed by an inspected path!
+                continue
+            if suffix_hits:
+                max_len = max(m[0] for m in suffix_hits)
+                best = [rp for ln_m, rp in suffix_hits if ln_m == max_len]
+                if len(best) == 1:
+                    return best[0]
+                return None
+        return None
+
+    def _extract_frames(text):
+        frames = []
+        prev_go_meth = None
+        for ln_f in text.splitlines()[:2000]:
+            if len(frames) >= 500:
+                break
+            if len(ln_f) > 2048:
+                prev_go_meth = None
+                continue
+            matched_go = False
+            for m in JVM_FRAME_RE.finditer(ln_f):
+                cls_q, meth, fname, lno = m.group(1), m.group(2), m.group(3), int(m.group(4))
+                synth = bool(JVM_SYNTH_CLS_RE.search(cls_q)) or ("$" in meth) or (meth.lower() in SYNTH_METHOD_NAMES) or meth.lower().startswith("lambda")
+                frames.append(("jvm", cls_q, fname, lno, None if synth else meth))
+            for m in PY_FRAME_RE.finditer(ln_f):
+                rp_raw, lno, meth = m.group(1), int(m.group(2)), m.group(3)
+                synth = (not meth) or (meth.lower() in SYNTH_METHOD_NAMES)
+                frames.append(("py", "", rp_raw, lno, None if synth else meth))
+            for m in JS_FRAME_RE.finditer(ln_f):
+                meth_raw, rp_raw, lno = m.group(1), m.group(2), int(m.group(3))
+                meth = meth_raw.rsplit(".", 1)[-1] if meth_raw else None
+                synth = (not meth) or ("$" in meth) or (meth.lower() in SYNTH_METHOD_NAMES)
+                frames.append(("js", "", rp_raw, lno, None if synth else meth))
+            for m in CS_FRAME_RE.finditer(ln_f):
+                meth, rp_raw, lno = m.group(2), m.group(3), int(m.group(4))
+                synth = (not meth) or ("<" in meth) or (meth.lower() in SYNTH_METHOD_NAMES)
+                frames.append(("cs", "", rp_raw, lno, None if synth else meth))
+            for m in GO_FRAME_RE.finditer(ln_f):
+                matched_go = True
+                frames.append(("go", "", m.group(1), int(m.group(2)), prev_go_meth))
+            if matched_go:
+                prev_go_meth = None
+            else:
+                mg_h = GO_CALL_HDR_RE.match(ln_f)
+                prev_go_meth = mg_h.group(1) if (mg_h and mg_h.group(1).lower() not in SYNTH_METHOD_NAMES) else None
+        return frames
+
+    file_cache = {}
+    def _load_repo_src(rel_p):
+        if rel_p in file_cache:
+            return file_cache[rel_p]
+        try:
+            txt = safe_read_file(trusted_repo, rel_p, MAX_SOURCE_BYTES, check_sensitive=True)
+            lines = txt.splitlines()
+            ext = pathlib.Path(rel_p).suffix.lower()
+            spans = []
+            unbalanced = False
+            if ext == ".py":
+                str_lines = set()
+                parsed_ok = False
+                try:
+                    tree = ast.parse(txt)
+                    parsed_ok = True
+                    for node in ast.walk(tree):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            end_ln = getattr(node, "end_lineno", None)
+                            if end_ln is not None:
+                                spans.append((node.lineno, end_ln, node.name))
+                        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                            sl_s = getattr(node, "lineno", None)
+                            sl_e = getattr(node, "end_lineno", None)
+                            if sl_s is not None and sl_e is not None and sl_e > sl_s:
+                                str_lines.update(range(sl_s, sl_e + 1))
+                except SyntaxError:
+                    unbalanced = True
+                comment_only = [
+                    (idx_l not in str_lines) and bool(raw_ln.strip().startswith("#"))
+                    for idx_l, raw_ln in enumerate(lines, 1)
+                ]
+                all_decl_names = {nm for _, _, nm in spans}
+                info = {"text": txt, "lines": lines, "ext": ext, "comment_only": comment_only, "spans": spans, "decl_names": all_decl_names, "parsed_ok": parsed_ok, "unbalanced": unbalanced}
+            else:
+                comment_only, brace_events, unbalanced, code_only_text = _scan_c_style_lines(lines, ext)
+                decl_starts = []
+                for li, raw_ln in enumerate(lines, 1):
+                    if comment_only[li - 1] or len(raw_ln) > 512:
+                        continue
+                    nm_d = None
+                    if ext in {".kt", ".kts"}:
+                        mk = KT_FUN_RE.match(raw_ln)
+                        if mk:
+                            nm_d = mk.group(1)
+                    elif ext in {".java", ".cs", ".groovy", ".scala"}:
+                        norm_ln = re.sub(r"[ \t]+", " ", raw_ln.strip())
+                        mj = JAVA_METH_RE.match(norm_ln)
+                        if mj:
+                            nm_d = mj.group(1)
+                    elif ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+                        mf = JS_FUNC_RE.match(raw_ln) or JS_ARROW_RE.match(raw_ln)
+                        if mf:
+                            nm_d = mf.group(1)
+                    elif ext == ".go":
+                        mg = GO_FUNC_RE.match(raw_ln)
+                        if mg:
+                            nm_d = mg.group(1)
+                    if nm_d and nm_d not in CONTROL_KW_NAMES:
+                        decl_starts.append((li, nm_d))
+                spans = [] if unbalanced else _compute_c_func_spans(lines, comment_only, brace_events, decl_starts)
+                all_decl_names = {nm for _, _, nm in spans}
+                info = {
+                    "text": txt, "code_text": code_only_text, "lines": lines, "ext": ext, "comment_only": comment_only,
+                    "spans": spans, "decl_names": all_decl_names, "parsed_ok": not unbalanced, "unbalanced": unbalanced,
+                    "has_lombok_prop": bool(LOMBOK_PROP_RE.search(code_only_text)) if ext == ".java" else False,
+                    "has_lombok_builder": bool(LOMBOK_BUILDER_RE.search(code_only_text)) if ext == ".java" else False,
+                    "has_lombok_eq": bool(LOMBOK_EQ_RE.search(code_only_text)) if ext == ".java" else False,
+                    "has_lombok_ts": bool(LOMBOK_TS_RE.search(code_only_text)) if ext == ".java" else False,
+                    "has_lombok_log": bool(LOMBOK_LOG_RE.search(code_only_text)) if ext == ".java" else False,
+                    "has_kt_data": bool(KT_DATA_RE.search(code_only_text)) if ext in {".kt", ".kts"} else False,
+                }
+        except Exception:
+            info = None
+        file_cache[rel_p] = info
+        return info
+
+    def _check_frame(rel_p, line_no, meth):
+        info = _load_repo_src(rel_p)
+        if info is None:
+            return None
+        lines = info["lines"]
+        nlines = len(lines)
+        if line_no < 1 or line_no > nlines:
+            return ("line_out_of_bounds", f"{rel_p}:{line_no} (в файле {nlines} строк)")
+        raw_ln = lines[line_no - 1]
+        if not raw_ln.strip():
+            return ("blank_or_comment_line", f"{rel_p}:{line_no} (пустая строка)")
+        if (not info["unbalanced"]) and info["comment_only"][line_no - 1]:
+            return ("blank_or_comment_line", f"{rel_p}:{line_no} (строка-комментарий)")
+        if not meth or not info["parsed_ok"]:
+            return None
+        ext = info["ext"]
+        if ext == ".py" and raw_ln.lstrip().startswith("@"):
+            return None
+        code_search_txt = info.get("code_text", info["text"])
+        def _is_generated_accessor(m_name):
+            mg_a = GEN_ACCESSOR_RE.match(m_name)
+            if not mg_a:
+                return False
+            prop = next((g for g in mg_a.groups() if g), None)
+            if ext == ".java":
+                if prop:
+                    return bool(info.get("has_lombok_prop"))
+                if m_name == "builder":
+                    return bool(info.get("has_lombok_builder"))
+                if m_name in ("equals", "hashCode", "canEqual"):
+                    return bool(info.get("has_lombok_eq"))
+                if m_name == "toString":
+                    return bool(info.get("has_lombok_ts"))
+                if m_name == "log":
+                    return bool(info.get("has_lombok_log"))
+                return False
+            if ext in {".kt", ".kts"}:
+                if prop:
+                    prop_l = prop[0].lower() + prop[1:]
+                    return bool(re.search(rf"\b(?:val|var)[ \t]+{re.escape(prop_l)}\b", code_search_txt))
+                return bool(info.get("has_kt_data"))
+            return False
+
+        spans = info["spans"]
+        enclosing = [(e_ln - s_ln, s_ln, e_ln, nm) for s_ln, e_ln, nm in spans if s_ln <= line_no <= e_ln]
+        if enclosing:
+            enclosing.sort()
+            _, enc_s, _, enc_nm = enclosing[0]
+            if enc_nm != meth:
+                if ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"} and meth not in info["decl_names"]:
+                    if not re.search(rf"\b{re.escape(meth)}\b", code_search_txt):
+                        return ("symbol_missing", f"{rel_p}:{line_no} (метод/функция {meth} не найден(а) в файле)")
+                    return None
+                return ("enclosing_method_differs", f"{rel_p}:{line_no} (в {enc_nm}() на строках {enc_s}..{enclosing[0][2]}, ожидался {meth}())")
+            return None
+        m_starts = [s_ln for s_ln, _, nm in spans if nm == meth]
+        if m_starts and line_no < min(m_starts):
+            return ("line_before_method_def", f"{rel_p}:{line_no} (до объявления {meth}() на строке {min(m_starts)})")
+        if (not m_starts) and (not _is_generated_accessor(meth)) and not re.search(rf"\b{re.escape(meth)}\b", code_search_txt):
+            return ("symbol_missing", f"{rel_p}:{line_no} (метод/функция {meth} не найден(а) в файле)")
+        return None
+
+    ev_by_id = {e["evidence_id"]: e for e in global_evidence}
+    found = []
+    seen_m = set()
+    for p_o in assembled_problems:
+        if p_o.get("grouping_basis") == "unresolved_remainder":
+            continue
+        pid_c = p_o["problem_id"]
+        cand_rids = (p_o.get("representative_result_ids") or p_o.get("member_result_ids") or [])[:5]
+        trace_blobs = []
+        for rid_c in cand_rids:
+            snaps_c, _, _ = load_raw_snaps_for_rid(rid_c)
+            for tk in ("trace", "failed_step_trace"):
+                for _, _, _, sn_c in snaps_c:
+                    tv = sn_c.get(tk)
+                    if isinstance(tv, str) and tv.strip():
+                        trace_blobs.append((rid_c, tv))
+                        break
+        for eid_c in p_o.get("evidence_ids") or []:
+            ev_c = ev_by_id.get(eid_c)
+            if ev_c and ev_c.get("source_type") in ("stack_trace", "step_error") and isinstance(ev_c.get("quote"), str):
+                trace_blobs.append((ev_c["result_id"], ev_c["quote"]))
+        for rid_c, blob in trace_blobs:
+            for kind_f, cls_q, raw_ref, lno, meth in _extract_frames(blob):
+                rel_p = _resolve_jvm_frame(cls_q, raw_ref) if kind_f == "jvm" else _resolve_path_frame(raw_ref)
+                if not rel_p:
+                    continue
+                chk = _check_frame(rel_p, lno, meth)
+                if chk is None:
+                    continue
+                key_m = (pid_c, rel_p, lno, meth or "", chk[0])
+                if key_m in seen_m:
+                    continue
+                seen_m.add(key_m)
+                found.append({
+                    "problem_id": pid_c,
+                    "result_id": rid_c,
+                    "path": rel_p,
+                    "stack_line": lno,
+                    "method": meth,
+                    "reason": chk[0],
+                    "detail": redact(chk[1]),
+                })
+                if len(found) >= 20:
+                    return found
+    return found
+
+stack_line_mismatches = detect_stack_line_mismatches()
+if stack_line_mismatches and not any(VERSION_WARN_RE.search(w) for w in cov_warnings):
+    ex_str = "; ".join(m["detail"] for m in stack_line_mismatches[:3])
+    if scope_obj["launch_revision"] is None:
+        cov_warnings.append(redact(f"[stack-line-drift] Возможен запуск тестов из другой версии кода: ревизия в запуске не указана (revision_match=unknown), а номера строк стек-трейса не совпадают с текущим кодом репозитория ({ex_str}). Проверьте актуальность ветки/коммита перед использованием code_locations и patch_hints."))
+    elif scope_obj["revision_match"] == "mismatch":
+        cov_warnings.append(redact(f"[stack-line-drift] Ревизия запуска не совпадает с рабочей копией (revision_match=mismatch), и номера строк стек-трейса расходятся с текущим кодом ({ex_str}). Проверьте актуальность code_locations и patch_hints."))
+    else:
+        cov_warnings.append(redact(f"[stack-line-drift] Номера строк стек-трейса не совпадают с текущим кодом репозитория ({ex_str}) при revision_match={scope_obj['revision_match']} (repo_dirty={scope_obj['repo_dirty']}): тесты могли быть собраны из другой или локально изменённой версии кода."))
+
 cov_obj = {
     "inventory": inv_comp,
     "details": details_status,
@@ -7698,7 +8330,7 @@ cov_obj = {
     "provisional_count": provisional_count,
     "unresolved_count": unresolved_count,
     "limitations": limitations,
-    "warnings": [redact(w) for w in (manifest.get("warnings") or []) if isinstance(w, str)],
+    "warnings": cov_warnings,
 }
 
 # 11. Sharding (active_failures > shard_threshold, chunked by BOTH count AND exact serialized UTF-8 byte cap!)
@@ -7786,6 +8418,7 @@ print(json.dumps({
     "evidence_snapshots_reused": len(existing_snaps),
     "unresolved_evidence_snapshots": unresolved_snaps,
     "pending_limitations": pending_limitations,
+    "stack_line_mismatches": stack_line_mismatches,
     "local_to_global_map": local_to_global_report,
 }, ensure_ascii=False, indent=2))
 ```
