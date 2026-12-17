@@ -10,23 +10,49 @@
 - **Никакого `eval`/`exec`** над данными из TestOps; все рецепты проверяют на симлинки **и предков корня, и каждый сегмент пути** до `resolve()` и `mkdir()`, используют `os.path.commonpath` (Python 3.8+), `open(..., "xb")` (`O_EXCL`) или атомарную замену через временный файл `O_EXCL|O_NOFOLLOW` + `os.replace` с проверкой `st_nlink == 1` (в Рецепте 5), а также выполняют key-aware маскирование секретов. *Граница гарантии:* статические проверки симлинков, `st_nlink == 1` и `O_EXCL` защищают от предсуществующих симлинков, жёстких ссылок и перезаписи в доверенном, эксклюзивно контролируемом `<run_dir>` (check-then-use; защита от конкурентной подмены директорий другим локальным процессом обеспечивается изоляцией окружения хоста).
 - Если Python недоступен или запрещён — используй **Fallback без Python** под каждым рецептом и честно отмечай `validation.{structure,membership,evidence_quotes,code_locations}: "self_checked"` (а `validation.acquisition` — наихудший статус полноты `complete`/`partial`/`unavailable`).
 
-## Навигация по рецептам (читай только нужный раздел!)
+## Навигация и запуск без чтения файла целиком (читай только строки 1–60!)
 
-Не читай этот файл целиком по частям — найди нужный заголовок `## Рецепт N:` (он уникален в файле) и прочитай только его:
+**Никогда не вызывай `read_file` на весь `stdlib-recipes.md` без `limit`** (в нём >7500 строк Python — это зря съест ~20K токенов контекста!). Все аргументы собраны в таблице ниже; запускай нужный `## Рецепт N:` напрямую из доверенного установленного файла `stdlib-recipes.md` одним изолированным вызовом (`python3 -I -B -S -c` изолирует `sys.path` от анализируемого репозитория, не пишет `.pyc`, оставляет `stdin` свободным для inline-JSON Рецепта 2, не режет код вручную через `sed` и построчно проверяет состояние Markdown-оград fail-closed; при отсутствии Python точечно найди и прочитай только раздел **Fallback без Python** под нужным рецептом):
 
-| Раздел | Когда нужен |
-|---|---|
-| Рецепт 1 | Дисковый прогон (особенно `>20` результатов или spill-файлы страниц L0): дедупликация, связывание повторов, извлечение `launch_metadata`, сохранение очищенных `evidence/raw/<id>-L0.json` и запись `inventory/summary.json` (нужен Рецепту 5; на малом прогоне `summary.json` можно сформировать и вручную в том же формате) |
-| Рецепт 2 | Разбор ответа MCP (`L1`/`L2`/`L3`, spill-файл или inline JSON через `stdin` `-`, в т.ч. пустой `@BeforeAll`): безопасное ограниченное извлечение (сводка + `evidence/raw/<id>-L1|L2|L3.json` + приоритетное сохранение вложений, `--attachment` drilldown, `--save-attachments` второй проход с манифестом `-saved-pass-N.json` или страница списка `--list`) |
-| Рецепт 3 | Шаг 6 (профили `workspace`/`isolated`): механическая проверка инвариантов `triage-result.json` и соседнего `manifest.json` (с указанием подпунктов `[11.1]`–`[11.8]`) |
-| Рецепт 4 | Крупный прогон (`>20` активных падений): предварительный бакетинг и стратифицированная выборка для `alla-cluster` |
-| Рецепт 5 | Шаг 6 (профили `workspace`/`isolated`, требует `inventory/summary.json`): детерминированная сборка канонического `triage-result.json` (и байт-ограниченных `shards/` свыше порога), ремаппинг локальных `P<NNN>-E<NN>` → глобальные `E001`.. во всех трёх ссылках с дедупликацией по `(result_id, source_ref, quote)`, строгая автогенерация очищенных `evidence/<EID>.json` по типу источника и заполнение `results[]`/`passed_after_retry`/`muted_failures` из инвентаря |
+```bash
+python3 -I -B -S -c 'import pathlib, re, sys
+p, n = sys.argv[1], int(sys.argv[2])
+f, fc, fl, sec, hits, buf, blks = None, "", 0, False, 0, None, []
+for ln in pathlib.Path(p).read_text(encoding="utf-8").splitlines():
+    if f is None:
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", ln)
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            f, fc, fl, info = m.group(1), m.group(1)[0], len(m.group(1)), m.group(2)
+            if sec and info.strip().startswith("python"):
+                if f != "`" * 3 or info != "python": raise SystemExit(f"malformed python fence in recipe {n}")
+                buf = []
+        elif re.match(r"^ {0,3}## ", ln):
+            sec = bool(re.match(rf"^ {{0,3}}## Рецепт {n}:", ln)); hits += int(sec)
+    elif re.match(rf"^ {{0,3}}{re.escape(fc)}{{{fl},}}[ \t]*$", ln):
+        if buf is not None: blks.append("\n".join(buf)); buf = None
+        f = None
+    elif buf is not None: buf.append(ln)
+if f is not None or hits != 1 or len(blks) != 1: raise SystemExit(f"invalid recipe {n} block")
+sys.argv = [f"recipe{n}"] + sys.argv[3:]
+exec(compile(blks[0], f"recipe{n}", "exec"), {"__name__": "__main__"})' \
+  "<alla_skills_real>/skills/alla-triage/references/stdlib-recipes.md" <N> [аргументы рецепта...]
+```
+
+*(Для inline-ответа L3 в Рецепте 2 передай `- <run_dir> <result_id> --level L3` в аргументах и подай JSON ответа MCP через поддерживаемый хостом in-memory `stdin`-пайп — коллизии с `python3 -I -B -S -c` нет. Не используй shell heredoc `<<'JSON'` для неочищенного сырого L3-ответа: `zsh`/`bash` материализуют heredoc во временный файл на диске; если in-memory `stdin`-пайп недоступен, используй задокументированный в `alla-fetch/SKILL.md` очищенный fallback без записи сырого L3 на диск.)*
+
+| N | Когда нужен | Аргументы CLI |
+|---|---|---|
+| **1** | Сбор L0, `inventory/summary.json`, `fingerprints/active.json`, `evidence/raw/<id>-L0.json`, `launch_metadata` | `<run_dir> [<full_launch\|active_failures> [--launch-id <id>] [--project-id <id>] [page_or_spill_file ...]]` *(при флагах или путях файлов `<scope>` обязателен вторым аргументом)* |
+| **2** | Разбор L1/L2/L3 (spill или inline `-` из `stdin`, в т.ч. пустой `@BeforeAll`), приоритетное сохранение ≤ 20 вложений, `--attachment`, `--save-attachments`, `--list` | `<spill\|-> <run_dir\|-> <id> [--level L1\|L2\|L3] [corr_keys]` · `--attachment <id\|name> [off] [lim] [q]` · `--save-attachments "<id\|name\|glob,...>"` · `<spill> - --list` |
+| **3** | Шаг 6: механическая сверка `triage-result.json`, `manifest.json` и `[11.1]`–`[11.8]` | `<triage-result.json> <repo_root> [inventory/summary.json] [--standalone]` |
+| **4** | Крупный прогон (`>20` активных падений): предварительный бакетинг для `alla-cluster` | `<fingerprints/active.json> [max_reps_per_bucket]` |
+| **5** | Шаг 6: сборка `triage-result.json`, `evidence/<EID>.json` и `shards/` (читает `manifest.json`, `inventory/summary.json`, `fingerprints/active.json`, `problems/P*.json`, `diagnoses/P*.json` и опциональный `related-groups.json` в виде `[...]` или `{"related_groups": [...]}`) | `<run_dir> [repo_root] [--base-url <https://host[:port]>] [--shard-threshold <N>] [--limitation "<текст>" ...] [--limitations-file <rel_json>] [--details-status ...] [--diagnosis-status ...]` |
 
 ---
 
 ## Рецепт 1: Дедупликация страниц инвентаря, связывание повторов, метаданные запуска и сохранение L0-улик
 
-**Аргументы:** `<run_dir> [full_launch|active_failures] [--launch-id <id>] [--project-id <id>] [page_or_spill_file ...]` (по умолчанию `full_launch` и чтение `<run_dir>/inventory/raw-pages/*.json`; передавай `--launch-id` и `--project-id`, если известны, чтобы проверять идентичность метаданных запуска на L0)
+**Аргументы:** `<run_dir> [<full_launch|active_failures> [--launch-id <id>] [--project-id <id>] [page_or_spill_file ...]]` (по умолчанию `full_launch` и чтение `<run_dir>/inventory/raw-pages/*.json`; если передаёшь `--launch-id`, `--project-id` или пути файлов, `<scope>` обязателен вторым аргументом; передавай `--launch-id` и `--project-id`, если известны, чтобы проверять идентичность метаданных запуска на L0)
 **Когда полезен:**
 - хост сбросил одну или несколько страниц L0 во временные spill-файлы — передай пути **всех собранных страниц** аргументами после `<scope>` (при явных аргументах `inventory/raw-pages/` не читается автоматически: в смешанном случае spill + inline временно сохрани inline-страницы и передай их вместе со spill-файлами, затем сверь `unique_results` с `pagination_ledger.unique_results` и `raw_l0_evidence_complete == true` перед удалением временных неочищенных копий; поддерживаются и чистый JSON TestOps, и обёртка MCP `{"content": [{"type": "text", "text": "..."}]}` с отказом на `isError: true`);
 - либо в прогоне >20 результатов без spill и сырые страницы MCP временно сохранены в gitignored `<run_dir>/inventory/raw-pages/*.json` (удалять неочищенные `raw-pages/` разрешено **только** после проверки, что `raw_l0_evidence_complete == true` — нет ошибок записи, усечений L0 `raw_l0_truncated_ids` и неразрешённых конфликтов дублей `raw_l0_conflict_ids` — **и** `unique_results == pagination_ledger.unique_results`!).
@@ -6592,7 +6618,7 @@ while i < len(sys.argv):
             fail("missing value for --base-url", 2)
         base_url_arg = sys.argv[i + 1].strip().rstrip("/")
         if not ORIGIN_RE.fullmatch(base_url_arg) or clean_origin(base_url_arg) != base_url_arg:
-            fail(f"invalid --base-url (expected http(s)://host[:port] without credentials or path): {base_url_arg!r}", 2)
+            fail("invalid --base-url (expected http(s)://host[:port] without credentials or path)", 2)
         i += 2
     elif a == "--shard-threshold":
         if i + 1 >= len(sys.argv):
@@ -6626,7 +6652,7 @@ while i < len(sys.argv):
         diagnosis_override = sys.argv[i + 1]
         i += 2
     elif a.startswith("--"):
-        fail(f"unknown flag: {a}", 2)
+        fail(f"unknown flag: {redact(a.split('=', 1)[0])}", 2)
     else:
         pos_args.append(a)
         i += 1
@@ -6742,14 +6768,20 @@ if set(fp_map) != set(active_ids_inv):
 m_lurl = m_scope.get("launch_url")
 if base_url_arg is not None:
     expected_lurl = f"{base_url_arg}/launch/{launch_id}"
+    allowed_lurls = {expected_lurl}
+    if project_id is not None:
+        allowed_lurls.add(f"{base_url_arg}/project/{project_id}/launches/{launch_id}")
+        allowed_lurls.add(f"{base_url_arg}/project/{project_id}/launch/{launch_id}")
+    m_lurl_norm = None
     if m_lurl is not None:
-        if not isinstance(m_lurl, str) or clean_origin(m_lurl) != base_url_arg or m_lurl.rstrip("/") != expected_lurl:
-            fail(f"manifest.scope.launch_url ({m_lurl!r}) conflicts with trusted --base-url ({base_url_arg!r})")
+        m_lurl_norm = m_lurl[:-1] if isinstance(m_lurl, str) and m_lurl.endswith("/") else m_lurl
+        if not isinstance(m_lurl_norm, str) or clean_origin(m_lurl_norm) != base_url_arg or m_lurl_norm not in allowed_lurls:
+            fail("manifest.scope.launch_url conflicts with trusted --base-url or expected launch/project path")
     trusted_origin = base_url_arg
-    launch_url = expected_lurl
+    launch_url = m_lurl_norm if m_lurl_norm is not None else expected_lurl
 else:
     if m_lurl is not None:
-        fail(f"manifest.scope.launch_url ({m_lurl!r}) cannot be trusted without explicit --base-url; pass --base-url <origin> or set launch_url=null")
+        fail("manifest.scope.launch_url cannot be trusted without explicit --base-url; pass --base-url <origin> or set launch_url=null")
     trusted_origin = None
     launch_url = None
 
